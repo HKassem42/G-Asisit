@@ -116,8 +116,22 @@ select option { background: var(--surface2); color: var(--text); }
   border: 1px solid rgba(198,241,53,0.55) !important;
   box-shadow: 0 0 0 1px rgba(198,241,53,0.10), 0 0 26px rgba(198,241,53,0.14), var(--shadow-card);
 }
+/* Cosmetics shop "Champion Gold" player-card frame (bought, equipped). */
+.gold-frame {
+  border: 1px solid rgba(255,201,60,0.6) !important;
+  box-shadow: 0 0 0 1px rgba(255,201,60,0.14), 0 0 30px rgba(255,201,60,0.22), var(--shadow-card);
+}
 .hex-badge {
   clip-path: polygon(25% 0, 75% 0, 100% 50%, 75% 100%, 25% 100%, 0 50%);
+}
+
+/* Sheet scrollers: momentum touch scrolling inside the sheet only.
+   Paired with overscroll-contain (Tailwind) + the shared sheet
+   scroll lock in App.tsx — a gesture inside a sheet scrolls the
+   sheet to its bottom and never chains to the page behind it. */
+.sheet-scroll {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
 }
 
 @keyframes tab-in {
@@ -145,7 +159,14 @@ button {
   from { opacity: 0; transform: translateY(10px); }
   to { opacity: 1; transform: translateY(0); }
 }
-.stagger-in > * { animation: panel-in 320ms cubic-bezier(0.32, 0.72, 0, 1) both; }
+/* Fill is `backwards`, never `both`: a forwards fill would keep the
+   final keyframe's translateY(0) applied forever, and ANY retained
+   transform on an ancestor turns position:fixed descendants (the
+   Trade tab's bottom sheets) into page-flow boxes pinned to that
+   ancestor's bottom — the sheets rendered off-screen and the page
+   scrolled behind their backdrop. Backwards fill still covers the
+   stagger delay, then releases the transform entirely. */
+.stagger-in > * { animation: panel-in 320ms cubic-bezier(0.32, 0.72, 0, 1) backwards; }
 .stagger-in > *:nth-child(2) { animation-delay: 55ms; }
 .stagger-in > *:nth-child(3) { animation-delay: 110ms; }
 .stagger-in > *:nth-child(4) { animation-delay: 165ms; }
@@ -183,6 +204,50 @@ button {
 .vs-opp { animation: vs-in-right 380ms cubic-bezier(0.32, 0.72, 0, 1) both; }
 .vs-pop { animation: vs-pop 320ms cubic-bezier(0.34, 1.3, 0.64, 1) 120ms both; }
 
+/* Duel VS intro overlay: the whole face-off lives ~1.15s — fades in
+   fast, holds while the avatars settle, then fades out into the live
+   room. The stakes chip pops in the middle once the sides land. */
+@keyframes vs-life {
+  0% { opacity: 0; }
+  8% { opacity: 1; }
+  78% { opacity: 1; }
+  100% { opacity: 0; }
+}
+.vs-life { animation: vs-life 1150ms ease-out both; }
+@keyframes vs-stake-in {
+  0% { opacity: 0; transform: scale(0.5) translateY(10px); }
+  100% { opacity: 1; transform: scale(1) translateY(0); }
+}
+.vs-stake { animation: vs-stake-in 300ms cubic-bezier(0.34, 1.3, 0.64, 1) 300ms both; }
+
+/* Level-up moment: the face card pops in, holds, and fades — the
+   same measured family as the VS intro (~2.6s total, once). */
+@keyframes levelup-life {
+  0% { opacity: 0; }
+  9% { opacity: 1; }
+  84% { opacity: 1; }
+  100% { opacity: 0; }
+}
+.levelup-life { animation: levelup-life 2600ms ease-out both; }
+@keyframes levelup-pop {
+  from { opacity: 0; transform: scale(0.82) translateY(12px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+.levelup-pop { animation: levelup-pop 380ms cubic-bezier(0.34, 1.3, 0.64, 1) both; }
+
+/* Victory burst: a short flight of geometric shapes (lime / gold)
+   out of the result card's center — measured, once, no confetti
+   spam. Each shape rides its own --bx / --by / --br vector. */
+@keyframes burst-fly {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(0.35) rotate(0deg); }
+  14% { opacity: 1; }
+  100% {
+    opacity: 0;
+    transform: translate(calc(-50% + var(--bx)), calc(-50% + var(--by))) scale(1) rotate(var(--br));
+  }
+}
+.burst-shape { animation: burst-fly 950ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+
 /* Chart entrance: one left-to-right wipe on first draw only. */
 @keyframes chart-wipe {
   from { clip-path: inset(0 100% 0 0); opacity: 0.4; }
@@ -214,11 +279,28 @@ button {
   to { opacity: 0; }
 }
 
+/* Avatar picker bottom sheet: backdrop fades in, sheet springs up
+   with a slight overshoot (same spring family as the toast). */
+@keyframes sheet-in {
+  from { transform: translateY(56px); }
+  to { transform: translateY(0); }
+}
+.sheet-in { animation: sheet-in 340ms cubic-bezier(0.34, 1.22, 0.64, 1) both; }
+@keyframes backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.backdrop-in { animation: backdrop-in 200ms ease-out both; }
+
 @media (prefers-reduced-motion: reduce) {
   .stagger-in > * { animation: none; }
   .chip-pop { animation: none; }
   .toast-in { animation: none; }
+  .sheet-in { animation: none; }
+  .backdrop-in { animation: none; }
   .vs-you, .vs-opp, .vs-pop { animation: none; }
+  .vs-life, .vs-stake, .burst-shape { animation: none; }
+  .levelup-life, .levelup-pop { animation: none; }
   .chart-enter { animation: none; }
   .skeleton::after { animation: none; }
   button { transition: none; }

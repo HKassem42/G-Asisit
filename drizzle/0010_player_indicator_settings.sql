@@ -1,0 +1,1 @@
+ALTER TABLE `player_profile` ADD COLUMN `indicator_settings` text DEFAULT '{"emaOn":true,"emaPeriod":20,"rsiPeriod":14,"macdFast":12,"macdSlow":26,"macdSignal":9,"bbOn":false,"bbPeriod":20,"bbStdDev":2,"stochKPeriod":14,"stochDPeriod":3,"oscillator":"rsi"}' NOT NULL;

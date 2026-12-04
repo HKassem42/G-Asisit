@@ -57,6 +57,62 @@
       "when": 1794598396617,
       "tag": "0008_retire_prototype_positions_coin_system",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1795237321072,
+      "tag": "0009_player_avatar_and_ring_color",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1795238249168,
+      "tag": "0010_player_indicator_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1795323673362,
+      "tag": "0011_quest_claims_and_streak_saves",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1795409980503,
+      "tag": "0012_price_alerts_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1795411215574,
+      "tag": "0013_cosmetics_shop_purchases_and_equipped_styles",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1795496537091,
+      "tag": "0014_limit_orders_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1795497264877,
+      "tag": "0015_pattern_hunter_plays",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1795842197731,
+      "tag": "0016_bracket_orders_table",
+      "breakpoints": true
     }
   ]
 }
