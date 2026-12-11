@@ -113,6 +113,20 @@
       "when": 1795842197731,
       "tag": "0016_bracket_orders_table",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1796431792930,
+      "tag": "0017_daily_direction_picks_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1796447690361,
+      "tag": "0018_indicator_alerts_table",
+      "breakpoints": true
     }
   ]
 }

@@ -31,6 +31,26 @@ type PatternAnswer = ApiResponse<typeof api, "answerPatternRound">;
 type LeagueActivity = ApiResponse<typeof api, "getLeagueActivity">;
 type LeagueEntry = LeagueActivity["entries"][number];
 type TraderLevel = ApiResponse<typeof api, "getTraderLevel">;
+type DailyPickState = ApiResponse<typeof api, "getDailyPick">;
+type DailyPickRow = DailyPickState["today"];
+type DailySetupState = ApiResponse<typeof api, "getDailySetup">;
+type DailySetup = NonNullable<DailySetupState["setup"]>;
+
+// Levels copied from the Setup of the Day onto the Trade chart.
+// Purely local chart state (plus a localStorage copy so a refresh
+// keeps the lines): copying never calls a server action, so no
+// coins, positions, or orders can move. dayKey ties the lines to
+// the Detroit day whose setup produced them — the App only hands
+// them to the chart while the server's setup is for that same day,
+// so yesterday's lines can never linger into a new day.
+type ChartSetupLevels = {
+  dayKey: string;
+  bias: "long" | "short";
+  entryLow: number;
+  entryHigh: number;
+  stop: number;
+  target: number;
+};
 
 // ---------- formatting helpers ----------
 
@@ -166,6 +186,8 @@ function SlidingSegmented<T extends string>({
   pillFor,
   textFor,
   rounded = "rounded-full",
+  trackStyle,
+  inactiveText = "var(--dim)",
 }: {
   options: Array<[T, string]>;
   value: T;
@@ -174,6 +196,11 @@ function SlidingSegmented<T extends string>({
   pillFor: (v: T) => string;
   textFor: (v: T) => string;
   rounded?: string;
+  // Family tint for the track + unselected labels, so a control's
+  // color family reads even before anything is selected (the
+  // violet chart-type switch). Defaults keep the neutral track.
+  trackStyle?: CSSProperties;
+  inactiveText?: string;
 }) {
   const reduced = usePrefersReducedMotion();
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -195,6 +222,7 @@ function SlidingSegmented<T extends string>({
     <div
       ref={wrapRef}
       className={`relative flex items-center gap-1 bg-[var(--surface2)] p-1 ${rounded}`}
+      style={trackStyle}
       role="group"
       aria-label={ariaLabel}
     >
@@ -224,7 +252,7 @@ function SlidingSegmented<T extends string>({
           onClick={() => onChange(v)}
           className={`relative z-10 flex-1 py-2 text-[13px] font-black ${rounded}`}
           style={{
-            color: value === v ? textFor(v) : "var(--dim)",
+            color: value === v ? textFor(v) : inactiveText,
             transition: "color 160ms ease, transform 120ms ease-out",
           }}
         >
@@ -429,6 +457,7 @@ type IconName =
   | "bell"
   | "sparkle"
   | "candles"
+  | "gear"
   | "list";
 
 const ICON_PATHS: Record<IconName, ReactNode> = {
@@ -560,6 +589,13 @@ const ICON_PATHS: Record<IconName, ReactNode> = {
       <rect x="5" y="6.5" width="5" height="11" rx="1" />
       <path d="M16.5 2.5v4M16.5 14.5v4" />
       <rect x="14" y="6.5" width="5" height="8" rx="1" />
+    </>
+  ),
+  gear: (
+    <>
+      <circle cx="12" cy="12" r="6" />
+      <circle cx="12" cy="12" r="2.6" />
+      <path d="M12 2.6V6M12 18v3.4M2.6 12H6M18 12h3.4M5.4 5.4l2.4 2.4M16.2 16.2l2.4 2.4M18.6 5.4l-2.4 2.4M7.8 16.2l-2.4 2.4" />
     </>
   ),
   list: (
@@ -962,6 +998,80 @@ function crossedLevel(
     : prev > alert.level && now <= alert.level;
 }
 
+// One-shot BTC/USD indicator alerts (Trade chart). Same storage
+// rule as price alerts: a stored row is an active alert; the server
+// deletes the row when it fires or when the player deletes it. The
+// row carries the indicator settings BOUND at set time, and the
+// watcher below evaluates ONLY those settings — never the player's
+// current chart settings — against the real Coinbase hourly
+// candles, with the same rsiSeries / macdSeries / emaSeries math
+// the chart draws.
+type IndicatorAlert = ApiResponse<typeof api, "getIndicatorAlerts">["alerts"][number];
+type IndicatorAlertKind = IndicatorAlert["kind"];
+
+// The full event phrase for an indicator alert, always naming the
+// bound settings — the binding is the point of the feature.
+function indicatorAlertLabel(a: IndicatorAlert): string {
+  switch (a.kind) {
+    case "rsi_cross_30":
+      return `RSI(${a.rsi_period}) crossing 30`;
+    case "rsi_cross_70":
+      return `RSI(${a.rsi_period}) crossing 70`;
+    case "macd_cross":
+      return `MACD(${a.macd_fast}, ${a.macd_slow}, ${a.macd_signal}) crossing its signal line`;
+    case "ema_cross":
+      return `EMA(${a.ema_fast}) crossing EMA(${a.ema_slow})`;
+  }
+}
+
+// The value an indicator alert watches, computed from the real
+// candle closes with the alert's BOUND settings: the RSI reading
+// itself for the RSI kinds; for the two line-cross kinds, the
+// signed gap between the lines (positive = fast line above), whose
+// sign change IS the cross.
+function indicatorAlertValue(closes: number[], a: IndicatorAlert): number | null {
+  if (a.kind === "rsi_cross_30" || a.kind === "rsi_cross_70") {
+    return a.rsi_period != null ? lastNum(rsiSeries(closes, a.rsi_period)) : null;
+  }
+  if (a.kind === "macd_cross") {
+    if (a.macd_fast == null || a.macd_slow == null || a.macd_signal == null) return null;
+    const m = macdSeries(closes, a.macd_fast, a.macd_slow, a.macd_signal);
+    for (let i = closes.length - 1; i >= 0; i--) {
+      if (m.macd[i] != null && m.signal[i] != null) return m.macd[i]! - m.signal[i]!;
+    }
+    return null;
+  }
+  if (a.ema_fast == null || a.ema_slow == null) return null;
+  const fast = emaSeries(closes, a.ema_fast);
+  const slow = emaSeries(closes, a.ema_slow);
+  for (let i = closes.length - 1; i >= 0; i--) {
+    if (fast[i] != null && slow[i] != null) return fast[i]! - slow[i]!;
+  }
+  return null;
+}
+
+// Did the watched value cross the alert's line between the previous
+// observed value and the current one? Same baseline discipline as
+// crossedLevel: a value already sitting past the line never counts
+// — the move has to actually cross, which is what keeps a fresh
+// alert from firing the moment it's set.
+function indicatorCrossed(
+  prev: number,
+  now: number,
+  a: IndicatorAlert,
+): "up" | "down" | null {
+  if (a.kind === "rsi_cross_30" || a.kind === "rsi_cross_70") {
+    const level = a.kind === "rsi_cross_30" ? 30 : 70;
+    if (prev < level && now >= level) return "up";
+    if (prev > level && now <= level) return "down";
+    return null;
+  }
+  // Line crosses watch the signed gap: crossing zero IS the event.
+  if (prev < 0 && now >= 0) return "up";
+  if (prev > 0 && now <= 0) return "down";
+  return null;
+}
+
 // One-shot BTC/USD limit orders (Trade chart). Same storage rule as
 // alerts: a stored row is an active order; the server deletes the
 // row when it fills, when the player deletes it, or when a fill-time
@@ -1002,7 +1112,6 @@ function useCandles(range: CandleRange, limit?: number) {
 // ---------- indicator settings (persisted server-side on the
 // player card via updateIndicatorSettings; getState returns them) --
 type IndicatorSettings = NonNullable<State["profile"]>["indicator_settings"];
-type OscillatorKind = IndicatorSettings["oscillator"];
 type IndicatorSection = "ema" | "rsi" | "macd" | "bb" | "stoch";
 
 const DEFAULT_INDICATOR_SETTINGS: IndicatorSettings = {
@@ -1030,8 +1139,6 @@ const bbLabel = (s: IndicatorSettings) =>
   `BB(${s.bbPeriod}, ${fmtStdDev(s.bbStdDev)})`;
 const stochLabel = (s: IndicatorSettings) =>
   `Stoch(${s.stochKPeriod}, ${s.stochDPeriod})`;
-const oscillatorLabel = (s: IndicatorSettings, kind: OscillatorKind) =>
-  kind === "rsi" ? rsiLabel(s) : kind === "macd" ? macdLabel(s) : stochLabel(s);
 
 function BtcSparkline() {
   const q = useCandles("24H");
@@ -1640,6 +1747,188 @@ function groupPatternHits(hits: PatternHit[]): Array<{ end: number; hits: Patter
     });
 }
 
+// ---------- Chart Intelligence — "Read My Chart" (Trade chart) ---
+// A pre-trade read computed ENTIRELY from the real Coinbase candles
+// in view and the player's LIVE indicator settings — nothing is
+// stored, fetched from anywhere else, or invented. Every number
+// below is a deterministic function of the candles the chart is
+// drawing and the settings the player owns:
+//   trend    — the visible window's net move plus price vs the
+//              player's EMA and the EMA's own slope: uptrend needs
+//              a ≥ +1% window move with price at/above the EMA,
+//              downtrend a ≤ −1% move with price at/below it;
+//              anything mixed or smaller reads as ranging.
+//   levels   — nearest swing support / resistance in the visible
+//              window: a swing high/low is a candle whose high/low
+//              is the extreme of its 5-candle neighbourhood;
+//              resistance is the nearest swing high above price,
+//              support the nearest swing low below it, each falling
+//              back to the window's high/low when no swing sits on
+//              that side.
+//   verdict  — a points tally over five real signals: trend ±2,
+//              price vs EMA ±1, MACD histogram sign ±1, RSI zone
+//              (≥70 −1 / ≤30 +1 — extremes argue against chasing),
+//              strongest Pattern Radar pattern (tier-3 ±2, else ±1,
+//              doji/neutral 0). ≥ +3 = buy read, ≤ −3 = sell read,
+//              between = wait. Confidence counts agreement:
+//              45 + 7 per net point for a directional read (max 92),
+//              and for a wait read it falls as the tally nears a
+//              flip (60 − 5 per net point, min 45) — a wait with
+//              signals pulling both ways is stated less sure.
+//   flip     — the level whose close-through reverses the call:
+//              the support under a buy, the resistance over a sell,
+//              both bounds for a wait (nearer first).
+// The sheet labels all of this as a computed read that can be
+// wrong; opening it changes no coins, positions, or orders.
+
+type ChartRead = {
+  trend: "uptrend" | "downtrend" | "ranging";
+  trendLine: string;
+  windowMovePct: number;
+  support: number;
+  resistance: number;
+  supportDistPct: number;
+  resistanceDistPct: number;
+  rsi: number | null;
+  ema: number | null;
+  priceVsEmaPct: number | null;
+  macdHist: number | null;
+  stochK: number | null;
+  pattern: PatternHit | null;
+  verdict: "buy" | "sell" | "wait";
+  confidence: number;
+  score: number;
+  reasons: string[];
+  flipLine: string;
+  lastPrice: number;
+};
+
+function computeChartRead(
+  visible: Candle[],
+  full: Candle[],
+  settings: IndicatorSettings,
+  hits: PatternHit[],
+): ChartRead | null {
+  if (visible.length < 6 || full.length < 6) return null;
+  const last = visible[visible.length - 1]!;
+  const first = visible[0]!;
+  const lastPrice = last.close;
+  const windowMovePct =
+    first.open > 0 ? ((lastPrice - first.open) / first.open) * 100 : 0;
+  const closes = full.map((c) => c.close);
+  const emaArr = emaSeries(closes, settings.emaPeriod);
+  const rsiArr = rsiSeries(closes, settings.rsiPeriod);
+  const macd = macdSeries(
+    closes,
+    settings.macdFast,
+    settings.macdSlow,
+    settings.macdSignal,
+  );
+  const stoch = stochasticSeries(full, settings.stochKPeriod, settings.stochDPeriod);
+  const ema = lastNum(emaArr);
+  const emaPrevIdx = Math.max(0, emaArr.length - 6);
+  const emaPrev = emaArr[emaPrevIdx] ?? null;
+  const rsi = lastNum(rsiArr);
+  const macdHist = lastNum(macd.hist);
+  const stochK = lastNum(stoch.k);
+  const priceVsEmaPct =
+    ema != null && ema > 0 ? ((lastPrice - ema) / ema) * 100 : null;
+  const emaRising = ema != null && emaPrev != null ? ema >= emaPrev : null;
+
+  let trend: ChartRead["trend"];
+  if (windowMovePct >= 1 && (ema == null || lastPrice >= ema)) trend = "uptrend";
+  else if (windowMovePct <= -1 && (ema == null || lastPrice <= ema)) trend = "downtrend";
+  else trend = "ranging";
+  const trendLine =
+    trend === "uptrend"
+      ? `Uptrend — BTC gained ${windowMovePct.toFixed(1)}% across the ${visible.length} candles in view${ema != null ? ` and is holding ${priceVsEmaPct != null && priceVsEmaPct >= 0 ? "above" : "near"} your ${emaLabel(settings)}` : ""}.`
+      : trend === "downtrend"
+        ? `Downtrend — BTC lost ${Math.abs(windowMovePct).toFixed(1)}% across the ${visible.length} candles in view${ema != null ? ` and is trading ${priceVsEmaPct != null && priceVsEmaPct <= 0 ? "below" : "near"} your ${emaLabel(settings)}` : ""}.`
+        : `Ranging — BTC moved ${windowMovePct >= 0 ? "+" : "−"}${Math.abs(windowMovePct).toFixed(1)}% across the ${visible.length} candles in view with no clean direction${ema != null ? `, hugging your ${emaLabel(settings)}` : ""}.`;
+
+  // Swing levels from the visible candles (5-candle neighbourhoods).
+  const swingHighs: number[] = [];
+  const swingLows: number[] = [];
+  for (let i = 2; i < visible.length - 2; i++) {
+    const c = visible[i]!;
+    const win = visible.slice(i - 2, i + 3);
+    if (win.every((w) => c.high >= w.high)) swingHighs.push(c.high);
+    if (win.every((w) => c.low <= w.low)) swingLows.push(c.low);
+  }
+  const windowHigh = Math.max(...visible.map((c) => c.high));
+  const windowLow = Math.min(...visible.map((c) => c.low));
+  const above = swingHighs.filter((h) => h > lastPrice * 1.0005);
+  const below = swingLows.filter((l) => l < lastPrice * 0.9995);
+  const resistance = above.length > 0 ? Math.min(...above) : windowHigh;
+  const support = below.length > 0 ? Math.max(...below) : windowLow;
+  const resistanceDistPct = ((resistance - lastPrice) / lastPrice) * 100;
+  const supportDistPct = ((lastPrice - support) / lastPrice) * 100;
+
+  const pattern = hits[0] ?? null;
+  let score = 0;
+  const reasons: string[] = [];
+  if (trend === "uptrend") { score += 2; reasons.push("Trend is up (+2)"); }
+  else if (trend === "downtrend") { score -= 2; reasons.push("Trend is down (−2)"); }
+  else reasons.push("Trend is ranging (0)");
+  if (priceVsEmaPct != null) {
+    if (lastPrice >= (ema ?? lastPrice)) { score += 1; reasons.push(`Price is above your ${emaLabel(settings)} (+1)`); }
+    else { score -= 1; reasons.push(`Price is below your ${emaLabel(settings)} (−1)`); }
+  }
+  if (emaRising != null) reasons.push(`Your ${emaLabel(settings)} is ${emaRising ? "rising" : "falling"} over the last 5 candles`);
+  if (macdHist != null) {
+    if (macdHist > 0) { score += 1; reasons.push(`MACD histogram is positive (+1)`); }
+    else if (macdHist < 0) { score -= 1; reasons.push(`MACD histogram is negative (−1)`); }
+  }
+  if (rsi != null) {
+    if (rsi >= 70) { score -= 1; reasons.push(`${rsiLabel(settings)} at ${rsi.toFixed(1)} is overbought — chasing here is risky (−1)`); }
+    else if (rsi <= 30) { score += 1; reasons.push(`${rsiLabel(settings)} at ${rsi.toFixed(1)} is oversold — sellers look stretched (+1)`); }
+    else reasons.push(`${rsiLabel(settings)} at ${rsi.toFixed(1)} is mid-range (0)`);
+  }
+  if (pattern) {
+    const pts = pattern.bias === "neutral" ? 0 : pattern.tier === 3 ? 2 : 1;
+    if (pattern.bias === "bullish") { score += pts; reasons.push(`Strongest pattern: ${pattern.name}, bullish (+${pts})`); }
+    else if (pattern.bias === "bearish") { score -= pts; reasons.push(`Strongest pattern: ${pattern.name}, bearish (−${pts})`); }
+    else reasons.push(`Strongest pattern: ${pattern.name}, neutral (0)`);
+  } else {
+    reasons.push("No classic pattern in these candles (0)");
+  }
+  const verdict: ChartRead["verdict"] =
+    score >= 3 ? "buy" : score <= -3 ? "sell" : "wait";
+  const confidence =
+    verdict === "wait"
+      ? clamp(60 - Math.abs(score) * 5, 45, 60)
+      : clamp(45 + Math.abs(score) * 7, 52, 92);
+  const flipLine =
+    verdict === "buy"
+      ? `A close below $${fmtPrice(support)} (support) flips this read to wait.`
+      : verdict === "sell"
+        ? `A close above $${fmtPrice(resistance)} (resistance) flips this read to wait.`
+        : resistanceDistPct <= supportDistPct
+          ? `A close above $${fmtPrice(resistance)} (resistance) flips this to a buy read; a close below $${fmtPrice(support)} (support) flips it to sell.`
+          : `A close below $${fmtPrice(support)} (support) flips this to a sell read; a close above $${fmtPrice(resistance)} (resistance) flips it to buy.`;
+  return {
+    trend,
+    trendLine,
+    windowMovePct,
+    support,
+    resistance,
+    supportDistPct,
+    resistanceDistPct,
+    rsi,
+    ema,
+    priceVsEmaPct,
+    macdHist,
+    stochK,
+    pattern,
+    verdict,
+    confidence,
+    score,
+    reasons,
+    flipLine,
+    lastPrice,
+  };
+}
+
 // Miniature of a pattern's ACTUAL candles, drawn from their real
 // OHLC on their own scale — green when the candle closed up, red
 // when it closed down, exactly as the chart draws them.
@@ -1718,6 +2007,9 @@ function MarketChart({
   bracket,
   onSetBracketLeg,
   highlightTs,
+  readLevels,
+  setupLevels,
+  onMoveSetupLine,
 }: {
   // Full fetched history (up to 300 real Coinbase candles): the
   // indicators compute over ALL of it so long periods (RSI(100),
@@ -1752,6 +2044,22 @@ function MarketChart({
   // the radar flagged. Matched by timestamp, so a candle refresh
   // can never shift the highlight onto the wrong candles.
   highlightTs?: number[];
+  // Chart Intelligence levels: the read sheet's support /
+  // resistance, drawn ONLY while that sheet is open (the parent
+  // passes null the moment it closes — same overlay discipline as
+  // the Pattern Radar highlight).
+  readLevels?: { support: number; resistance: number } | null;
+  // Setup of the Day levels copied onto the chart: the entry zone
+  // (violet band), stop (red dashed) and target (lime dashed), with
+  // gutter tags. Purely drawn state — the lines place no order and
+  // move no coins. onMoveSetupLine fires when the player re-pins
+  // one of the four lines from the scrub pin menu ("move the
+  // lines"); the parent updates the copied levels.
+  setupLevels?: ChartSetupLevels | null;
+  onMoveSetupLine?: (
+    which: "entryLow" | "entryHigh" | "stop" | "target",
+    level: number,
+  ) => void;
 }) {
   // Scrubbing (Robinhood grammar via 60fps): finger tracks 1:1, the
   // crosshair snaps to the nearest candle, and the parent swaps its
@@ -1827,6 +2135,27 @@ function MarketChart({
   }
   if (bracket) {
     for (const lvl of [bracket.take_profit, bracket.stop_loss]) {
+      if (lvl >= candleMin - candleSpan && lvl <= candleMax + candleSpan) {
+        highs.push(lvl);
+        lows.push(lvl);
+      }
+    }
+  }
+  if (readLevels) {
+    for (const lvl of [readLevels.support, readLevels.resistance]) {
+      if (lvl >= candleMin - candleSpan && lvl <= candleMax + candleSpan) {
+        highs.push(lvl);
+        lows.push(lvl);
+      }
+    }
+  }
+  if (setupLevels) {
+    for (const lvl of [
+      setupLevels.entryLow,
+      setupLevels.entryHigh,
+      setupLevels.stop,
+      setupLevels.target,
+    ]) {
       if (lvl >= candleMin - candleSpan && lvl <= candleMax + candleSpan) {
         highs.push(lvl);
         lows.push(lvl);
@@ -1921,6 +2250,29 @@ function MarketChart({
     else tpTagTop = Math.max(0, slTagTop - 16);
   }
 
+  // Setup-line gutter tags: same de-collision discipline — each tag
+  // starts at its line's true height (shifted only to clear the
+  // last-price tag, via legTagTop), then the three tags are spread
+  // at least 16px apart so ENTRY / STOP / TARGET never stack.
+  const setupTagTops: Record<"entry" | "stop" | "target", number> = {
+    entry: 0,
+    stop: 0,
+    target: 0,
+  };
+  if (setupLevels) {
+    const placed: Array<{ key: "entry" | "stop" | "target"; top: number }> = [
+      { key: "entry" as const, top: legTagTop(setupLevels.entryHigh) },
+      { key: "stop" as const, top: legTagTop(setupLevels.stop) },
+      { key: "target" as const, top: legTagTop(setupLevels.target) },
+    ].sort((a, b) => a.top - b.top);
+    for (let i = 1; i < placed.length; i++) {
+      const prev = placed[i - 1]!;
+      const cur = placed[i]!;
+      if (cur.top < prev.top + 16) cur.top = Math.min(H - 15, prev.top + 16);
+    }
+    for (const p of placed) setupTagTops[p.key] = p.top;
+  }
+
   const idxFromEvent = (e: ReactPointerEvent<HTMLDivElement>): number => {
     const rect = e.currentTarget.getBoundingClientRect();
     // The plot occupies the left PLOT/W of the svg; the gutter is inert.
@@ -1957,7 +2309,7 @@ function MarketChart({
           setScrubIdx(null);
         }}
       >
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label={`BTC/USD ${typeLabel} chart, high ${fmtPrice(max)}, low ${fmtPrice(min)}, last ${fmtPrice(lastClose)}${emaNow != null && settings.emaOn ? `, ${emaLabel(settings)} at ${fmtPrice(emaNow)}` : ""}${settings.bbOn ? `, ${bbLabel(settings)} overlay on` : ""}${alerts && alerts.length ? `, ${alerts.length} active price ${alerts.length === 1 ? "alert" : "alerts"}: ${alerts.map((a) => `crossing ${a.direction} at ${fmtPrice(a.level)} dollars`).join("; ")}` : ""}${limitOrders && limitOrders.length ? `, ${limitOrders.length} active limit ${limitOrders.length === 1 ? "order" : "orders"}: ${limitOrders.map((o) => `${o.side} ${o.coins} coins at ${fmtPrice(o.level)} dollars`).join("; ")}` : ""}${bracket ? `, active bracket: take-profit at ${fmtPrice(bracket.take_profit)} dollars, stop-loss at ${fmtPrice(bracket.stop_loss)} dollars` : ""}${highlightCount > 0 ? `, ${highlightCount} pattern ${highlightCount === 1 ? "candle" : "candles"} highlighted in gold by Pattern Radar` : ""}. Press and drag to scrub; release to pin Buy, Sell and Alert chips at a price.`}>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label={`BTC/USD ${typeLabel} chart, high ${fmtPrice(max)}, low ${fmtPrice(min)}, last ${fmtPrice(lastClose)}${emaNow != null && settings.emaOn ? `, ${emaLabel(settings)} at ${fmtPrice(emaNow)}` : ""}${settings.bbOn ? `, ${bbLabel(settings)} overlay on` : ""}${alerts && alerts.length ? `, ${alerts.length} active price ${alerts.length === 1 ? "alert" : "alerts"}: ${alerts.map((a) => `crossing ${a.direction} at ${fmtPrice(a.level)} dollars`).join("; ")}` : ""}${limitOrders && limitOrders.length ? `, ${limitOrders.length} active limit ${limitOrders.length === 1 ? "order" : "orders"}: ${limitOrders.map((o) => `${o.side} ${o.coins} coins at ${fmtPrice(o.level)} dollars`).join("; ")}` : ""}${bracket ? `, active bracket: take-profit at ${fmtPrice(bracket.take_profit)} dollars, stop-loss at ${fmtPrice(bracket.stop_loss)} dollars` : ""}${readLevels ? `, chart read levels: support at ${fmtPrice(readLevels.support)} dollars, resistance at ${fmtPrice(readLevels.resistance)} dollars` : ""}${setupLevels ? `, today's setup copied onto the chart: ${setupLevels.bias} idea, entry zone ${fmtPrice(setupLevels.entryLow)} to ${fmtPrice(setupLevels.entryHigh)} dollars, stop at ${fmtPrice(setupLevels.stop)} dollars, target at ${fmtPrice(setupLevels.target)} dollars` : ""}${highlightCount > 0 ? `, ${highlightCount} pattern ${highlightCount === 1 ? "candle" : "candles"} highlighted in gold by Pattern Radar` : ""}. Press and drag to scrub; release to pin Buy, Sell and Alert chips at a price.`}>
         {[0.25, 0.5, 0.75].map((f) => (
           <line key={f} x1={0} x2={PLOT} y1={H * f} y2={H * f} stroke="var(--border)" strokeWidth="0.6" strokeDasharray="3 4" />
         ))}
@@ -2059,6 +2411,79 @@ function MarketChart({
             </text>
           </g>
         ) : null}
+        {/* Chart Intelligence levels — drawn only while the Read
+            sheet is open: teal dashed support, gold dashed
+            resistance, with S / R gutter tags. Same scale rule as
+            the bracket legs. */}
+        {readLevels && readLevels.resistance >= min && readLevels.resistance <= max ? (
+          <g aria-hidden>
+            <line x1={0} x2={W - 2} y1={y(readLevels.resistance)} y2={y(readLevels.resistance)} stroke="var(--gold)" strokeWidth="1.2" strokeDasharray="6 3" opacity="0.95" />
+            <rect x={PLOT + 3} y={Math.max(0, Math.min(H - 15, y(readLevels.resistance) - 7.5))} width={GUTTER - 5} height={15} rx={4} fill="var(--gold)" />
+            <text x={PLOT + 3 + (GUTTER - 5) / 2} y={Math.max(8, Math.min(H - 4, y(readLevels.resistance) + 3))} textAnchor="middle" fontSize="8.5" fontWeight="700" fill="#1a1200" fontFamily="var(--font-mono)">
+              R {Math.round(readLevels.resistance).toLocaleString("en-US")}
+            </text>
+          </g>
+        ) : null}
+        {readLevels && readLevels.support >= min && readLevels.support <= max ? (
+          <g aria-hidden>
+            <line x1={0} x2={W - 2} y1={y(readLevels.support)} y2={y(readLevels.support)} stroke="var(--teal)" strokeWidth="1.2" strokeDasharray="6 3" opacity="0.95" />
+            <rect x={PLOT + 3} y={Math.max(0, Math.min(H - 15, y(readLevels.support) - 7.5))} width={GUTTER - 5} height={15} rx={4} fill="var(--teal)" />
+            <text x={PLOT + 3 + (GUTTER - 5) / 2} y={Math.max(8, Math.min(H - 4, y(readLevels.support) + 3))} textAnchor="middle" fontSize="8.5" fontWeight="700" fill="#03211c" fontFamily="var(--font-mono)">
+              S {Math.round(readLevels.support).toLocaleString("en-US")}
+            </text>
+          </g>
+        ) : null}
+        {/* Setup of the Day levels copied onto the chart: the entry
+            zone as a violet band between its two edges, the stop as
+            a red dashed line, the target as a lime dashed line, each
+            with a whole-dollar gutter tag. Lines sit at their true
+            levels; only the tags shift to stay readable. Same scale
+            rule as the other level families. */}
+        {setupLevels ? (
+          <g aria-hidden>
+            {setupLevels.entryLow >= min && setupLevels.entryHigh <= max ? (
+              <rect
+                x={0}
+                y={y(setupLevels.entryHigh)}
+                width={PLOT}
+                height={Math.max(y(setupLevels.entryLow) - y(setupLevels.entryHigh), 1)}
+                fill="rgba(124,92,255,0.14)"
+              />
+            ) : null}
+            {setupLevels.entryHigh >= min && setupLevels.entryHigh <= max ? (
+              <line x1={0} x2={W - 2} y1={y(setupLevels.entryHigh)} y2={y(setupLevels.entryHigh)} stroke="var(--violet)" strokeWidth="1.1" strokeDasharray="6 3" opacity="0.95" />
+            ) : null}
+            {setupLevels.entryLow >= min && setupLevels.entryLow <= max ? (
+              <line x1={0} x2={W - 2} y1={y(setupLevels.entryLow)} y2={y(setupLevels.entryLow)} stroke="var(--violet)" strokeWidth="1.1" strokeDasharray="6 3" opacity="0.95" />
+            ) : null}
+            {setupLevels.target >= min && setupLevels.target <= max ? (
+              <>
+                <line x1={0} x2={W - 2} y1={y(setupLevels.target)} y2={y(setupLevels.target)} stroke="var(--accent)" strokeWidth="1.2" strokeDasharray="6 3" opacity="0.95" />
+                <rect x={PLOT + 3} y={setupTagTops.target} width={GUTTER - 5} height={15} rx={4} fill="var(--accent)" />
+                <text x={PLOT + 3 + (GUTTER - 5) / 2} y={setupTagTops.target + 10.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="var(--accent-ink)" fontFamily="var(--font-mono)">
+                  TGT {Math.round(setupLevels.target).toLocaleString("en-US")}
+                </text>
+              </>
+            ) : null}
+            {setupLevels.stop >= min && setupLevels.stop <= max ? (
+              <>
+                <line x1={0} x2={W - 2} y1={y(setupLevels.stop)} y2={y(setupLevels.stop)} stroke="var(--red)" strokeWidth="1.2" strokeDasharray="6 3" opacity="0.95" />
+                <rect x={PLOT + 3} y={setupTagTops.stop} width={GUTTER - 5} height={15} rx={4} fill="var(--red)" />
+                <text x={PLOT + 3 + (GUTTER - 5) / 2} y={setupTagTops.stop + 10.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="#ffffff" fontFamily="var(--font-mono)">
+                  STP {Math.round(setupLevels.stop).toLocaleString("en-US")}
+                </text>
+              </>
+            ) : null}
+            {setupLevels.entryHigh >= min && setupLevels.entryHigh <= max ? (
+              <>
+                <rect x={PLOT + 3} y={setupTagTops.entry} width={GUTTER - 5} height={15} rx={4} fill="var(--violet)" />
+                <text x={PLOT + 3 + (GUTTER - 5) / 2} y={setupTagTops.entry + 10.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="#ffffff" fontFamily="var(--font-mono)">
+                  ENT {Math.round(setupLevels.entryHigh).toLocaleString("en-US")}
+                </text>
+              </>
+            ) : null}
+          </g>
+        ) : null}
         {/* Dashed last-price level across the plot, tag in the gutter */}
         <line x1={0} x2={W - 2} y1={y(lastClose)} y2={y(lastClose)} stroke="var(--accent)" strokeWidth="1" strokeDasharray="5 4" opacity="0.85" />
         <rect x={PLOT + 3} y={Math.max(0, Math.min(H - 18, y(lastClose) - 9))} width={GUTTER - 5} height={18} rx={5} fill="var(--accent)" />
@@ -2083,7 +2508,7 @@ function MarketChart({
           $X" / "Sell at $X" set a one-shot limit order — tapping one
           swaps in the whole-coin amount pick; "+ Alert at $X" swaps
           in the crossing-direction pick for a one-shot price alert. */}
-      {pinCandle && pinLevel != null && (onSetAlert || onSetLimitOrder || onSetBracketLeg) ? (
+      {pinCandle && pinLevel != null && (onSetAlert || onSetLimitOrder || onSetBracketLeg || onMoveSetupLine) ? (
         <div
           className="absolute z-20 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-1.5"
           onPointerDown={(e) => e.stopPropagation()}
@@ -2148,6 +2573,66 @@ function MarketChart({
                     SL at ${fmtPrice(pinLevel)}
                   </button>
                 </div>
+              ) : null}
+              {setupLevels && onMoveSetupLine ? (
+                <>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      aria-label={`Move the copied setup's entry zone top edge to $${fmtPrice(pinLevel)}`}
+                      onClick={() => {
+                        onMoveSetupLine("entryHigh", pinLevel);
+                        setPinIdx(null);
+                        setPinMode("menu");
+                      }}
+                      className="mono rounded-full px-3 py-2 text-[11px] font-bold whitespace-nowrap text-[#c9bdf5]"
+                      style={{ background: "var(--surface)", boxShadow: "inset 0 0 0 1.5px var(--violet), var(--shadow-pop)" }}
+                    >
+                      Entry top ${fmtPrice(pinLevel)}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Move the copied setup's entry zone bottom edge to $${fmtPrice(pinLevel)}`}
+                      onClick={() => {
+                        onMoveSetupLine("entryLow", pinLevel);
+                        setPinIdx(null);
+                        setPinMode("menu");
+                      }}
+                      className="mono rounded-full px-3 py-2 text-[11px] font-bold whitespace-nowrap text-[#c9bdf5]"
+                      style={{ background: "var(--surface)", boxShadow: "inset 0 0 0 1.5px var(--violet), var(--shadow-pop)" }}
+                    >
+                      Entry bottom ${fmtPrice(pinLevel)}
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      aria-label={`Move the copied setup's stop line to $${fmtPrice(pinLevel)}`}
+                      onClick={() => {
+                        onMoveSetupLine("stop", pinLevel);
+                        setPinIdx(null);
+                        setPinMode("menu");
+                      }}
+                      className="mono rounded-full px-3 py-2 text-[11px] font-bold whitespace-nowrap text-[var(--red)]"
+                      style={{ background: "var(--surface)", boxShadow: "inset 0 0 0 1.5px var(--red), var(--shadow-pop)" }}
+                    >
+                      Stop ${fmtPrice(pinLevel)}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Move the copied setup's target line to $${fmtPrice(pinLevel)}`}
+                      onClick={() => {
+                        onMoveSetupLine("target", pinLevel);
+                        setPinIdx(null);
+                        setPinMode("menu");
+                      }}
+                      className="mono rounded-full px-3 py-2 text-[11px] font-bold whitespace-nowrap text-[var(--accent)]"
+                      style={{ background: "var(--surface)", boxShadow: "inset 0 0 0 1.5px var(--accent), var(--shadow-pop)" }}
+                    >
+                      Target ${fmtPrice(pinLevel)}
+                    </button>
+                  </div>
+                </>
               ) : null}
               {onSetAlert ? (
                 <button
@@ -2253,7 +2738,7 @@ function MarketChart({
       {settings.oscillator === "rsi" ? (
         <div className="mt-3 rounded-2xl bg-[var(--surface2)] px-3 py-2">
           <div className="flex items-baseline justify-between">
-            <p className="mono text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">{rsiLabel(settings)}</p>
+            <p className="mono text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--family-pane-text)" }}>{rsiLabel(settings)} · sub-chart</p>
             <p className="mono text-xs font-bold">{rsiNow != null ? rsiNow.toFixed(1) : "warming up"}</p>
           </div>
           <svg viewBox={`0 0 ${W} ${RH}`} className="mt-1 w-full" role="img" aria-label={`${rsiLabel(settings)} sub-panel, current value ${rsiNow != null ? rsiNow.toFixed(1) : "not enough candles yet"}`}>
@@ -2268,7 +2753,7 @@ function MarketChart({
       ) : settings.oscillator === "macd" ? (
         <div className="mt-3 rounded-2xl bg-[var(--surface2)] px-3 py-2">
           <div className="flex items-baseline justify-between">
-            <p className="mono text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">{macdLabel(settings)}</p>
+            <p className="mono text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--family-pane-text)" }}>{macdLabel(settings)} · sub-chart</p>
             <p className="mono text-xs font-bold">{macdNow != null ? macdNow.toFixed(1) : "warming up"}</p>
           </div>
           <svg viewBox={`0 0 ${W} ${MH}`} className="mt-1 w-full" role="img" aria-label={`${macdLabel(settings)} sub-panel, current value ${macdNow != null ? macdNow.toFixed(1) : "not enough candles yet"}`}>
@@ -2286,7 +2771,7 @@ function MarketChart({
       ) : (
         <div className="mt-3 rounded-2xl bg-[var(--surface2)] px-3 py-2">
           <div className="flex items-baseline justify-between">
-            <p className="mono text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">{stochLabel(settings)}</p>
+            <p className="mono text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--family-pane-text)" }}>{stochLabel(settings)} · sub-chart</p>
             <p className="mono text-xs font-bold">{stochNow != null ? stochNow.toFixed(1) : "warming up"}</p>
           </div>
           <svg viewBox={`0 0 ${W} ${RH}`} className="mt-1 w-full" role="img" aria-label={`${stochLabel(settings)} sub-panel, current %K value ${stochNow != null ? stochNow.toFixed(1) : "not enough candles yet"}`}>
@@ -3450,6 +3935,9 @@ export function App() {
     // re-derive the Trader Level with every refresh so the ring,
     // the badges, and the level-up moment track the real record.
     queryClient.invalidateQueries({ queryKey: ["traderLevel"] });
+    // A settled daily pick pays coins and lands in the activity
+    // feed — re-read the pick state with every refresh too.
+    queryClient.invalidateQueries({ queryKey: ["dailyPick"] });
   };
 
   // Refresh restore: once the game screen is actually up (state
@@ -3518,6 +4006,119 @@ export function App() {
   });
   const refreshPattern = () =>
     queryClient.invalidateQueries({ queryKey: ["patternHunter"] });
+
+  // Daily Direction Pick (Home only): the server owns the pick
+  // window (before noon Detroit), the one-pick-per-day rule, and
+  // settlement against the real Coinbase midnight prices — this
+  // query is the only source the Home row and the pick sheet read.
+  // Reading it can settle a due pick (and pay its 10 coins), so it
+  // refreshes on the board's cadence and after every pick.
+  const dailyPickQ = useQuery({
+    queryKey: ["dailyPick"],
+    queryFn: () => api.getDailyPick({}),
+    enabled: state.isSuccess,
+    refetchInterval: 60000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const dailyPick: DailyPickState | null = dailyPickQ.data?.ok
+    ? dailyPickQ.data
+    : null;
+  const refreshDailyPick = () =>
+    queryClient.invalidateQueries({ queryKey: ["dailyPick"] });
+
+  // Setup of the Day (Home only): the server derives today's one
+  // BTC idea from the real Coinbase candles that closed before
+  // midnight Detroit and the player's live indicator settings —
+  // this query is the only source the Home row and the setup sheet
+  // read. Read-only end to end: the action writes nothing, and
+  // copying the levels to the chart (below) is local state only.
+  const setupQ = useQuery({
+    queryKey: ["dailySetup"],
+    queryFn: () => api.getDailySetup({}),
+    enabled: state.isSuccess,
+    refetchInterval: 60000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const dailySetup: DailySetupState | null = setupQ.data?.ok
+    ? setupQ.data
+    : null;
+
+  // The setup levels the player copied onto their Trade chart.
+  // Persisted locally with their day key so a refresh keeps the
+  // lines; the chart only receives them while the server's setup
+  // is for the same Detroit day (activeChartSetup), so a new day
+  // starts with a clean chart and yesterday's levels are never
+  // tradeable after the fact.
+  const [chartSetup, setChartSetup] = useState<ChartSetupLevels | null>(() => {
+    try {
+      const raw = localStorage.getItem("ptl:chart-setup");
+      if (!raw) return null;
+      const p = JSON.parse(raw) as ChartSetupLevels;
+      return p &&
+        typeof p.dayKey === "string" &&
+        (p.bias === "long" || p.bias === "short") &&
+        [p.entryLow, p.entryHigh, p.stop, p.target].every(
+          (n) => typeof n === "number" && Number.isFinite(n),
+        )
+        ? p
+        : null;
+    } catch {
+      return null;
+    }
+  });
+  const saveChartSetup = (s: ChartSetupLevels | null) => {
+    setChartSetup(s);
+    try {
+      if (s) localStorage.setItem("ptl:chart-setup", JSON.stringify(s));
+      else localStorage.removeItem("ptl:chart-setup");
+    } catch {
+      // Storage unavailable — the lines live in state for the session.
+    }
+  };
+  const activeChartSetup: ChartSetupLevels | null =
+    chartSetup && dailySetup && chartSetup.dayKey === dailySetup.day_key
+      ? chartSetup
+      : null;
+  const copySetupToChart = (s: DailySetup) => {
+    if (!dailySetup) return;
+    saveChartSetup({
+      dayKey: dailySetup.day_key,
+      bias: s.bias,
+      entryLow: s.entry_low,
+      entryHigh: s.entry_high,
+      stop: s.stop,
+      target: s.target,
+    });
+    setDetailSheet(null);
+    go("trade");
+    showToast(
+      "Setup copied to your chart — the entry zone, stop and target are drawn as lines. Nothing was bought, sold, or ordered.",
+    );
+  };
+  const moveChartSetupLine = (
+    which: "entryLow" | "entryHigh" | "stop" | "target",
+    level: number,
+  ) => {
+    setChartSetup((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev, [which]: level };
+      // Moving one zone edge past the other swaps them — the zone
+      // stays a zone, ordered low → high.
+      if (next.entryLow > next.entryHigh) {
+        const t = next.entryLow;
+        next.entryLow = next.entryHigh;
+        next.entryHigh = t;
+      }
+      try {
+        localStorage.setItem("ptl:chart-setup", JSON.stringify(next));
+      } catch {
+        // State still updates; only the refresh-persistence is lost.
+      }
+      return next;
+    });
+  };
 
   // League activity feed (League only): the server derives every
   // entry from the real record — duel results, standings rank
@@ -3756,6 +4357,82 @@ export function App() {
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveSpot, activeBracket]);
+
+  // ---------- indicator alert watcher ----------
+  // Indicator alerts live server-side like price alerts; each row
+  // carries the indicator settings bound when it was set. This
+  // watcher is the only thing that evaluates them, and it evaluates
+  // them ONLY against the real Coinbase hourly candles — the same
+  // 300-candle set the Trade chart warms its indicators on, fetched
+  // read-only through getBtcCandles — computed with each alert's
+  // BOUND settings (indicatorAlertValue), never the player's
+  // current chart settings. Each alert gets a baseline: the first
+  // computed value seen after the alert appears. A fire needs a
+  // real crossing from the baseline's side of the line, and the
+  // server claim (fireIndicatorAlert deletes the row) is what makes
+  // it exactly-once — the toast shows only when the claim wins and
+  // carries the server's message, composed from the stored bound
+  // settings, so a second evaluation, tab, or reload can never
+  // fire it again.
+  const indicatorAlertsQ = useQuery({
+    queryKey: ["indicatorAlerts"],
+    queryFn: () => api.getIndicatorAlerts({}),
+    enabled: state.isSuccess,
+    refetchInterval: 15000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const activeIndAlerts = indicatorAlertsQ.data?.alerts ?? [];
+  const indAlertCandlesQ = useQuery({
+    queryKey: ["candles", "24H", 300],
+    queryFn: () => api.getBtcCandles({ range: "24H", limit: 300 }),
+    enabled: state.isSuccess && activeIndAlerts.length > 0,
+    refetchInterval: 30_000,
+    retry: 2,
+  });
+  const indAlertCandles: Candle[] = indAlertCandlesQ.data?.ok
+    ? indAlertCandlesQ.data.candles
+    : [];
+  const indAlertBaselineRef = useRef<Map<number, number>>(new Map());
+  const indAlertFiringRef = useRef<Set<number>>(new Set());
+  useEffect(() => {
+    if (indAlertCandles.length === 0) return;
+    const closes = indAlertCandles.map((c) => c.close);
+    const baselines = indAlertBaselineRef.current;
+    const liveIds = new Set(activeIndAlerts.map((a) => a.id));
+    for (const id of [...baselines.keys()]) {
+      if (!liveIds.has(id)) baselines.delete(id);
+    }
+    for (const a of activeIndAlerts) {
+      const now = indicatorAlertValue(closes, a);
+      if (now == null) continue;
+      const prev = baselines.get(a.id);
+      baselines.set(a.id, now);
+      if (prev == null || prev === now) continue;
+      const direction = indicatorCrossed(prev, now, a);
+      if (!direction) continue;
+      if (indAlertFiringRef.current.has(a.id)) continue;
+      indAlertFiringRef.current.add(a.id);
+      baselines.delete(a.id);
+      const isRsi = a.kind === "rsi_cross_30" || a.kind === "rsi_cross_70";
+      void api
+        .fireIndicatorAlert({ id: a.id, direction, value: isRsi ? now : null })
+        .then((r) => {
+          if (r.fired && r.message) showToast(r.message);
+          queryClient.invalidateQueries({ queryKey: ["indicatorAlerts"] });
+        })
+        .catch(() => {
+          // Claim didn't land (offline?): restore the baseline so a
+          // later candle read can retry the crossing — and never
+          // toast a fire the server didn't confirm.
+          baselines.set(a.id, prev);
+        })
+        .finally(() => {
+          indAlertFiringRef.current.delete(a.id);
+        });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [indAlertCandles, activeIndAlerts]);
 
   // ---------- duel moments watcher ----------
   // The VS intro and the victory burst fire off REAL duel-record
@@ -4354,6 +5031,108 @@ export function App() {
                 </button>
               ) : null}
 
+              {/* Daily Direction Pick — the third doorway row on
+                  Home: one free daily call, UP or DOWN on BTC's
+                  midnight-to-midnight Detroit close. State comes
+                  from the server's pick record only; the pick,
+                  result, and history live in the sheet. */}
+              {dailyPick ? (
+                <button
+                  type="button"
+                  onClick={() => setDetailSheet({ kind: "dailypick" })}
+                  aria-label="Open the Daily Direction Pick — your free daily call on BTC, up or down by midnight Detroit time"
+                  className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+                >
+                  <span
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                    style={{ background: "linear-gradient(165deg, #33206e 0%, #1a0f3d 100%)" }}
+                    aria-hidden
+                  >
+                    <Icon name="bitcoin" size={22} className="text-[var(--accent)]" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-display block text-[15px] leading-tight font-extrabold">
+                      Daily Direction Pick
+                    </span>
+                    <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                      {dailyPick.today?.settled
+                        ? dailyPick.today.correct
+                          ? `You called ${dailyPick.today.pick.toUpperCase()} — won 10 coins`
+                          : `You called ${dailyPick.today.pick.toUpperCase()} — missed, nothing lost`
+                        : dailyPick.today
+                          ? dailyPick.detroit_hour < 12
+                            ? `You picked ${dailyPick.today.pick.toUpperCase()} · locks at noon · settles at midnight`
+                            : `${dailyPick.today.pick.toUpperCase()} locked · settles at midnight Detroit`
+                          : dailyPick.can_pick
+                            ? "BTC up or down by midnight? Free pick · 10 coins if right"
+                            : "Today's window closed at noon — new pick at midnight"}
+                    </span>
+                  </span>
+                  {dailyPick.today?.settled ? (
+                    <span
+                      className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold"
+                      style={{ color: dailyPick.today.correct ? "var(--accent)" : "var(--dim)" }}
+                    >
+                      {dailyPick.today.correct ? "+10" : "Missed"}
+                    </span>
+                  ) : dailyPick.today ? (
+                    <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--gold)]">
+                      {dailyPick.today.pick.toUpperCase()}
+                    </span>
+                  ) : dailyPick.can_pick ? (
+                    <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
+                      <Icon name="coin" size={12} />
+                      10 free
+                    </span>
+                  ) : null}
+                  <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+                </button>
+              ) : null}
+
+              {/* Setup of the Day — the fourth doorway row on Home:
+                  one computed BTC idea for today (entry zone, stop,
+                  target) derived server-side from real Coinbase
+                  candles and the player's live indicator settings.
+                  The idea lives in the sheet; this row only carries
+                  the bias and the headline readings. */}
+              {dailySetup?.setup ? (
+                <button
+                  type="button"
+                  onClick={() => setDetailSheet({ kind: "setup" })}
+                  aria-label="Open the Setup of the Day — today's computed BTC trade idea with an entry zone, stop and target"
+                  className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+                >
+                  <span
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                    style={{ background: "linear-gradient(165deg, #33206e 0%, #1a0f3d 100%)" }}
+                    aria-hidden
+                  >
+                    <Icon name="target" size={22} className="text-[var(--gold)]" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-display block text-[15px] leading-tight font-extrabold">
+                      Setup of the Day
+                    </span>
+                    <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                      {dailySetup.setup.headline} · RSI({dailySetup.setup.rsi_period}){" "}
+                      {dailySetup.setup.rsi != null ? dailySetup.setup.rsi.toFixed(1) : "—"}{" "}
+                      {dailySetup.setup.rsi_zone}
+                    </span>
+                  </span>
+                  <span
+                    className="mono shrink-0 rounded-full px-2.5 py-1 text-[11px] font-bold"
+                    style={
+                      dailySetup.setup.bias === "long"
+                        ? { background: "rgba(198,241,53,0.16)", color: "var(--accent)" }
+                        : { background: "rgba(255,82,82,0.16)", color: "var(--red)" }
+                    }
+                  >
+                    {dailySetup.setup.bias.toUpperCase()}
+                  </span>
+                  <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+                </button>
+              ) : null}
+
               {rookieDone ? (
                 <FeaturedRooms onChallenge={challengeRival} />
               ) : (
@@ -4437,6 +5216,9 @@ export function App() {
               trades={data.trades}
               balance={data.wallet.balance}
               indicatorSettings={data.profile?.indicator_settings ?? DEFAULT_INDICATOR_SETTINGS}
+              chartSetup={activeChartSetup}
+              onMoveSetupLine={moveChartSetupLine}
+              onClearSetup={() => saveChartSetup(null)}
               setFeedback={setFeedback}
               showToast={showToast}
               refresh={refresh}
@@ -4660,6 +5442,25 @@ export function App() {
             }}
           />
         ) : null}
+        {detailSheet?.kind === "dailypick" && dailyPick ? (
+          <DailyPickSheet
+            pickState={dailyPick}
+            onClose={() => setDetailSheet(null)}
+            onPicked={(msg) => {
+              showToast(msg);
+              refresh();
+              refreshDailyPick();
+            }}
+            onRefused={(msg) => setFeedback(msg)}
+          />
+        ) : null}
+        {detailSheet?.kind === "setup" && dailySetup ? (
+          <SetupSheet
+            setupState={dailySetup}
+            onClose={() => setDetailSheet(null)}
+            onCopy={copySetupToChart}
+          />
+        ) : null}
         {detailSheet?.kind === "shop" ? (
           <CosmeticsSheet
             name={displayName}
@@ -4733,6 +5534,7 @@ export function App() {
               if (trophy) setDetailSheet({ kind: "trophy", trophy });
             }}
             onOpenStreak={() => setDetailSheet({ kind: "quests" })}
+            onOpenPick={() => setDetailSheet({ kind: "dailypick" })}
           />
         ) : null}
         {detailSheet?.kind === "duel" && duelSheetDuel ? (
@@ -5798,14 +6600,17 @@ function useSheetScrollLock() {
   }, []);
 }
 
-// ---------- indicator settings (bottom sheet, opened by tapping
-// an indicator chip on the Trade chart) ----------
-// TradingView-mobile pattern: every chip opens this sheet at its own
-// section. Each parameter gets a − / + stepper AND a slider; the
+// ---------- indicator settings (bottom sheet, opened by the gear
+// on an indicator chip on the Trade chart) ----------
+// Tapping a chip itself switches the chart to that indicator (see
+// switchIndicator in PortfolioSection); the gear opens this sheet
+// at that indicator's section, and the sheet is for changing the
+// numbers. Each parameter gets a − / + stepper AND a slider; the
 // section header previews the live label (RSI(2), BB(20, 2)…). Edits
 // apply to the chart behind the sheet instantly; Save stores them
 // server-side (updateIndicatorSettings) so they survive reloads,
 // Cancel / dismiss restores the settings the sheet opened with.
+// Indicator alerts are still set from their sections here.
 
 function PeriodControl({
   name,
@@ -5864,34 +6669,62 @@ function PeriodControl({
   );
 }
 
-function SettingToggle({
+// One indicator-alert row inside a settings section: the set
+// button (or the already-set state) for that section's event. The
+// alert binds the settings shown in the sheet at tap time — the
+// note says so in plain words, because the binding is the feature:
+// change the period later and the alert still watches the settings
+// it was set with.
+function AlertSetRow({
   label,
-  on,
-  onChange,
+  note,
+  isSet,
+  capReached,
+  busy,
+  onSet,
 }: {
   label: string;
-  on: boolean;
-  onChange: (v: boolean) => void;
+  note: string;
+  isSet: boolean;
+  capReached: boolean;
+  busy: boolean;
+  onSet: () => void;
 }) {
+  if (isSet) {
+    return (
+      <div className="mt-3 border-t border-[var(--border)] pt-3">
+        <p className="flex items-center gap-2 text-sm font-bold text-[var(--accent)]">
+          <Icon name="check" size={14} strokeWidth={2.6} /> Alert set — {label}
+        </p>
+        <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+          {note} Manage it from the bell on the chart.
+        </p>
+      </div>
+    );
+  }
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={on}
-      aria-label={`${label} overlay ${on ? "on" : "off"} — tap to turn ${on ? "off" : "on"}`}
-      onClick={() => onChange(!on)}
-      className="relative h-7 w-12 shrink-0 rounded-full transition-colors"
-      style={{
-        background: on ? "var(--accent)" : "var(--surface3)",
-        boxShadow: on ? "none" : "inset 0 0 0 1px var(--border-strong)",
-      }}
-    >
-      <span
-        className="absolute top-0.5 h-6 w-6 rounded-full bg-white shadow"
-        style={{ left: on ? 22 : 2, transition: "left 160ms ease" }}
-        aria-hidden
-      />
-    </button>
+    <div className="mt-3 border-t border-[var(--border)] pt-3">
+      <button
+        type="button"
+        disabled={busy || capReached}
+        onClick={onSet}
+        aria-label={`Set an indicator alert: ${label}`}
+        className="flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-sm font-bold disabled:opacity-40"
+        style={{
+          background: "rgba(124,92,255,0.16)",
+          color: "#c9bdf5",
+          boxShadow: "inset 0 0 0 1px rgba(124,92,255,0.45)",
+        }}
+      >
+        <Icon name="bell" size={14} strokeWidth={2.2} />
+        Alert me — {label}
+      </button>
+      <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+        {capReached
+          ? "3 indicator alerts are already active — that's the max. Delete one from the bell list on the chart first."
+          : note}
+      </p>
+    </div>
   );
 }
 
@@ -5900,6 +6733,10 @@ function IndicatorSettingsSheet({
   focus,
   saving,
   error,
+  indicatorAlerts,
+  alertError,
+  alertBusy,
+  onSetIndicatorAlert,
   onDraft,
   onSave,
   onClose,
@@ -5908,6 +6745,18 @@ function IndicatorSettingsSheet({
   focus: IndicatorSection;
   saving: boolean;
   error: string;
+  indicatorAlerts: IndicatorAlert[];
+  alertError: string;
+  alertBusy: boolean;
+  onSetIndicatorAlert: (
+    kind: IndicatorAlertKind,
+    bound: {
+      rsiPeriod?: number;
+      macdFast?: number;
+      macdSlow?: number;
+      macdSignal?: number;
+    },
+  ) => void;
   onDraft: (next: IndicatorSettings) => void;
   onSave: () => void;
   onClose: () => void;
@@ -5943,6 +6792,25 @@ function IndicatorSettingsSheet({
   const set = (patch: Partial<IndicatorSettings>) =>
     onDraft({ ...draft, ...patch });
 
+  // Which of this sheet's alerts are already active — matched
+  // against the DRAFT settings shown here, so a button flips to
+  // "Alert set" only for an alert bound to exactly these settings.
+  const alertCapReached = indicatorAlerts.length >= 3;
+  const rsi30Set = indicatorAlerts.some(
+    (a) => a.kind === "rsi_cross_30" && a.rsi_period === draft.rsiPeriod,
+  );
+  const rsi70Set = indicatorAlerts.some(
+    (a) => a.kind === "rsi_cross_70" && a.rsi_period === draft.rsiPeriod,
+  );
+  const macdAlertSet = indicatorAlerts.some(
+    (a) =>
+      a.kind === "macd_cross" &&
+      a.macd_fast === draft.macdFast &&
+      a.macd_slow === draft.macdSlow &&
+      a.macd_signal === draft.macdSignal,
+  );
+  const emaAlertSet = indicatorAlerts.some((a) => a.kind === "ema_cross");
+
   const onDragStart = (e: ReactPointerEvent) => {
     dragStart.current = e.clientY;
     setDragY(0);
@@ -5961,22 +6829,31 @@ function IndicatorSettingsSheet({
   };
   const dragging = dragY != null;
 
-  const sectionHead = (
-    id: IndicatorSection,
-    title: string,
-    note: string,
-    right?: ReactNode,
-  ) => (
-    <div className="flex items-start justify-between gap-3">
+  // Section heads carry the same plate colors as the chart chips:
+  // sky = main-chart overlay, lime = sub-chart pane.
+  const sectionHead = (id: IndicatorSection, title: string, note: string) => {
+    const overlay = id === "ema" || id === "bb";
+    return (
       <div className="min-w-0">
-        <h3 id={`ind-sec-${id}`} className="font-display scroll-mt-3 text-base font-black">
-          {title}
-        </h3>
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 id={`ind-sec-${id}`} className="font-display scroll-mt-3 text-base font-black">
+            {title}
+          </h3>
+          <span
+            className="mono rounded-full px-2 py-0.5 text-[9px] font-bold tracking-widest uppercase"
+            style={
+              overlay
+                ? { background: "var(--family-overlay-dim)", color: "var(--family-overlay-text)", boxShadow: "inset 0 0 0 1px var(--family-overlay-line)" }
+                : { background: "var(--family-pane-dim)", color: "var(--family-pane-text)", boxShadow: "inset 0 0 0 1px var(--family-pane-line)" }
+            }
+          >
+            {overlay ? "Main chart" : "Sub-chart"}
+          </span>
+        </div>
         <p className="mt-0.5 text-xs text-[var(--dim)]">{note}</p>
       </div>
-      {right}
-    </div>
-  );
+    );
+  };
 
   return (
     <div className="fixed inset-0 z-50" role="dialog" aria-modal="true" aria-label="Indicator settings">
@@ -6005,8 +6882,9 @@ function IndicatorSettingsSheet({
           <div className="flex items-start justify-between gap-3">
             <div>
               <h2 className="font-display text-xl font-black">Indicator settings</h2>
+
               <p className="mt-0.5 text-sm text-[var(--dim)]">
-                Computed live from the real Coinbase candles. Changes preview on the chart as you go.
+                Change the numbers here — computed live from the real Coinbase candles, previewing on the chart as you go. Tap an indicator chip on the chart to switch to it.
               </p>
             </div>
             <button
@@ -6020,49 +6898,26 @@ function IndicatorSettingsSheet({
             </button>
           </div>
 
-          {/* Which oscillator pane shows under the price chart */}
-          <div className="mt-4 rounded-2xl bg-[var(--surface2)] p-4">
-            <p className={labelCls}>Oscillator pane</p>
-            <p className="mt-0.5 text-xs text-[var(--dim)]">
-              One pane at a time under the price chart — pick which oscillator lives there.
-            </p>
-            <div className="mt-2.5 flex flex-wrap gap-2" role="group" aria-label="Oscillator pane choice">
-              {(["rsi", "macd", "stoch"] as OscillatorKind[]).map((kind) => {
-                const selected = draft.oscillator === kind;
-                return (
-                  <button
-                    key={`${kind}-${selected}`}
-                    type="button"
-                    aria-pressed={selected}
-                    aria-label={`Show ${oscillatorLabel(draft, kind)} in the oscillator pane`}
-                    onClick={() => set({ oscillator: kind })}
-                    className={`rounded-full px-3.5 py-2 text-xs font-bold ${selected ? "chip-pop" : ""}`}
-                    style={
-                      selected
-                        ? { background: "var(--accent)", color: "var(--accent-ink)" }
-                        : { background: "var(--surface3)", color: "var(--dim)", boxShadow: "inset 0 0 0 1px var(--border)" }
-                    }
-                  >
-                    {oscillatorLabel(draft, kind)}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
           {/* EMA overlay */}
-          <div className="mt-3 rounded-2xl bg-[var(--surface2)] p-4">
+          <div className="mt-4 rounded-2xl bg-[var(--surface2)] p-4">
             {sectionHead(
               "ema",
               emaLabel(draft),
-              "Exponential moving average drawn over the price candles.",
-              <SettingToggle label={emaLabel(draft)} on={draft.emaOn} onChange={(v) => set({ emaOn: v })} />,
+              `Exponential moving average drawn over the price candles. The line is ${draft.emaOn ? "on" : "off"} right now — tap the EMA chip on the chart to ${draft.emaOn ? "hide" : "show"} it.`,
             )}
             <PeriodControl
               name="EMA period"
               value={draft.emaPeriod}
               field={FIELDS.updateIndicatorSettings.emaPeriod}
               onChange={(v) => set({ emaPeriod: clamp(Math.round(v), 2, 200) })}
+            />
+            <AlertSetRow
+              label="EMA(9) crosses EMA(21)"
+              note="One-shot, checked against the real Coinbase hourly candles. The pair is fixed at EMA(9) and EMA(21) — it doesn't follow your EMA overlay period above."
+              isSet={emaAlertSet}
+              capReached={alertCapReached}
+              busy={alertBusy}
+              onSet={() => onSetIndicatorAlert("ema_cross", {})}
             />
           </div>
 
@@ -6071,8 +6926,7 @@ function IndicatorSettingsSheet({
             {sectionHead(
               "bb",
               bbLabel(draft),
-              "Bands hug price at ± standard deviations from the moving average — they widen when BTC gets wild.",
-              <SettingToggle label={bbLabel(draft)} on={draft.bbOn} onChange={(v) => set({ bbOn: v })} />,
+              `Bands hug price at ± standard deviations from the moving average — they widen when BTC gets wild. The bands are ${draft.bbOn ? "on" : "off"} right now — tap the BB chip on the chart to ${draft.bbOn ? "hide" : "show"} them.`,
             )}
             <PeriodControl
               name="BB period"
@@ -6103,6 +6957,26 @@ function IndicatorSettingsSheet({
               field={FIELDS.updateIndicatorSettings.rsiPeriod}
               onChange={(v) => set({ rsiPeriod: clamp(Math.round(v), 2, 100) })}
             />
+            <AlertSetRow
+              label={`${rsiLabel(draft)} crosses 30`}
+              note={`One-shot, checked against the real Coinbase hourly candles. The alert keeps ${rsiLabel(draft)} exactly as shown here — change your RSI period later and this alert still watches ${rsiLabel(draft)}.`}
+              isSet={rsi30Set}
+              capReached={alertCapReached}
+              busy={alertBusy}
+              onSet={() =>
+                onSetIndicatorAlert("rsi_cross_30", { rsiPeriod: draft.rsiPeriod })
+              }
+            />
+            <AlertSetRow
+              label={`${rsiLabel(draft)} crosses 70`}
+              note={`One-shot, checked against the real Coinbase hourly candles. The alert keeps ${rsiLabel(draft)} exactly as shown here — change your RSI period later and this alert still watches ${rsiLabel(draft)}.`}
+              isSet={rsi70Set}
+              capReached={alertCapReached}
+              busy={alertBusy}
+              onSet={() =>
+                onSetIndicatorAlert("rsi_cross_70", { rsiPeriod: draft.rsiPeriod })
+              }
+            />
           </div>
 
           {/* MACD */}
@@ -6130,6 +7004,20 @@ function IndicatorSettingsSheet({
               field={FIELDS.updateIndicatorSettings.macdSignal}
               onChange={(v) => set({ macdSignal: clamp(Math.round(v), 2, 50) })}
             />
+            <AlertSetRow
+              label={`${macdLabel(draft)} crosses its signal line`}
+              note={`One-shot, checked against the real Coinbase hourly candles. The alert keeps ${macdLabel(draft)} exactly as shown here — change your MACD settings later and this alert still watches ${macdLabel(draft)}.`}
+              isSet={macdAlertSet}
+              capReached={alertCapReached}
+              busy={alertBusy}
+              onSet={() =>
+                onSetIndicatorAlert("macd_cross", {
+                  macdFast: draft.macdFast,
+                  macdSlow: draft.macdSlow,
+                  macdSignal: draft.macdSignal,
+                })
+              }
+            />
           </div>
 
           {/* Stochastic */}
@@ -6152,6 +7040,12 @@ function IndicatorSettingsSheet({
               onChange={(v) => set({ stochDPeriod: clamp(Math.round(v), 1, 50) })}
             />
           </div>
+
+          {alertError ? (
+            <p role="alert" className="mono mt-4 rounded-2xl border border-[var(--red)] px-3 py-2.5 text-[13px] text-[var(--red)]">
+              {alertError}
+            </p>
+          ) : null}
 
           {error ? (
             <p role="alert" className="mono mt-4 rounded-2xl border border-[var(--red)] px-3 py-2.5 text-[13px] text-[var(--red)]">
@@ -6708,6 +7602,9 @@ function PortfolioSection({
   trades,
   balance,
   indicatorSettings,
+  chartSetup,
+  onMoveSetupLine,
+  onClearSetup,
   setFeedback,
   showToast,
   refresh,
@@ -6716,6 +7613,16 @@ function PortfolioSection({
   trades: State["trades"];
   balance: number;
   indicatorSettings: IndicatorSettings;
+  // Setup of the Day levels copied onto this chart (App-owned,
+  // day-checked there): drawn by MarketChart, movable from its pin
+  // menu, cleared from the strip under the chart. Local chart state
+  // only — nothing here can place an order or move coins.
+  chartSetup: ChartSetupLevels | null;
+  onMoveSetupLine: (
+    which: "entryLow" | "entryHigh" | "stop" | "target",
+    level: number,
+  ) => void;
+  onClearSetup: () => void;
   setFeedback: (s: string) => void;
   showToast: (s: string) => void;
   refresh: () => void;
@@ -6796,6 +7703,56 @@ function PortfolioSection({
       if (r.ok) showToast(r.message);
       else setFeedback(r.message);
       refreshAlerts();
+    },
+    onError: () => setFeedback("That alert didn't delete — try again."),
+  });
+
+  // Indicator alerts (one-shot, stored server-side like the price
+  // alerts): set from the indicator settings sheets — each sheet's
+  // alert button binds the settings shown in that sheet — listed
+  // and deleted in the same alerts sheet as price alerts, and fired
+  // by the app-level watcher off the real Coinbase hourly candles.
+  // This query shares its cache key with the watcher, so a set,
+  // fire, or delete lands everywhere instantly.
+  const indAlertsQ = useQuery({
+    queryKey: ["indicatorAlerts"],
+    queryFn: () => api.getIndicatorAlerts({}),
+    staleTime: 10_000,
+  });
+  const indicatorAlerts: IndicatorAlert[] = indAlertsQ.data?.alerts ?? [];
+  const [indAlertError, setIndAlertError] = useState("");
+  const refreshIndAlerts = () =>
+    queryClient.invalidateQueries({ queryKey: ["indicatorAlerts"] });
+  const createIndAlertMut = useMutation({
+    mutationFn: (a: {
+      kind: IndicatorAlertKind;
+      rsiPeriod?: number;
+      macdFast?: number;
+      macdSlow?: number;
+      macdSignal?: number;
+    }) => api.createIndicatorAlert(a),
+    onSuccess: (r) => {
+      if (r.ok) {
+        showToast(r.message);
+        setIndAlertError("");
+      } else {
+        // The refusal shows inside the settings sheet (where the
+        // button lives) AND on the persistent feedback line, so it
+        // is still there after the sheet closes.
+        setIndAlertError(r.message);
+        setFeedback(r.message);
+      }
+      refreshIndAlerts();
+    },
+    onError: () =>
+      setIndAlertError("That alert didn't save — check your connection and try again."),
+  });
+  const deleteIndAlertMut = useMutation({
+    mutationFn: (id: number) => api.deleteIndicatorAlert({ id }),
+    onSuccess: (r) => {
+      if (r.ok) showToast(r.message);
+      else setFeedback(r.message);
+      refreshIndAlerts();
     },
     onError: () => setFeedback("That alert didn't delete — try again."),
   });
@@ -6945,6 +7902,11 @@ function PortfolioSection({
   // highlight can never drift onto neighbouring candles when the
   // window refreshes.
   const [patternsOpen, setPatternsOpen] = useState(false);
+  // Chart Intelligence: the read sheet's open state. The read
+  // itself is derived below from the live candles + settings on
+  // every render; the chart draws its levels only while this is
+  // true, and opening/closing it mutates nothing.
+  const [readOpen, setReadOpen] = useState(false);
   const [radarExpandedEnd, setRadarExpandedEnd] = useState<number | null>(null);
   const [radarPick, setRadarPick] = useState<{
     name: string;
@@ -6961,6 +7923,11 @@ function PortfolioSection({
     : false;
   const patternHits = scanPatterns(candles, lastForming);
   const patternGroups = groupPatternHits(patternHits);
+  // Chart Intelligence read — computed from the exact candles in
+  // view, the full fetched history (indicator warm-up), and the
+  // player's live settings, on every render. Pure derivation: no
+  // state, no storage, no side effects.
+  const chartRead = computeChartRead(candles, allCandles, indSettings, patternHits);
   // RSI context for a hit, from the player's LIVE indicator
   // settings: Wilder RSI over the full fetched history (the same
   // warm-up the chart's own RSI uses), read at the pattern's last
@@ -6998,6 +7965,7 @@ function PortfolioSection({
   const openIndSheet = (section: IndicatorSection) => {
     indSnapshot.current = indSettings;
     setIndError("");
+    setIndAlertError("");
     setIndFocus(section);
   };
   const closeIndSheet = () => {
@@ -7005,6 +7973,81 @@ function PortfolioSection({
     setIndSettings(indSnapshot.current);
     setIndFocus(null);
     setIndError("");
+  };
+
+  // Tap a chip = switch to that indicator, right on the chart — no
+  // sheet. RSI / MACD / Stochastic swap the one oscillator pane
+  // under the price chart; EMA / BB toggle their overlay line on
+  // the price chart. The gear on the chip is what opens the
+  // settings sheet (the numbers). A switch applies instantly and
+  // persists through the same updateIndicatorSettings save the
+  // sheet uses, so it sticks across reloads — silently, no toast.
+  // Saves are serialized (a tap mid-save queues behind it, latest
+  // wins) so rapid switching can never land out of order and
+  // resurrect an older setup on the next load.
+  const switchSaveRef = useRef<{
+    saving: boolean;
+    queued: { next: IndicatorSettings; prev: IndicatorSettings } | null;
+  }>({ saving: false, queued: null });
+  const persistIndicatorSwitch = (
+    next: IndicatorSettings,
+    prev: IndicatorSettings,
+  ) => {
+    const queue = switchSaveRef.current;
+    if (queue.saving) {
+      queue.queued = { next, prev };
+      return;
+    }
+    queue.saving = true;
+    void (async () => {
+      let current = { next, prev };
+      for (;;) {
+        try {
+          const r = await api.updateIndicatorSettings(current.next);
+          if (!r.ok) throw new Error(r.message);
+          refresh();
+        } catch (e) {
+          // Only revert when the player hasn't already switched
+          // again — a queued switch carries the full newer setup
+          // and its save below is what settles the state.
+          if (!queue.queued) {
+            setIndSettings((s) => (s === current.next ? current.prev : s));
+            setFeedback(
+              e instanceof Error && e.message
+                ? e.message
+                : "That indicator switch didn't save — check your connection and try again.",
+            );
+          }
+        }
+        const queued = queue.queued;
+        queue.queued = null;
+        if (!queued) break;
+        current = queued;
+      }
+      queue.saving = false;
+    })();
+  };
+  const switchIndicator = (section: IndicatorSection) => {
+    const prev = indSettings;
+    let next: IndicatorSettings;
+    switch (section) {
+      case "ema":
+        next = { ...prev, emaOn: !prev.emaOn };
+        break;
+      case "bb":
+        next = { ...prev, bbOn: !prev.bbOn };
+        break;
+      case "rsi":
+      case "macd":
+      case "stoch":
+        // Already the pane on show — tapping it again keeps it
+        // there (the pane always shows one oscillator).
+        if (prev.oscillator === section) return;
+        next = { ...prev, oscillator: section };
+        break;
+    }
+    setIndSettings(next);
+    persistIndicatorSwitch(next, prev);
   };
 
   const btcPos = positions.find((p) => p.symbol.toUpperCase() === "BTC");
@@ -7160,50 +8203,116 @@ function PortfolioSection({
           )}
         </p>
 
-        {/* Chart-type switch — sliding pill (Bencho) */}
+        {/* Chart-type switch — sliding pill (Bencho). Violet family:
+            chart type is its own plate, apart from the sky
+            main-chart overlays and the lime sub-chart indicators
+            below. Selected segment is solid violet; the track and
+            unselected labels carry the dim violet tint. */}
         <div className="mt-3">
           <SlidingSegmented<ChartType>
             options={[["candles", "Candles"], ["line", "Line"], ["heikin", "Heikin-Ashi"]]}
             value={chartType}
             onChange={setChartType}
             ariaLabel="Chart type"
-            pillFor={() => "var(--accent)"}
-            textFor={() => "var(--accent-ink)"}
+            pillFor={() => "var(--family-type)"}
+            textFor={() => "var(--on-family-type)"}
+            trackStyle={{
+              background: "var(--family-type-dim)",
+              boxShadow: "inset 0 0 0 1px var(--family-type-line)",
+            }}
+            inactiveText="var(--family-type-text)"
           />
         </div>
-        {/* Indicator chips — labels always show the live settings;
-            tapping any chip opens the settings sheet at that
-            indicator. A chip glows when its indicator is live on the
-            chart (overlay on, or the pane's active oscillator). */}
+        {/* Indicator chips — labels always show the live settings.
+            Tapping a chip switches the chart to that indicator:
+            RSI / MACD / Stoch swap the oscillator pane, EMA / BB
+            toggle their overlay line. The small gear on each chip
+            opens the settings sheet at that indicator, where the
+            numbers change. Two color families, grouped by plate:
+            main-chart overlays (EMA / BB) are sky, sub-chart pane
+            indicators (RSI / MACD / Stoch) are lime. Live = solid
+            family fill with dark text; off / inactive = dim family
+            tint + outline, so the family reads either way. */}
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Chart indicators — tap one to adjust it">
-            <span className="mono mr-0.5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">Indicators</span>
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Chart indicators — sky chips draw on the main chart, lime chips fill the sub-chart pane; tap one to show it, tap its gear to change its numbers">
             {(
               [
                 ["ema", emaLabel(indSettings), indSettings.emaOn],
+                ["bb", bbLabel(indSettings), indSettings.bbOn],
                 ["rsi", rsiLabel(indSettings), indSettings.oscillator === "rsi"],
                 ["macd", macdLabel(indSettings), indSettings.oscillator === "macd"],
-                ["bb", bbLabel(indSettings), indSettings.bbOn],
                 ["stoch", stochLabel(indSettings), indSettings.oscillator === "stoch"],
               ] as Array<[IndicatorSection, string, boolean]>
-            ).map(([section, label, live]) => (
-              <button
-                key={`${section}-${label}-${live}`}
-                type="button"
-                aria-label={`${label} settings — tap to adjust`}
-                onClick={() => openIndSheet(section)}
-                className={`rounded-full px-3 py-1.5 text-xs font-bold ${live ? "chip-pop" : ""}`}
-                style={live ? { background: "var(--surface3)", color: "var(--text)", boxShadow: "inset 0 0 0 1px var(--accent)" } : { background: "var(--surface2)", color: "var(--faint)", boxShadow: "inset 0 0 0 1px var(--border)" }}
-              >
-                {label}
-              </button>
-            ))}
+            ).map(([section, label, live], chipIdx) => {
+              const overlay = section === "ema" || section === "bb";
+              const fam = overlay
+                ? {
+                    solid: "var(--family-overlay)",
+                    onSolid: "var(--on-family-overlay)",
+                    dim: "var(--family-overlay-dim)",
+                    line: "var(--family-overlay-line)",
+                    text: "var(--family-overlay-text)",
+                    dividerLive: "rgba(3,42,63,0.3)",
+                  }
+                : {
+                    solid: "var(--family-pane)",
+                    onSolid: "var(--on-family-pane)",
+                    dim: "var(--family-pane-dim)",
+                    line: "var(--family-pane-line)",
+                    text: "var(--family-pane-text)",
+                    dividerLive: "rgba(10,15,0,0.25)",
+                  };
+              return (
+                <span key={`${section}-wrap`} className="contents">
+                  {chipIdx === 0 ? (
+                    <span className="mono mr-0.5 text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--family-overlay-text)" }}>Main</span>
+                  ) : chipIdx === 2 ? (
+                    <span className="mono mr-0.5 ml-1 text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--family-pane-text)" }}>Sub</span>
+                  ) : null}
+                <span
+                  key={`${section}-${label}-${live}`}
+                  className={`inline-flex items-stretch overflow-hidden rounded-full text-xs font-bold ${live ? "chip-pop" : ""}`}
+                  style={live ? { background: fam.solid, color: fam.onSolid } : { background: fam.dim, color: fam.text, boxShadow: `inset 0 0 0 1px ${fam.line}` }}
+                >
+                  <button
+                    type="button"
+                    aria-pressed={live}
+                    aria-label={
+                      overlay
+                        ? `${label} overlay ${live ? "on" : "off"} — tap to turn it ${live ? "off" : "on"}`
+                        : live
+                          ? `${label} — showing in the oscillator pane`
+                          : `Show ${label} in the oscillator pane`
+                    }
+                    onClick={() => switchIndicator(section)}
+                    className="py-1.5 pr-1.5 pl-3"
+                  >
+                    {label}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`${label} settings — tap to change its numbers`}
+                    onClick={() => openIndSheet(section)}
+                    className="grid place-items-center pr-2.5 pl-1.5"
+                    style={{
+                      color: live ? fam.onSolid : fam.text,
+                      borderLeft: `1px solid ${live ? fam.dividerLive : fam.line}`,
+                    }}
+                  >
+                    <Icon name="gear" size={13} strokeWidth={2} />
+                  </button>
+                </span>
+                </span>
+              );
+            })}
           </div>
           {/* Pattern Radar: scans the visible candles for classic
-              candlestick patterns. Violet chip, apart from the
-              indicator settings chips — it opens the radar sheet,
-              it doesn't adjust anything. The gold badge counts the
-              pattern groups the live scan just found. */}
+              candlestick patterns. Neutral chip, apart from the
+              indicator chips — violet now means chart type and lime
+              means sub-chart indicator, so the action chips stay
+              grey. It opens the radar sheet; it doesn't switch or
+              adjust anything. The gold badge counts the pattern
+              groups the live scan just found. */}
           <button
             type="button"
             onClick={() => {
@@ -7218,8 +8327,8 @@ function PortfolioSection({
                 ? `Pattern Radar — ${patternGroups.length} candlestick ${patternGroups.length === 1 ? "pattern" : "patterns"} found on the chart, tap to view`
                 : "Pattern Radar — scan the chart candles for candlestick patterns"
             }
-            className="relative flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold text-[#c9bdf5]"
-            style={{ background: "var(--purple-card2)", boxShadow: "inset 0 0 0 1px var(--violet)" }}
+            className="relative flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold text-[var(--text)]"
+            style={{ background: "var(--surface2)", boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
           >
             <Icon name="candles" size={13} strokeWidth={2} />
             Patterns
@@ -7229,12 +8338,37 @@ function PortfolioSection({
               </span>
             ) : null}
           </button>
+          {/* Chart Intelligence: a pre-trade read of the candles in
+              view, computed from the player's live indicator
+              settings. Neutral chip next to Patterns (lime is the
+              sub-chart family now) — it opens the read sheet and
+              changes nothing. */}
+          <button
+            type="button"
+            onClick={() => {
+              setReadOpen(true);
+              void candlesQ.refetch();
+            }}
+            aria-label="Read My Chart — a computed pre-trade read of the chart: trend, support and resistance, the strongest pattern, and a buy, sell or wait call with confidence"
+            className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold text-[var(--text)]"
+            style={{ background: "var(--surface2)", boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+          >
+            <Icon name="signal" size={13} strokeWidth={2} />
+            Read
+          </button>
         </div>
-        <p className="mono mt-1 text-[10px] text-[var(--faint)]">Tap an indicator to adjust its period</p>
+        <p className="mono mt-1 text-[10px] leading-relaxed text-[var(--faint)]">
+          <span style={{ color: "var(--family-type-text)" }}>Violet = chart type</span>
+          {" · "}
+          <span style={{ color: "var(--family-overlay-text)" }}>sky = main chart</span>
+          {" · "}
+          <span style={{ color: "var(--family-pane-text)" }}>lime = sub-chart</span>
+          {" — tap an indicator to show it, tap its gear to change the numbers"}
+        </p>
 
         <div className="mt-3">
           {candles.length >= 2 ? (
-            <MarketChart candles={allCandles} displayCount={displayCount} chartType={chartType} settings={indSettings} onScrub={setScrubCandle} alerts={priceAlerts} onSetAlert={(level, direction) => createAlertMut.mutate({ level, direction })} limitOrders={limitOrders} onSetLimitOrder={(level, side, coins) => createOrderMut.mutate({ level, side, coins })} bracket={bracket} onSetBracketLeg={pinBracketLeg} highlightTs={radarPick?.ts} />
+            <MarketChart candles={allCandles} displayCount={displayCount} chartType={chartType} settings={indSettings} onScrub={setScrubCandle} alerts={priceAlerts} onSetAlert={(level, direction) => createAlertMut.mutate({ level, direction })} limitOrders={limitOrders} onSetLimitOrder={(level, side, coins) => createOrderMut.mutate({ level, side, coins })} bracket={bracket} onSetBracketLeg={pinBracketLeg} highlightTs={radarPick?.ts} readLevels={readOpen && chartRead ? { support: chartRead.support, resistance: chartRead.resistance } : null} setupLevels={chartSetup} onMoveSetupLine={onMoveSetupLine} />
           ) : candlesQ.isPending ? (
             <div role="status" aria-label="Loading real BTC candles from Coinbase">
               <div className="skeleton h-[190px] rounded-2xl" />
@@ -7302,18 +8436,58 @@ function PortfolioSection({
             <p className="mono mt-1 text-[11px] leading-relaxed text-[#c9bdf5]">{radarPick.rsiLine}</p>
           </div>
         ) : null}
+        {chartSetup ? (
+          <div
+            className="mt-2 rounded-2xl px-3 py-2.5"
+            style={{ background: "var(--purple-card2)", boxShadow: "inset 0 0 0 1px rgba(124,92,255,0.5)" }}
+            aria-live="polite"
+          >
+            <div className="flex items-center gap-2">
+              <span
+                className="mono rounded-full px-2 py-0.5 text-[9px] font-bold tracking-widest uppercase"
+                style={
+                  chartSetup.bias === "long"
+                    ? { background: "rgba(198,241,53,0.16)", color: "var(--accent)" }
+                    : { background: "rgba(255,82,82,0.16)", color: "var(--red)" }
+                }
+              >
+                {chartSetup.bias}
+              </span>
+              <p className="min-w-0 flex-1 text-sm font-bold break-words">
+                Setup of the Day — on your chart
+                <span className="mono ml-2 text-[11px] font-semibold text-[var(--dim)]">
+                  violet zone · red stop · lime target
+                </span>
+              </p>
+              <button
+                type="button"
+                onClick={onClearSetup}
+                aria-label="Remove the copied setup lines from the chart"
+                className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[var(--surface)] text-[var(--dim)]"
+                style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+              >
+                <Icon name="x" size={13} />
+              </button>
+            </div>
+            <p className="mono mt-1.5 text-[11px] leading-relaxed text-[#c9bdf5]">
+              Entry ${fmtPrice(chartSetup.entryLow)} – ${fmtPrice(chartSetup.entryHigh)} · Stop ${fmtPrice(chartSetup.stop)} · Target ${fmtPrice(chartSetup.target)}. Scrub the chart and pin a price to move any line. Copying the setup placed no order and spent no coins — trade the idea with the Buy / Sell chips or the ticket below.
+            </p>
+          </div>
+        ) : null}
         <div className="mt-3 flex items-center gap-2">
           <span className="flex shrink-0 items-center gap-1.5 px-1 text-xs font-bold text-[var(--dim)]">
             <span className="live-dot h-1.5 w-1.5 rounded-full bg-[var(--accent)]" aria-hidden /> Live
           </span>
           <div className="min-w-0 flex-1">
+            {/* Range selector: neutral white/grey — lime belongs to
+                the sub-chart indicators alone. */}
             <SlidingSegmented<CandleRange>
               options={[["24H", "24H"], ["7D", "7D"], ["1M", "1M"]]}
               value={range}
               onChange={setRange}
               ariaLabel="Chart range"
-              pillFor={() => "var(--accent)"}
-              textFor={() => "var(--accent-ink)"}
+              pillFor={() => "var(--family-range)"}
+              textFor={() => "var(--on-family-range)"}
             />
           </div>
           <button
@@ -7329,12 +8503,12 @@ function PortfolioSection({
             type="button"
             className="relative grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface2)] text-[var(--dim)]"
             onClick={() => setAlertsOpen(true)}
-            aria-label={priceAlerts.length > 0 ? `Price alerts — ${priceAlerts.length} of 3 active, tap to manage` : "Price alerts — none active, tap to view"}
+            aria-label={priceAlerts.length + indicatorAlerts.length > 0 ? `Alerts — ${priceAlerts.length + indicatorAlerts.length} active (${priceAlerts.length} price, ${indicatorAlerts.length} indicator), tap to manage` : "Alerts — none active, tap to view"}
           >
             <Icon name="bell" size={17} strokeWidth={2.2} />
-            {priceAlerts.length > 0 ? (
+            {priceAlerts.length + indicatorAlerts.length > 0 ? (
               <span className="mono absolute -top-1 -right-1 grid h-4 min-w-4 place-items-center rounded-full bg-[var(--gold)] px-0.5 text-[9px] font-bold text-[#1a1200]" aria-hidden>
-                {priceAlerts.length}
+                {priceAlerts.length + indicatorAlerts.length}
               </span>
             ) : null}
           </button>
@@ -7684,18 +8858,66 @@ function PortfolioSection({
 
       {alertsOpen ? (
         <BottomSheet
-          label="Price alerts"
-          title="Price alerts"
-          subtitle="One-shot BTC/USD alerts, checked against the live Coinbase spot price while the app is open. An alert fires once, then clears itself."
+          label="Alerts"
+          title="Alerts"
+          subtitle="One-shot BTC/USD alerts, checked while the app is open. Price alerts watch the live Coinbase spot price; indicator alerts watch the real Coinbase hourly candles, computed with the settings each alert was set with. An alert fires once, then clears itself."
           onClose={() => setAlertsOpen(false)}
         >
+          <p className={`${labelCls} mt-5`}>Indicator alerts</p>
+          {indicatorAlerts.length === 0 ? (
+            <p className="mt-2 rounded-2xl bg-[var(--surface2)] px-4 py-4 text-sm text-[var(--dim)]">
+              None set. Tap the gear on an indicator's chart chip to open its
+              settings — RSI, MACD, and the EMA section each carry their own{" "}
+              <span className="font-bold" style={{ color: "#c9bdf5" }}>Alert me</span>{" "}
+              button, bound to the settings shown there.
+            </p>
+          ) : (
+            <div className="mt-2 space-y-2">
+              {indicatorAlerts.map((a) => (
+                <div
+                  key={a.id}
+                  className="flex items-center gap-3 rounded-2xl bg-[var(--surface2)] px-4 py-3"
+                >
+                  <span
+                    className="grid h-9 w-9 shrink-0 place-items-center rounded-full"
+                    style={{
+                      background: "rgba(124,92,255,0.16)",
+                      color: "#c9bdf5",
+                    }}
+                    aria-hidden
+                  >
+                    <Icon name="signal" size={15} strokeWidth={2.2} />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="mono text-sm font-bold break-words">
+                      {indicatorAlertLabel(a)}
+                    </p>
+                    <p className="mono text-[11px] text-[var(--faint)]">
+                      Set {fmtDetroitTime(new Date(a.created_at).getTime() / 1000)} ET · watches these exact settings, even if yours change
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={deleteIndAlertMut.isPending}
+                    onClick={() => deleteIndAlertMut.mutate(a.id)}
+                    aria-label={`Delete indicator alert: ${indicatorAlertLabel(a)}`}
+                    className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface)] text-[var(--red)] disabled:opacity-40"
+                    style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+                  >
+                    <Icon name="x" size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          <p className={`${labelCls} mt-5`}>Price alerts</p>
           {priceAlerts.length === 0 ? (
-            <p className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-5 text-center text-sm text-[var(--dim)]">
-              No active alerts. Scrub the chart to a price, release, and tap{" "}
+            <p className="mt-2 rounded-2xl bg-[var(--surface2)] px-4 py-4 text-sm text-[var(--dim)]">
+              None set. Scrub the chart to a price, release, and tap{" "}
               <span className="font-bold text-[var(--gold)]">+ Alert</span> to set one.
             </p>
           ) : (
-            <div className="mt-4 space-y-2">
+            <div className="mt-2 space-y-2">
               {priceAlerts.map((a) => (
                 <div
                   key={a.id}
@@ -7737,7 +8959,7 @@ function PortfolioSection({
             </div>
           )}
           <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
-            {priceAlerts.length} of 3 active · deleting an alert means it never fires
+            Price alerts {priceAlerts.length} of 3 · Indicator alerts {indicatorAlerts.length} of 3 — each kind has its own max of 3 · deleting an alert means it never fires
           </p>
         </BottomSheet>
       ) : null}
@@ -7845,6 +9067,168 @@ function PortfolioSection({
           <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
             {limitOrders.length} of 3 limit orders active{bracket ? " · bracket active" : ""} · deleting an order means it never fills · cancelling the bracket clears both legs at once
           </p>
+        </BottomSheet>
+      ) : null}
+
+      {readOpen ? (
+        <BottomSheet
+          label="Read My Chart"
+          title="Read My Chart"
+          subtitle={`A computed pre-trade read of the ${candles.length} real Coinbase candles in view (${range} view) and your live indicator settings. The support and resistance lines are on your chart while this sheet is open.`}
+          onClose={() => setReadOpen(false)}
+        >
+          {!chartRead ? (
+            <p className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-5 text-center text-sm text-[var(--dim)]">
+              Coinbase candles aren't loaded right now, so there's nothing honest to read. The read is computed from the same candles the chart draws — once they're back, so is the read.
+            </p>
+          ) : (
+            <>
+              {/* Verdict */}
+              <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className="mono rounded-full px-3 py-1.5 text-sm font-black tracking-wide uppercase"
+                    style={
+                      chartRead.verdict === "buy"
+                        ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                        : chartRead.verdict === "sell"
+                          ? { background: "var(--red)", color: "#ffffff" }
+                          : { background: "var(--gold)", color: "#1a1200" }
+                    }
+                  >
+                    {chartRead.verdict === "wait" ? "Wait" : chartRead.verdict}
+                  </span>
+                  <span className="mono text-sm font-bold text-[#d8cff7]">
+                    {chartRead.confidence}% confidence
+                  </span>
+                  <span className="mono ml-auto text-[11px] text-[#b7a6ff]">
+                    BTC ${fmtPrice(chartRead.lastPrice)}
+                  </span>
+                </div>
+                <div className="mt-3 h-2.5 overflow-hidden rounded-full bg-black/30">
+                  <div
+                    className="bar-anim h-full rounded-full"
+                    style={{
+                      width: `${chartRead.confidence}%`,
+                      background:
+                        chartRead.verdict === "buy"
+                          ? "var(--accent)"
+                          : chartRead.verdict === "sell"
+                            ? "var(--red)"
+                            : "var(--gold)",
+                    }}
+                  />
+                </div>
+                <p className="mt-2.5 text-sm leading-relaxed text-[#e6e0fa]">{chartRead.trendLine}</p>
+                <p className="mono mt-2 flex items-start gap-1.5 text-[12px] leading-relaxed font-semibold text-[var(--gold)]">
+                  <Icon name="target" size={14} className="mt-px shrink-0" />
+                  {chartRead.flipLine}
+                </p>
+              </div>
+
+              {/* Key levels */}
+              <p className={`${labelCls} mt-5`}>Key levels — from these candles</p>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <div className="rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                  <p className="mono text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--gold)" }}>
+                    Resistance
+                  </p>
+                  <p className="mono mt-1 text-lg leading-none font-bold">${fmtPrice(chartRead.resistance)}</p>
+                  <p className="mono mt-1 text-[11px] text-[var(--dim)]">
+                    {chartRead.resistanceDistPct >= 0 ? "+" : ""}{chartRead.resistanceDistPct.toFixed(2)}% above price · gold line on the chart
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                  <p className="mono text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--teal)" }}>
+                    Support
+                  </p>
+                  <p className="mono mt-1 text-lg leading-none font-bold">${fmtPrice(chartRead.support)}</p>
+                  <p className="mono mt-1 text-[11px] text-[var(--dim)]">
+                    {chartRead.supportDistPct.toFixed(2)}% below price · teal line on the chart
+                  </p>
+                </div>
+              </div>
+              <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+                Nearest swing high / low in the visible window (a candle whose high or low tops its 5-candle neighbourhood), falling back to the window's high / low when no swing sits on that side.
+              </p>
+
+              {/* Indicator readings — the player's LIVE settings */}
+              <p className={`${labelCls} mt-5`}>Your indicators, right now</p>
+              <div className="mt-2 space-y-2">
+                <div className="flex items-baseline justify-between gap-2 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                  <span className="mono text-sm font-bold">{rsiLabel(indSettings)}</span>
+                  <span className="mono text-sm font-bold" style={{ color: chartRead.rsi != null && chartRead.rsi >= 70 ? "var(--red)" : chartRead.rsi != null && chartRead.rsi <= 30 ? "var(--accent)" : "var(--text)" }}>
+                    {chartRead.rsi != null
+                      ? `${chartRead.rsi.toFixed(1)} — ${chartRead.rsi >= 70 ? "overbought" : chartRead.rsi <= 30 ? "oversold" : "mid-range"}`
+                      : "warming up"}
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between gap-2 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                  <span className="mono text-sm font-bold">{emaLabel(indSettings)}</span>
+                  <span className="mono text-sm font-bold">
+                    {chartRead.ema != null
+                      ? `$${fmtPrice(chartRead.ema)} — price ${chartRead.priceVsEmaPct != null ? `${chartRead.priceVsEmaPct >= 0 ? "+" : "−"}${Math.abs(chartRead.priceVsEmaPct).toFixed(2)}% ${chartRead.priceVsEmaPct >= 0 ? "above" : "below"}` : ""}`
+                      : "warming up"}
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between gap-2 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                  <span className="mono text-sm font-bold">{macdLabel(indSettings)}</span>
+                  <span className="mono text-sm font-bold" style={{ color: chartRead.macdHist != null && chartRead.macdHist < 0 ? "var(--red)" : "var(--accent)" }}>
+                    {chartRead.macdHist != null
+                      ? `Histogram ${chartRead.macdHist >= 0 ? "+" : "−"}${Math.abs(chartRead.macdHist).toFixed(1)} — ${chartRead.macdHist >= 0 ? "momentum up" : "momentum down"}`
+                      : "warming up"}
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between gap-2 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                  <span className="mono text-sm font-bold">{stochLabel(indSettings)}</span>
+                  <span className="mono text-sm font-bold">
+                    {chartRead.stochK != null
+                      ? `%K ${chartRead.stochK.toFixed(1)}${chartRead.stochK >= 80 ? " — overbought zone" : chartRead.stochK <= 20 ? " — oversold zone" : ""}`
+                      : "warming up"}
+                  </span>
+                </div>
+              </div>
+              <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+                Every reading uses your live settings — change {rsiLabel(indSettings)} in the indicator sheet and this read recomputes on the new period.
+              </p>
+
+              {/* Strongest pattern */}
+              <p className={`${labelCls} mt-5`}>Strongest pattern</p>
+              {chartRead.pattern ? (
+                <div className="mt-2 flex items-center gap-3 rounded-2xl bg-[var(--surface2)] px-3 py-3">
+                  <PatternMini candles={candles.slice(chartRead.pattern.start, chartRead.pattern.end + 1)} />
+                  <div className="min-w-0 flex-1">
+                    <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span className="font-display text-[15px] leading-tight font-black break-words">{chartRead.pattern.name}</span>
+                      <PatternBiasChip bias={chartRead.pattern.bias} />
+                    </p>
+                    <p className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">{chartRead.pattern.explainer}</p>
+                  </div>
+                </div>
+              ) : (
+                <p className="mt-2 rounded-2xl bg-[var(--surface2)] px-4 py-3 text-sm text-[var(--dim)]">
+                  No classic candlestick pattern in these candles right now — Pattern Radar agrees.
+                </p>
+              )}
+
+              {/* How the verdict was reached */}
+              <p className={`${labelCls} mt-5`}>How this read was reached</p>
+              <div className="mt-2 space-y-1.5">
+                {chartRead.reasons.map((r) => (
+                  <p key={r} className="mono text-[12px] leading-relaxed text-[var(--dim)]">
+                    · {r}
+                  </p>
+                ))}
+                <p className="mono text-[12px] leading-relaxed font-bold text-[var(--text)]">
+                  Tally {chartRead.score >= 0 ? "+" : "−"}{Math.abs(chartRead.score)} → {chartRead.verdict.toUpperCase()} read · confidence counts how strongly the signals agree
+                </p>
+              </div>
+
+              <p className="mono mt-4 rounded-2xl border border-[var(--border)] px-4 py-3 text-[11px] leading-relaxed text-[var(--dim)]">
+                This is a computed read from the game's own indicators over the real Coinbase candles in view — not an analyst's opinion and not a promise. It can be wrong: indicators describe the candles that already happened, and the next candle owes them nothing. Opening this read changed no coins, positions, or orders.
+              </p>
+            </>
+          )}
         </BottomSheet>
       ) : null}
 
@@ -7966,6 +9350,12 @@ function PortfolioSection({
           focus={indFocus}
           saving={saveIndMut.isPending}
           error={indError}
+          indicatorAlerts={indicatorAlerts}
+          alertError={indAlertError}
+          alertBusy={createIndAlertMut.isPending}
+          onSetIndicatorAlert={(kind, bound) =>
+            createIndAlertMut.mutate({ kind, ...bound })
+          }
           onDraft={setIndSettings}
           onSave={() => saveIndMut.mutate(indSettings)}
           onClose={closeIndSheet}
@@ -8030,6 +9420,22 @@ function DuelsSection({
       refresh();
     },
     onError: () => setFeedback("That didn't go through — try again."),
+  });
+
+  // One-tap rematch: the server re-challenges the same bot rival at
+  // the same stakes in one step (new stake escrowed, bot escrow
+  // matched, duel starts active — the App's duel-moments watcher
+  // plays the VS intro when the new live duel lands). A refusal
+  // (rate limit, not enough coins) lands on the feedback line
+  // verbatim — never a silent failure, never a half-started duel.
+  const rematchMut = useMutation({
+    mutationFn: (duelId: number) => api.rematchDuel({ duelId }),
+    onSuccess: (r) => {
+      if (r.ok) showToast(r.message);
+      else setFeedback(r.message);
+      refresh();
+    },
+    onError: () => setFeedback("The rematch didn't go through — no coins moved. Try again."),
   });
 
   const onCreate = (e: FormEvent) => {
@@ -8259,6 +9665,22 @@ function DuelsSection({
                       </span>
                     )}
                   </p>
+                ) : null}
+                {d.status === "completed" ? (
+                  <div className="mt-3">
+                    <button
+                      type="button"
+                      disabled={rematchMut.isPending}
+                      onClick={() => rematchMut.mutate(d.id)}
+                      aria-label={`Rematch ${d.opponent} at the same stakes — ${d.wager} coins, ${d.duration_label}. Only the new stake is charged.`}
+                      className="w-full rounded-full bg-[var(--accent)] py-3 font-display text-sm font-black tracking-wide text-[var(--accent-ink)] disabled:opacity-40"
+                    >
+                      Rematch — same stakes ({d.wager} coins)
+                    </button>
+                    <p className="mono mt-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
+                      Run it back against {d.opponent} right now — the VS intro plays and a new duel starts. Only the new {d.wager}-coin stake is charged; this finished duel stays settled.
+                    </p>
+                  </div>
                 ) : null}
                 {live ? (
                   <div className="mt-3 flex flex-wrap items-end gap-2">
@@ -8578,6 +10000,8 @@ type DetailSheet =
   | { kind: "trophy"; trophy: Trophy }
   | { kind: "quests" }
   | { kind: "pattern" }
+  | { kind: "dailypick" }
+  | { kind: "setup" }
   | { kind: "duel"; duelId: number }
   | { kind: "activity" }
   | { kind: "levels" }
@@ -8918,6 +10342,32 @@ function DuelSheet({
           {duel.opp_score != null ? duel.opp_score.toFixed(1) : "—"} ·{" "}
           {duel.winner === "you" ? `Victory — you took the ${pot}-coin pot.` : `${duel.opponent} took the pot.`}
         </p>
+      ) : null}
+
+      {duel.status === "completed" ? (
+        <div className="mt-4">
+          <button
+            type="button"
+            aria-label={`Rematch ${duel.opponent} at the same stakes — ${duel.wager} coins, ${duel.duration_label}. Only the new stake is charged.`}
+            className="w-full rounded-full bg-[var(--accent)] py-3 font-display text-sm font-black tracking-wide text-[var(--accent-ink)]"
+            onClick={() =>
+              api.rematchDuel({ duelId: duel.id }).then((r) => {
+                if (r.ok) {
+                  showToast(r.message);
+                  refresh();
+                  onClose();
+                } else {
+                  setFeedback(r.message);
+                }
+              })
+            }
+          >
+            Rematch — same stakes ({duel.wager} coins)
+          </button>
+          <p className="mono mt-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
+            One tap starts a new duel vs {duel.opponent} — only the new stake is charged; this duel stays settled.
+          </p>
+        </div>
       ) : null}
 
       {live ? (
@@ -9282,6 +10732,7 @@ function LeagueActivitySheet({
   onOpenBadge,
   onOpenTrophy,
   onOpenStreak,
+  onOpenPick,
 }: {
   entries: LeagueEntry[];
   youAvatarId: AvatarId;
@@ -9292,6 +10743,7 @@ function LeagueActivitySheet({
   onOpenBadge: (name: string) => void;
   onOpenTrophy: (label: string) => void;
   onOpenStreak: () => void;
+  onOpenPick: () => void;
 }) {
   const iconFor = (e: LeagueEntry): { name: IconName; color: string } => {
     switch (e.kind) {
@@ -9308,6 +10760,8 @@ function LeagueActivitySheet({
         return { name: "trophy", color: "var(--gold)" };
       case "streak":
         return { name: "flame", color: "var(--gold)" };
+      case "pick":
+        return { name: "bitcoin", color: "var(--accent)" };
     }
   };
   const open = (e: LeagueEntry) => {
@@ -9316,6 +10770,7 @@ function LeagueActivitySheet({
     else if (e.kind === "badge" && e.badge_name) onOpenBadge(e.badge_name);
     else if (e.kind === "trophy" && e.trophy_label) onOpenTrophy(e.trophy_label);
     else if (e.kind === "streak") onOpenStreak();
+    else if (e.kind === "pick") onOpenPick();
   };
   const labelFor = (e: LeagueEntry): string => {
     switch (e.kind) {
@@ -9329,6 +10784,8 @@ function LeagueActivitySheet({
         return `${e.headline}. ${e.detail}. Opens the trophy details.`;
       case "streak":
         return `${e.headline}. ${e.detail}. Opens daily quests and your streak.`;
+      case "pick":
+        return `${e.headline}. ${e.detail}. Opens the Daily Direction Pick.`;
     }
   };
   return (
@@ -9521,6 +10978,373 @@ function SnippetChart({
       </text>
       <title>{`Last candle shown: ${fmtDetroitTime(lastC.t)}`}</title>
     </svg>
+  );
+}
+
+// ---------- Daily Direction Pick sheet (Home — pick row) ----------
+// One free call a day: UP or DOWN on whether BTC closes the Detroit
+// day above where it opened it (midnight to midnight). The server
+// owns everything that matters — the noon-Detroit lock, the
+// one-pick-per-day rule, and settlement against the real Coinbase
+// hourly candles at the two midnights, paying exactly 10 coins
+// through the ledger on a correct call and never debiting on a
+// miss. This sheet only shows the server's state, takes the tap,
+// and renders the stored history verbatim.
+
+function DailyPickSheet({
+  pickState,
+  onClose,
+  onPicked,
+  onRefused,
+}: {
+  pickState: DailyPickState;
+  onClose: () => void;
+  onPicked: (msg: string) => void;
+  onRefused: (msg: string) => void;
+}) {
+  const [error, setError] = useState("");
+  const pickMut = useMutation({
+    mutationFn: (pick: "up" | "down") => api.makeDailyPick({ pick }),
+    onSuccess: (r) => {
+      if (r.ok) {
+        setError("");
+        onPicked(r.message);
+        onClose();
+      } else {
+        // A refusal (window closed, already picked) is shown in
+        // the sheet AND on the persistent feedback line, so the
+        // reason is never a silent failure.
+        setError(r.message);
+        onRefused(r.message);
+      }
+    },
+    onError: (e) =>
+      setError(e.message || "That pick didn't save — check your connection and try again."),
+  });
+  const today = pickState.today;
+  const pctOf = (r: NonNullable<DailyPickRow>) =>
+    r.reference_price != null && r.settlement_price != null && r.reference_price > 0
+      ? ((r.settlement_price - r.reference_price) / r.reference_price) * 100
+      : null;
+  const historyRow = (r: NonNullable<DailyPickRow>) => {
+    const pct = pctOf(r);
+    return (
+      <div key={r.day_key} className="rounded-2xl bg-[var(--surface2)] px-4 py-3">
+        <div className="flex items-center gap-2">
+          <p className="font-display min-w-0 flex-1 text-sm font-extrabold break-words">
+            {fmtDate(`${r.day_key}T12:00:00`)} — you called {r.pick.toUpperCase()}
+          </p>
+          {r.settled ? (
+            <span
+              className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold"
+              style={{ color: r.correct ? "var(--accent)" : "var(--dim)" }}
+            >
+              {r.correct ? "+10 coins" : "Missed · +0"}
+            </span>
+          ) : (
+            <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--gold)]">
+              Settles midnight
+            </span>
+          )}
+        </div>
+        {r.settled && r.reference_price != null && r.settlement_price != null ? (
+          <p className="mono mt-1 text-[11px] leading-relaxed text-[var(--dim)]">
+            BTC ${fmtPrice(r.reference_price)} → ${fmtPrice(r.settlement_price)}
+            {pct != null ? ` (${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(2)}%)` : ""} · midnight to midnight, Detroit ·{" "}
+            {r.correct ? "the house paid 10 coins" : "nothing lost — the pick is free"}
+          </p>
+        ) : r.reference_price != null ? (
+          <p className="mono mt-1 text-[11px] leading-relaxed text-[var(--dim)]">
+            Day opened at ${fmtPrice(r.reference_price)} (Coinbase, midnight Detroit) — the close at midnight decides it.
+          </p>
+        ) : null}
+      </div>
+    );
+  };
+
+  return (
+    <BottomSheet
+      label="Daily Direction Pick"
+      title="Daily Direction Pick"
+      subtitle="One free call a day — BTC up or down by midnight, Detroit time. Right pays 10 coins from the house; wrong costs nothing. No stake, ever."
+      onClose={onClose}
+    >
+      {today?.settled ? (
+        <div className={`${today.correct ? "gold-wash" : "purple-card"} mt-4 rounded-[var(--radius)] p-4`}>
+          <p className="font-display text-lg leading-tight font-black">
+            {today.correct
+              ? `You called ${today.pick.toUpperCase()} — and took the 10 coins`
+              : `You called ${today.pick.toUpperCase()} — BTC went ${today.outcome ?? "the other way"}`}
+          </p>
+          <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+            {today.reference_price != null && today.settlement_price != null
+              ? `Settled on the real Coinbase prices: $${fmtPrice(today.reference_price)} at midnight to $${fmtPrice(today.settlement_price)} at midnight, Detroit. `
+              : ""}
+            {today.correct
+              ? "The 10 coins are in your wallet through the ledger."
+              : "Nothing was debited — a missed pick never costs coins."}{" "}
+            A fresh pick opens at midnight.
+          </p>
+        </div>
+      ) : today ? (
+        <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+          <p className="mono text-[11px] font-bold tracking-[0.18em] text-[var(--gold)] uppercase">
+            {pickState.detroit_hour < 12 ? "Picked — locks at noon" : "Locked in"}
+          </p>
+          <p className="font-display mt-1.5 text-2xl leading-none font-black">
+            {today.pick === "up" ? "▲ UP" : "▼ DOWN"}
+            <span className="ml-2 text-base font-bold text-[#d8cff7]">by midnight</span>
+          </p>
+          <p className="mt-2 text-sm leading-relaxed text-[#d8cff7]">
+            {today.reference_price != null
+              ? `Today opened at $${fmtPrice(today.reference_price)} (Coinbase, midnight Detroit). `
+              : ""}
+            {pickState.detroit_hour < 12
+              ? "Your call is in — it locks at noon Detroit and can't be changed. "
+              : "The window closed at noon, so this call is final. "}
+            It settles against the real Coinbase price at midnight tonight: above the open pays 10 coins, below pays nothing and costs nothing.
+          </p>
+        </div>
+      ) : pickState.can_pick ? (
+        <div className="mt-4">
+          <p className="font-display text-base font-black">BTC up or down by midnight?</p>
+          <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+            Today opened at midnight Detroit on Coinbase. Make the call before noon — it locks at noon and can't be changed, then settles on tonight's real midnight close.
+          </p>
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              disabled={pickMut.isPending}
+              onClick={() => pickMut.mutate("up")}
+              aria-label="Pick UP — BTC closes today above where it opened at midnight Detroit"
+              className="rounded-[var(--radius)] bg-[var(--accent)] py-4 font-display text-lg font-black tracking-wide text-[var(--accent-ink)] disabled:opacity-40"
+            >
+              ▲ UP
+            </button>
+            <button
+              type="button"
+              disabled={pickMut.isPending}
+              onClick={() => pickMut.mutate("down")}
+              aria-label="Pick DOWN — BTC closes today below where it opened at midnight Detroit"
+              className="rounded-[var(--radius)] bg-[var(--red)] py-4 font-display text-lg font-black tracking-wide text-white disabled:opacity-40"
+            >
+              ▼ DOWN
+            </button>
+          </div>
+          <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+            Free — no coins leave your wallet for a pick, win or lose.
+          </p>
+        </div>
+      ) : (
+        <div className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4">
+          <p className="font-display text-base font-black">Today's pick is gone</p>
+          <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+            The window closes at noon Detroit — a call made after that would be made with half the day already known, so the game doesn't take it. A fresh pick opens at midnight.
+          </p>
+        </div>
+      )}
+
+      {error ? (
+        <p role="alert" className="mono mt-3 text-[13px] leading-relaxed font-semibold text-[var(--red)]">
+          {error}
+        </p>
+      ) : null}
+
+      {pickState.history.length > 0 ? (
+        <>
+          <p className={`${labelCls} mt-5`}>Your pick history</p>
+          <div className="mt-2 space-y-2">
+            {pickState.history.map((r) => historyRow(r))}
+          </div>
+        </>
+      ) : (
+        <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
+          No past picks yet — your settled calls land here, and in the League activity feed the morning after.
+        </p>
+      )}
+
+      <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
+        How it settles: the server compares the real Coinbase hourly candle opens at the day's two Detroit midnights — never an intraday price, never a price you send. One pick per day, locked at noon, settled once. A flat close (the exact same price) counts as a miss for both calls.
+      </p>
+    </BottomSheet>
+  );
+}
+
+// ---------- Setup of the Day sheet (Home) ----------
+// Today's one computed BTC/USD idea in full: the bias headline and
+// its one line of reasoning, the entry zone / stop / target with
+// the risk quoted honestly, and the exact indicator readings the
+// levels were derived from — every number computed server-side from
+// the real Coinbase candles that closed before midnight Detroit
+// and the player's live RSI / EMA periods. The sheet says plainly
+// what it is: a computed setup from the game's own indicators, not
+// an analyst's opinion and not a promise, and it can be wrong. The
+// only action is Copy to Chart — a purely local hand-off that draws
+// the levels on the player's Trade chart; opening this sheet or
+// copying moves no coins, positions, or orders.
+function SetupSheet({
+  setupState,
+  onClose,
+  onCopy,
+}: {
+  setupState: DailySetupState;
+  onClose: () => void;
+  onCopy: (s: DailySetup) => void;
+}) {
+  const s = setupState.setup;
+  const long = s?.bias === "long";
+  const levelRow = (
+    label: string,
+    color: string,
+    value: string,
+    note: string,
+  ) => (
+    <div className="flex items-baseline gap-3 py-2.5">
+      <span
+        className="mono w-[86px] shrink-0 text-[11px] font-bold tracking-widest uppercase"
+        style={{ color }}
+      >
+        {label}
+      </span>
+      <span className="mono min-w-0 flex-1 text-[15px] font-bold break-words">
+        {value}
+      </span>
+      <span className="mono shrink-0 text-right text-[11px] font-semibold text-[var(--dim)]">
+        {note}
+      </span>
+    </div>
+  );
+  const readingRow = (label: string, value: string) => (
+    <div className="flex items-baseline justify-between gap-3 py-1.5">
+      <span className="text-[13px] font-semibold text-[var(--dim)]">{label}</span>
+      <span className="mono text-right text-[13px] font-bold">{value}</span>
+    </div>
+  );
+
+  return (
+    <BottomSheet
+      label="Setup of the Day"
+      title="Setup of the Day"
+      subtitle={`One BTC/USD idea for ${fmtDate(`${setupState.day_key}T12:00:00`)} — computed from real Coinbase candles and your own indicator settings. Not an analyst's opinion.`}
+      onClose={onClose}
+    >
+      {s ? (
+        <>
+          <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+            <p
+              className="mono text-[11px] font-bold tracking-[0.18em] uppercase"
+              style={{ color: long ? "var(--accent)" : "var(--red)" }}
+            >
+              {long ? "▲ Long idea" : "▼ Short idea"}
+            </p>
+            <p className="font-display mt-1.5 text-2xl leading-tight font-black">
+              {s.headline.replace(/^(Long|Short) — /, "")}
+            </p>
+            <p className="mt-2 text-sm leading-relaxed text-[#d8cff7]">
+              {s.reasoning}
+            </p>
+          </div>
+
+          <p className={`${labelCls} mt-5`}>The levels</p>
+          <div className="mt-1 divide-y divide-[var(--border)] rounded-2xl bg-[var(--surface2)] px-4 py-1.5">
+            {levelRow(
+              "Entry zone",
+              "var(--violet)",
+              `$${fmtPrice(s.entry_low)} – $${fmtPrice(s.entry_high)}`,
+              long ? "buy the zone" : "sell the zone",
+            )}
+            {levelRow(
+              "Stop",
+              "var(--red)",
+              `$${fmtPrice(s.stop)}`,
+              `${s.risk_pct.toFixed(2)}% risk`,
+            )}
+            {levelRow(
+              "Target",
+              "var(--accent)",
+              `$${fmtPrice(s.target)}`,
+              `+${s.reward_pct.toFixed(2)}% · 1 : ${s.rr.toFixed(2)} R`,
+            )}
+          </div>
+          <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+            Risk and reward are measured from the middle of the entry zone
+            (${fmtPrice(s.entry_mid)}). BTC closed the night at $
+            {fmtPrice(s.last_price)} — the last candle in the read ended{" "}
+            {fmtDetroitTime(s.last_candle_t)} ET.
+          </p>
+
+          <p className={`${labelCls} mt-5`}>The readings behind it</p>
+          <div className="mt-1 rounded-2xl bg-[var(--surface2)] px-4 py-2">
+            {readingRow(
+              `Your RSI(${s.rsi_period})`,
+              s.rsi != null
+                ? `${s.rsi.toFixed(1)} — ${s.rsi_zone}`
+                : "not enough candles",
+            )}
+            {readingRow(
+              `Your EMA(${s.ema_period})`,
+              s.ema != null
+                ? `$${fmtPrice(s.ema)} — close ${s.price_vs_ema_pct != null ? `${s.price_vs_ema_pct >= 0 ? "+" : "−"}${Math.abs(s.price_vs_ema_pct).toFixed(2)}% ${s.price_vs_ema_pct >= 0 ? "above" : "below"}` : ""}`
+                : "not enough candles",
+            )}
+            {readingRow(
+              "ATR(14), hourly",
+              `$${fmtPrice(s.atr)} — sizes the zone and the stop buffer`,
+            )}
+            {readingRow(
+              "Swing low / high (48 candles)",
+              `$${fmtPrice(s.support)} / $${fmtPrice(s.resistance)} — the stop and target anchors`,
+            )}
+          </div>
+
+          <p className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-3 text-[13px] leading-relaxed text-[var(--dim)]">
+            This is a computed setup from the game's own indicators — the
+            same RSI and EMA periods on your Trade chart — not an analyst's
+            opinion and not a promise of anything. It can be wrong: on
+            plenty of days the stop is the level that fills. Whether to
+            trade it, and with how many coins, is your call.
+          </p>
+
+          <button
+            type="button"
+            onClick={() => onCopy(s)}
+            aria-label="Copy today's setup to my Trade chart — draws the entry zone, stop and target as lines on the chart; places no order and spends no coins"
+            className="font-display mt-4 w-full rounded-[var(--radius)] bg-[var(--accent)] py-4 text-lg font-black tracking-wide text-[var(--accent-ink)]"
+          >
+            Copy to Chart
+          </button>
+          <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+            Drops the entry zone, stop and target onto your Trade chart as
+            lines you can move — scrub the chart and pin a price to move
+            any line, then trade the idea with the Buy / Sell chips.
+            Copying places no order and spends no coins.
+          </p>
+
+          <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
+            How it's built: the server reads the {s.candle_count} hourly
+            Coinbase candles that closed before midnight Detroit today and
+            applies your live RSI({s.rsi_period}) / EMA({s.ema_period})
+            settings — change them on the Trade chart and today's readings
+            re-derive from the same candles. Entry zone: from the midnight
+            close toward the swing level, at most half an ATR deep. Stop:
+            just beyond that swing level plus a quarter-ATR buffer. Target:
+            the swing level on the other side. One setup per Detroit day —
+            at midnight a fresh one replaces it and yesterday's is gone.
+            Opening this sheet or copying the setup writes nothing: no
+            coins, positions, or orders move.
+          </p>
+        </>
+      ) : (
+        <div className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4">
+          <p className="font-display text-base font-black">
+            Today's setup isn't available
+          </p>
+          <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+            {setupState.message}
+          </p>
+        </div>
+      )}
+    </BottomSheet>
   );
 }
 

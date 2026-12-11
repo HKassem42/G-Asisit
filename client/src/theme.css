@@ -40,6 +40,7 @@
   --border: #232b3a;
   --border-strong: #39445c;
   --accent: #c6f135;
+  --on-accent: #0a0f00;
   --accent-dim: #a8d62e;
   --accent-ink: #0a0f00;
   --ink: #050507;
@@ -51,6 +52,32 @@
   --gold-deep: #e0a800;
   --violet: #7c5cff;
   --teal: #00e5c7;
+  /* Trade-chart control families (Kass, 2026-12-11): each family
+     owns one hue so the plate a control belongs to reads at a
+     glance — chart type (Candles / Line / Heikin-Ashi) is violet,
+     main-chart overlays (EMA / Bollinger Bands) are sky, and
+     sub-chart pane indicators (RSI / MACD / Stochastic) keep the
+     lime. Selected = solid family fill with dark text; unselected
+     = dim family tint + outline + family-tinted text. The range
+     selector is neutral white/grey so lime means "sub-chart
+     indicator" and nothing else. */
+  --family-type: #a78bfa;
+  --on-family-type: #1c0b45;
+  --family-type-dim: rgba(167, 139, 250, 0.16);
+  --family-type-line: rgba(167, 139, 250, 0.55);
+  --family-type-text: #c4b5fd;
+  --family-overlay: #38bdf8;
+  --on-family-overlay: #032a3f;
+  --family-overlay-dim: rgba(56, 189, 248, 0.14);
+  --family-overlay-line: rgba(56, 189, 248, 0.55);
+  --family-overlay-text: #7dd3fc;
+  --family-pane: #c6f135;
+  --on-family-pane: #0a0f00;
+  --family-pane-dim: rgba(198, 241, 53, 0.12);
+  --family-pane-line: rgba(198, 241, 53, 0.5);
+  --family-pane-text: #d9f99d;
+  --family-range: #eef1f6;
+  --on-family-range: #11141c;
   --purple-card: #2a1a5e;
   --purple-card2: #1d1245;
   --radius: 20px;

@@ -150,6 +150,41 @@ function round8(n: number): number {
   return Math.round(n * 1e8) / 1e8;
 }
 
+// Indicator-alert naming, shared by the create / delete / fire
+// messages so every surface names an alert by its event AND the
+// settings bound to it — the binding is the point of the feature,
+// so it is never dropped from the label. `indicatorAlertName` is
+// the full event phrase ("RSI(2) crossing 30"); `indicatorAlertShort`
+// is just the indicator with its bound settings ("RSI(2)").
+type IndicatorAlertRowLike = {
+  kind: "rsi_cross_30" | "rsi_cross_70" | "macd_cross" | "ema_cross";
+  rsiPeriod: number | null;
+  macdFast: number | null;
+  macdSlow: number | null;
+  macdSignal: number | null;
+  emaFast: number | null;
+  emaSlow: number | null;
+};
+
+function indicatorAlertShort(a: IndicatorAlertRowLike): string {
+  if (a.kind === "rsi_cross_30" || a.kind === "rsi_cross_70") {
+    return `RSI(${a.rsiPeriod ?? "?"})`;
+  }
+  if (a.kind === "macd_cross") {
+    return `MACD(${a.macdFast ?? "?"}, ${a.macdSlow ?? "?"}, ${a.macdSignal ?? "?"})`;
+  }
+  return `EMA(${a.emaFast ?? 9}) × EMA(${a.emaSlow ?? 21})`;
+}
+
+function indicatorAlertName(a: IndicatorAlertRowLike): string {
+  if (a.kind === "rsi_cross_30") return `${indicatorAlertShort(a)} crossing 30`;
+  if (a.kind === "rsi_cross_70") return `${indicatorAlertShort(a)} crossing 70`;
+  if (a.kind === "macd_cross") {
+    return `${indicatorAlertShort(a)} crossing its signal line`;
+  }
+  return `EMA(${a.emaFast ?? 9}) crossing EMA(${a.emaSlow ?? 21})`;
+}
+
 // An OCO bracket guards the exact position it was set against
 // (entry + qty snapshots taken at set time). Any trade executed
 // OUTSIDE the bracket that changes the BTC position — a market buy
@@ -524,6 +559,471 @@ function weekStartKey(key: string): string {
   const dow = new Date(`${key}T00:00:00Z`).getUTCDay(); // 0 = Sunday
   return addDaysKey(key, -((dow + 6) % 7));
 }
+
+// --- Daily BTC Direction Pick helpers (Home) ----------------------
+// The pick is for one Detroit calendar day: up = BTC's real price
+// at the day's CLOSING midnight (Detroit) is above its price at the
+// day's OPENING midnight; down = below; exactly equal = flat (a
+// miss for either call — the house pays only a correct direction).
+// Both prices come from real Coinbase hourly candles: Detroit
+// midnights always fall on an exact UTC hour (the zone's offset is
+// a whole number of hours), so the price at a midnight is the OPEN
+// of the hourly candle that starts at that instant.
+
+const DETROIT_HOUR_PARTS = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/Detroit",
+  hour: "2-digit",
+  hourCycle: "h23",
+});
+
+// The current hour (0–23) in Detroit — the pick window closes at
+// hour 12 (noon Detroit).
+function detroitHourNow(now: Date): number {
+  const parts = DETROIT_HOUR_PARTS.formatToParts(now);
+  const raw = Number(parts.find((p) => p.type === "hour")?.value ?? "0");
+  return Number.isFinite(raw) ? raw % 24 : 0;
+}
+
+// The UTC instant (epoch ms) of a Detroit wall-clock time on a day
+// key. Solved iteratively: guess, read the guess back in Detroit,
+// correct by the difference — converges in two passes across DST
+// edges because the offset only ever moves by one hour.
+function detroitWallToUtcMs(
+  dayKey: string,
+  hour: number,
+  minute: number,
+): number {
+  const [y = 1970, m = 1, d = 1] = dayKey.split("-").map(Number);
+  const targetLocalAsUtc = Date.UTC(y, m - 1, d, hour, minute, 0);
+  let utc = targetLocalAsUtc;
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Detroit",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+  for (let i = 0; i < 3; i++) {
+    const parts = fmt.formatToParts(new Date(utc));
+    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? "0");
+    const localAsUtc = Date.UTC(
+      get("year"),
+      get("month") - 1,
+      get("day"),
+      get("hour") % 24,
+      get("minute"),
+      get("second"),
+    );
+    const next = targetLocalAsUtc - (localAsUtc - utc);
+    if (next === utc) break;
+    utc = next;
+  }
+  return utc;
+}
+
+// The real BTC/USD price at an exact-hour UTC instant: the open of
+// the Coinbase hourly candle starting at that instant. Returns null
+// when Coinbase can't be reached or the candle isn't there —
+// callers leave the pick unsettled rather than invent a price.
+async function fetchBtcPriceAtHour(
+  hourStartSec: number,
+): Promise<number | null> {
+  const startIso = new Date((hourStartSec - 3600) * 1000).toISOString();
+  const endIso = new Date((hourStartSec + 2 * 3600) * 1000).toISOString();
+  const candles = await fetchBtcCandlesWindow(startIso, endIso);
+  if (!candles) return null;
+  const exact = candles.find((c) => c.t === hourStartSec);
+  if (exact) return exact.open;
+  // The window's nearest candle within the same hour is still the
+  // real price at that hour boundary's neighbourhood — but only
+  // accept one that starts within the hour, never a stale fill-in.
+  const near = candles.find(
+    (c) => c.t > hourStartSec - 3600 && c.t < hourStartSec + 3600,
+  );
+  return near ? near.open : null;
+}
+
+const DAILY_PICK_REWARD = 10;
+
+type DailyPickRow = typeof schema.dailyPicks.$inferSelect;
+
+// Settle every pick whose day has fully closed (now is past the
+// pick day's closing midnight Detroit) and hasn't settled yet.
+// Each settlement re-reads BOTH boundary prices from real Coinbase
+// hourly candles — never a stored spot, never an intraday price —
+// stamps the row, and on a correct call pays exactly
+// DAILY_PICK_REWARD coins through the wallet ledger. A miss writes
+// no ledger row and debits nothing. settled_at is the claim: a row
+// with it set is skipped forever, so a pick can never pay twice.
+// When Coinbase is unreachable the pick simply stays unsettled and
+// a later read retries. Returns how many picks this call settled.
+async function settleDueDailyPicks(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.dailyPicks)
+    .orderBy(asc(schema.dailyPicks.id));
+  const nowMs = Date.now();
+  let settled = 0;
+  for (const row of rows) {
+    if (row.settledAt != null) continue;
+    const closeMs = detroitWallToUtcMs(addDaysKey(row.dayKey, 1), 0, 0);
+    if (nowMs < closeMs) continue;
+    const openMs = detroitWallToUtcMs(row.dayKey, 0, 0);
+    const reference =
+      row.referencePrice ??
+      (await fetchBtcPriceAtHour(Math.floor(openMs / 1000)));
+    if (reference == null) continue;
+    const settlementPrice = await fetchBtcPriceAtHour(
+      Math.floor(closeMs / 1000),
+    );
+    if (settlementPrice == null) continue;
+    const outcome: "up" | "down" | "flat" =
+      settlementPrice > reference
+        ? "up"
+        : settlementPrice < reference
+          ? "down"
+          : "flat";
+    const correct = outcome === row.pick ? 1 : 0;
+    const reward = correct === 1 ? DAILY_PICK_REWARD : 0;
+    if (reward > 0) {
+      const walletRows = await db.select().from(schema.wallet);
+      const w = walletRows[0];
+      if (w) {
+        await db
+          .update(schema.wallet)
+          .set({ balance: w.balance + reward })
+          .where(eq(schema.wallet.id, w.id));
+        await db.insert(schema.walletTxns).values({
+          type: "daily_pick",
+          amount: reward,
+          label: `Daily pick settled — you called ${row.pick.toUpperCase()} for ${row.dayKey} and BTC went ${outcome} ($${reference.toLocaleString("en-US", { maximumFractionDigits: 2 })} → $${settlementPrice.toLocaleString("en-US", { maximumFractionDigits: 2 })}) · +${reward} coins`,
+        });
+      }
+    }
+    await db
+      .update(schema.dailyPicks)
+      .set({
+        referencePrice: reference,
+        settlementPrice,
+        outcome,
+        correct,
+        reward,
+        settledAt: new Date(),
+      })
+      .where(eq(schema.dailyPicks.id, row.id));
+    settled++;
+  }
+  if (settled > 0) ctx.invalidateQueries();
+  return settled;
+}
+
+const dailyPickRowSchema = z.object({
+  day_key: z.string(),
+  pick: z.enum(["up", "down"]),
+  picked_at: z.string(),
+  reference_price: z.number().nullable(),
+  settlement_price: z.number().nullable(),
+  outcome: z.enum(["up", "down", "flat"]).nullable(),
+  correct: z.boolean().nullable(),
+  reward: z.number(),
+  settled: z.boolean(),
+});
+
+function dailyPickToApi(row: DailyPickRow) {
+  return {
+    day_key: row.dayKey,
+    pick: row.pick,
+    picked_at: row.pickedAt.toISOString(),
+    reference_price: row.referencePrice ?? null,
+    settlement_price: row.settlementPrice ?? null,
+    outcome: row.outcome ?? null,
+    correct: row.correct == null ? null : row.correct === 1,
+    reward: row.reward,
+    settled: row.settledAt != null,
+  };
+}
+
+const dailyPickResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  today_key: z.string(),
+  detroit_hour: z.number(),
+  can_pick: z.boolean(),
+  today: dailyPickRowSchema.nullable(),
+  history: z.array(dailyPickRowSchema),
+});
+
+type DailyPickResponse = z.infer<typeof dailyPickResponse>;
+
+// ---------- Setup of the Day (Home) ----------
+// ONE computed BTC/USD trade idea per Detroit day, derived entirely
+// server-side from real Coinbase hourly candles and the player's
+// LIVE indicator settings — the same Wilder RSI / SMA-seeded EMA
+// math the Pattern Hunter reveal and the Trade chart run, so the
+// cited readings are exactly what the player's own chart setup
+// shows. The candle set is fixed for the day: the hourly candles
+// that closed BEFORE today's Detroit midnight (the last 240 of
+// them), so the setup is generated once per day, is stable all day,
+// and a settings change re-derives the readings from the same
+// candles with the new periods. Nothing about a past day is ever
+// computed or returned — yesterday's setup is gone. The action is
+// read-only: it writes no wallet, position, order, or ledger row,
+// and copying the levels to the chart is a client-side act that
+// also writes nothing.
+//
+// Published derivation (mirrored in the sheet's method footer):
+// - Bias: RSI(≤30) oversold → long; RSI(≥70) overbought → short;
+//   otherwise follow the trend — long when the midnight close sits
+//   at/above the player's EMA, short below it. An RSI extreme
+//   AGAINST the EMA trend is labelled counter-trend in the headline.
+// - Support / resistance: the nearest 5-candle-neighbourhood swing
+//   low / high on each side of the midnight close over the last 48
+//   candles (the chart read's own swing rule), falling back to the
+//   48-candle low / high.
+// - Entry zone: from the midnight close toward the swing level on
+//   the trade side, at most half an ATR(14) deep.
+// - Stop: just beyond that swing level, plus a quarter-ATR buffer
+//   (never inside the zone — falls back to half an ATR past the
+//   zone's far edge).
+// - Target: the swing level on the other side; if price closed
+//   past every swing there, the 240-candle extreme; failing that a
+//   measured 2R extension. Risk / reward are quoted from the
+//   zone's midpoint, honestly, whatever they come out as.
+
+const SETUP_CANDLE_COUNT = 240; // hourly candles ending at today's Detroit midnight
+const SETUP_ATR_PERIOD = 14;
+
+const setupUsd = (v: number): string =>
+  `$${v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+type DailySetupComputed = {
+  bias: "long" | "short";
+  headline: string;
+  reasoning: string;
+  entry_low: number;
+  entry_high: number;
+  entry_mid: number;
+  stop: number;
+  target: number;
+  risk_pct: number;
+  reward_pct: number;
+  rr: number;
+  last_price: number;
+  last_candle_t: number;
+  rsi: number | null;
+  rsi_period: number;
+  rsi_zone: "oversold" | "overbought" | "mid-range";
+  ema: number | null;
+  ema_period: number;
+  price_vs_ema_pct: number | null;
+  atr: number;
+  support: number;
+  resistance: number;
+  candle_count: number;
+};
+
+function computeDailySetup(
+  candles: PatternCandle[],
+  settings: IndicatorSettings,
+): DailySetupComputed | null {
+  if (candles.length < 60) return null;
+  const closes = candles.map((c) => c.close);
+  const lastCandle = candles[candles.length - 1]!;
+  const last = lastCandle.close;
+  const rsi = rsiAtPoint(closes, settings.rsiPeriod);
+  const ema = emaAtPoint(closes, settings.emaPeriod);
+
+  // Wilder ATR over the fetched candles (true ranges smoothed the
+  // same way rsiAtPoint smooths gains/losses).
+  let atr: number | null = null;
+  if (candles.length > SETUP_ATR_PERIOD) {
+    const trs: number[] = [];
+    for (let i = 1; i < candles.length; i++) {
+      const c = candles[i]!;
+      const p = candles[i - 1]!;
+      trs.push(
+        Math.max(
+          c.high - c.low,
+          Math.abs(c.high - p.close),
+          Math.abs(c.low - p.close),
+        ),
+      );
+    }
+    let a =
+      trs.slice(0, SETUP_ATR_PERIOD).reduce((s, v) => s + v, 0) /
+      SETUP_ATR_PERIOD;
+    for (let i = SETUP_ATR_PERIOD; i < trs.length; i++) {
+      a = (a * (SETUP_ATR_PERIOD - 1) + trs[i]!) / SETUP_ATR_PERIOD;
+    }
+    atr = a;
+  }
+  if (atr == null || !(atr > 0)) return null;
+
+  // Swings over the last 48 candles — the chart read's rule.
+  const win = candles.slice(-48);
+  const swingHighs: number[] = [];
+  const swingLows: number[] = [];
+  for (let i = 2; i < win.length - 2; i++) {
+    const c = win[i]!;
+    const w = win.slice(i - 2, i + 3);
+    if (w.every((x) => c.high >= x.high)) swingHighs.push(c.high);
+    if (w.every((x) => c.low <= x.low)) swingLows.push(c.low);
+  }
+  const windowHigh = Math.max(...win.map((c) => c.high));
+  const windowLow = Math.min(...win.map((c) => c.low));
+  const allHigh = Math.max(...candles.map((c) => c.high));
+  const allLow = Math.min(...candles.map((c) => c.low));
+  const above = swingHighs.filter((h) => h > last * 1.0005);
+  const below = swingLows.filter((l) => l < last * 0.9995);
+  const resistance = above.length > 0 ? Math.min(...above) : windowHigh;
+  const support = below.length > 0 ? Math.max(...below) : windowLow;
+
+  const rsiZone: DailySetupComputed["rsi_zone"] =
+    rsi == null ? "mid-range" : rsi <= 30 ? "oversold" : rsi >= 70 ? "overbought" : "mid-range";
+  // Trend side: price vs the player's EMA; with too few candles for
+  // the EMA (a 200-period EMA on a short feed), the 24-hour close
+  // comparison stands in and the reasoning says so via the fallback.
+  const dayAgoClose = closes[Math.max(0, closes.length - 25)]!;
+  const aboveTrend = ema != null ? last >= ema : last >= dayAgoClose;
+  const bias: "long" | "short" =
+    rsiZone === "oversold"
+      ? "long"
+      : rsiZone === "overbought"
+        ? "short"
+        : aboveTrend
+          ? "long"
+          : "short";
+  const counterTrend =
+    (bias === "long" && !aboveTrend) || (bias === "short" && aboveTrend);
+
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+  let entryLow: number;
+  let entryHigh: number;
+  let stop: number;
+  let target: number;
+  if (bias === "long") {
+    entryHigh = last;
+    entryLow =
+      support < last ? Math.max(last - 0.5 * atr, support) : last - 0.5 * atr;
+    stop = support - 0.25 * atr;
+    if (stop >= entryLow) stop = entryLow - 0.5 * atr;
+    const mid = (entryLow + entryHigh) / 2;
+    target =
+      resistance > mid ? resistance : allHigh > mid ? allHigh : mid + 2 * (mid - stop);
+  } else {
+    entryLow = last;
+    entryHigh =
+      resistance > last
+        ? Math.min(last + 0.5 * atr, resistance)
+        : last + 0.5 * atr;
+    stop = resistance + 0.25 * atr;
+    if (stop <= entryHigh) stop = entryHigh + 0.5 * atr;
+    const mid = (entryLow + entryHigh) / 2;
+    target =
+      support < mid ? support : allLow < mid ? allLow : mid - 2 * (stop - mid);
+  }
+  entryLow = r2(entryLow);
+  entryHigh = r2(entryHigh);
+  stop = r2(stop);
+  target = r2(target);
+  const entryMid = r2((entryLow + entryHigh) / 2);
+  const risk = Math.abs(entryMid - stop);
+  const reward = Math.abs(target - entryMid);
+  const riskPct = entryMid > 0 ? (risk / entryMid) * 100 : 0;
+  const rewardPct = entryMid > 0 ? (reward / entryMid) * 100 : 0;
+
+  const rsiTxt = rsi != null ? rsi.toFixed(1) : "—";
+  const emaTxt = ema != null ? setupUsd(ema) : "not enough candles";
+  let headline: string;
+  let reasoning: string;
+  if (bias === "long" && rsiZone === "oversold" && !counterTrend) {
+    headline = "Long — pullback in an uptrend";
+    reasoning = `Price closed the night holding above your EMA(${settings.emaPeriod}) at ${emaTxt}, and RSI(${settings.rsiPeriod}) cooled to ${rsiTxt} — oversold — so today's idea is a long pullback: buy the zone, stop under the swing low, target the swing high.`;
+  } else if (bias === "long" && rsiZone === "oversold") {
+    headline = "Long — oversold bounce, against the trend";
+    reasoning = `RSI(${settings.rsiPeriod}) reads ${rsiTxt} — oversold — even though price closed below your EMA(${settings.emaPeriod}) at ${emaTxt}, so today's idea is a counter-trend long bounce: buy the zone, stop under the swing low, target the swing high — and size it like the bounce it is, not a trend trade.`;
+  } else if (bias === "long") {
+    headline = "Long — with the uptrend";
+    reasoning = `Price closed the night above your EMA(${settings.emaPeriod}) at ${emaTxt} with RSI(${settings.rsiPeriod}) at ${rsiTxt} — mid-range, no extreme to fade — so today's idea is a trend long: buy the zone, stop under the swing low, target the swing high.`;
+  } else if (rsiZone === "overbought" && !counterTrend) {
+    headline = "Short — rollover in a downtrend";
+    reasoning = `Price closed the night below your EMA(${settings.emaPeriod}) at ${emaTxt}, and RSI(${settings.rsiPeriod}) pushed to ${rsiTxt} — overbought — so today's idea is a short rollover: sell the zone, stop over the swing high, target the swing low.`;
+  } else if (rsiZone === "overbought") {
+    headline = "Short — overbought fade, against the trend";
+    reasoning = `RSI(${settings.rsiPeriod}) reads ${rsiTxt} — overbought — even though price closed above your EMA(${settings.emaPeriod}) at ${emaTxt}, so today's idea is a counter-trend short fade: sell the zone, stop over the swing high, target the swing low — and size it like the fade it is, not a trend trade.`;
+  } else {
+    headline = "Short — with the downtrend";
+    reasoning = `Price closed the night below your EMA(${settings.emaPeriod}) at ${emaTxt} with RSI(${settings.rsiPeriod}) at ${rsiTxt} — mid-range, no extreme to fade — so today's idea is a trend short: sell the zone, stop over the swing high, target the swing low.`;
+  }
+
+  return {
+    bias,
+    headline,
+    reasoning,
+    entry_low: entryLow,
+    entry_high: entryHigh,
+    entry_mid: entryMid,
+    stop,
+    target,
+    risk_pct: Math.round(riskPct * 100) / 100,
+    reward_pct: Math.round(rewardPct * 100) / 100,
+    rr: risk > 0 ? Math.round((reward / risk) * 100) / 100 : 0,
+    last_price: r2(last),
+    last_candle_t: lastCandle.t,
+    rsi: rsi != null ? Math.round(rsi * 10) / 10 : null,
+    rsi_period: settings.rsiPeriod,
+    rsi_zone: rsiZone,
+    ema: ema != null ? r2(ema) : null,
+    ema_period: settings.emaPeriod,
+    price_vs_ema_pct:
+      ema != null && ema > 0
+        ? Math.round(((last - ema) / ema) * 10000) / 100
+        : null,
+    atr: r2(atr),
+    support: r2(support),
+    resistance: r2(resistance),
+    candle_count: candles.length,
+  };
+}
+
+const dailySetupResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  day_key: z.string(),
+  setup: z
+    .object({
+      bias: z.enum(["long", "short"]),
+      headline: z.string(),
+      reasoning: z.string(),
+      entry_low: z.number(),
+      entry_high: z.number(),
+      entry_mid: z.number(),
+      stop: z.number(),
+      target: z.number(),
+      risk_pct: z.number(),
+      reward_pct: z.number(),
+      rr: z.number(),
+      last_price: z.number(),
+      last_candle_t: z.number(),
+      rsi: z.number().nullable(),
+      rsi_period: z.number(),
+      rsi_zone: z.enum(["oversold", "overbought", "mid-range"]),
+      ema: z.number().nullable(),
+      ema_period: z.number(),
+      price_vs_ema_pct: z.number().nullable(),
+      atr: z.number(),
+      support: z.number(),
+      resistance: z.number(),
+      candle_count: z.number(),
+    })
+    .nullable(),
+});
+
+type DailySetupResponse = z.infer<typeof dailySetupResponse>;
 
 // The quest pool. Three of these are on the board each day, picked
 // deterministically from the date (same day = same board, for every
@@ -1250,7 +1750,7 @@ const leagueActivityResponse = z.object({
   entries: z.array(
     z.object({
       id: z.string(),
-      kind: z.enum(["duel", "rank", "badge", "trophy", "streak"]),
+      kind: z.enum(["duel", "rank", "badge", "trophy", "streak", "pick"]),
       at: z.string(),
       headline: z.string(),
       detail: z.string(),
@@ -3474,6 +3974,235 @@ export const Actions = {
     },
   }),
 
+  // ---------- BTC/USD indicator alerts (Trade chart) ----------
+  // One-shot alerts on indicator events, the sequel to price
+  // alerts: RSI crossing 30 or 70, the MACD line crossing its
+  // signal line, EMA(9) crossing EMA(21). A row in indicator_alerts
+  // IS an active alert: firing and deleting both remove the row, so
+  // an alert can fire at most once and a deleted alert never fires.
+  // The row stores the indicator settings BOUND at set time, and
+  // evaluation (in the app, against the real Coinbase hourly
+  // candles via getBtcCandles, with the game's own rsiSeries /
+  // macdSeries / emaSeries math) always uses those stored settings —
+  // never the player's current chart settings — so an alert set on
+  // RSI(2) keeps watching RSI(2) after the chart moves to RSI(14).
+  // The server never computes an indicator and never invents a
+  // reading: it stores bound settings and confirms fires. Max 3
+  // active indicator alerts — their OWN cap; price alerts keep
+  // their separate max of 3 (both caps are stated in the alerts
+  // sheet).
+
+  getIndicatorAlerts: defineAction({
+    description: "List the player's active one-shot BTC/USD indicator alerts (event kind, the indicator settings bound at set time, set time), oldest first.",
+    request: z.object({}),
+    response: z.object({
+      alerts: z.array(
+        z.object({
+          id: z.number(),
+          kind: z.enum(["rsi_cross_30", "rsi_cross_70", "macd_cross", "ema_cross"]),
+          rsi_period: z.number().nullable(),
+          macd_fast: z.number().nullable(),
+          macd_slow: z.number().nullable(),
+          macd_signal: z.number().nullable(),
+          ema_fast: z.number().nullable(),
+          ema_slow: z.number().nullable(),
+          created_at: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.indicatorAlerts)
+        .orderBy(asc(schema.indicatorAlerts.id));
+      return {
+        alerts: rows.map((a) => ({
+          id: a.id,
+          kind: a.kind,
+          rsi_period: a.rsiPeriod,
+          macd_fast: a.macdFast,
+          macd_slow: a.macdSlow,
+          macd_signal: a.macdSignal,
+          ema_fast: a.emaFast,
+          ema_slow: a.emaSlow,
+          created_at: a.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  createIndicatorAlert: defineAction({
+    description: "Set a one-shot BTC/USD indicator alert from an indicator's settings sheet, bound to the indicator settings shown there (RSI period for the RSI crosses, MACD fast/slow/signal for the MACD cross; the EMA cross is the fixed EMA(9) × EMA(21) pair). At most 3 indicator alerts can be active at once (their own cap, separate from price alerts).",
+    request: z.object({
+      kind: z.enum(["rsi_cross_30", "rsi_cross_70", "macd_cross", "ema_cross"]),
+      // The settings to bind, exactly as shown in the sheet the
+      // alert is set from. Ranges mirror indicatorSettingsSchema.
+      rsiPeriod: z.number().int().min(2).max(100).optional(),
+      macdFast: z.number().int().min(2).max(50).optional(),
+      macdSlow: z.number().int().min(3).max(100).optional(),
+      macdSignal: z.number().int().min(2).max(50).optional(),
+    }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      // The bound snapshot for this kind — only the fields the
+      // event actually evaluates are stored, the rest stay null.
+      const bound: {
+        rsiPeriod: number | null;
+        macdFast: number | null;
+        macdSlow: number | null;
+        macdSignal: number | null;
+        emaFast: number | null;
+        emaSlow: number | null;
+      } = {
+        rsiPeriod: null,
+        macdFast: null,
+        macdSlow: null,
+        macdSignal: null,
+        emaFast: null,
+        emaSlow: null,
+      };
+      if (args.kind === "rsi_cross_30" || args.kind === "rsi_cross_70") {
+        if (args.rsiPeriod == null) {
+          return {
+            ok: false,
+            message:
+              "That alert needs the RSI period from the RSI settings sheet — open the RSI settings and set it from there.",
+          };
+        }
+        bound.rsiPeriod = args.rsiPeriod;
+      } else if (args.kind === "macd_cross") {
+        if (args.macdFast == null || args.macdSlow == null || args.macdSignal == null) {
+          return {
+            ok: false,
+            message:
+              "That alert needs the MACD settings from the MACD settings sheet — open the MACD settings and set it from there.",
+          };
+        }
+        bound.macdFast = args.macdFast;
+        bound.macdSlow = args.macdSlow;
+        bound.macdSignal = args.macdSignal;
+      } else {
+        bound.emaFast = 9;
+        bound.emaSlow = 21;
+      }
+      const label = indicatorAlertName({ kind: args.kind, ...bound });
+      const rows = await db.select().from(schema.indicatorAlerts);
+      if (
+        rows.some(
+          (a) =>
+            a.kind === args.kind &&
+            a.rsiPeriod === bound.rsiPeriod &&
+            a.macdFast === bound.macdFast &&
+            a.macdSlow === bound.macdSlow &&
+            a.macdSignal === bound.macdSignal &&
+            a.emaFast === bound.emaFast &&
+            a.emaSlow === bound.emaSlow,
+        )
+      ) {
+        return {
+          ok: false,
+          message: `You already have that alert — ${label}. It's in the bell list on the chart.`,
+        };
+      }
+      if (rows.length >= 3) {
+        return {
+          ok: false,
+          message:
+            "You already have 3 active indicator alerts — that's their max (price alerts have their own 3). Delete one from the bell list first.",
+        };
+      }
+      await db.insert(schema.indicatorAlerts).values({
+        kind: args.kind,
+        ...bound,
+      });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Indicator alert set — ${label}. It's checked against the real Coinbase hourly candles with exactly those settings, fires once, then clears.`,
+      };
+    },
+  }),
+
+  deleteIndicatorAlert: defineAction({
+    description: "Delete an active indicator alert by id. A deleted alert never fires.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.indicatorAlerts)
+        .where(eq(schema.indicatorAlerts.id, args.id));
+      const alert = rows[0];
+      if (!alert) {
+        return { ok: false, message: "That alert is already gone." };
+      }
+      await db
+        .delete(schema.indicatorAlerts)
+        .where(eq(schema.indicatorAlerts.id, args.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Indicator alert deleted — ${indicatorAlertName(alert)} won't fire.`,
+      };
+    },
+  }),
+
+  // The fire claim, mirroring firePriceAlert: the app calls this
+  // the moment the indicator — computed from the real Coinbase
+  // hourly candles with the alert's BOUND settings — crosses.
+  // Deleting the row IS the claim: if the row is already gone
+  // (fired, deleted, or claimed by another open copy of the game),
+  // fired comes back false and the caller stays silent, so an
+  // alert can never fire twice. The message is composed here from
+  // the stored row plus the crossing the watcher observed (the
+  // direction, and for RSI the live reading), so the toast always
+  // names the exact bound settings that fired.
+  fireIndicatorAlert: defineAction({
+    description: "Claim an indicator alert as fired: removes it and reports whether it was still active, with the fire message composed from the stored bound settings. Only the first claim returns fired=true, so an alert fires exactly once.",
+    request: z.object({
+      id: z.number().int().positive(),
+      direction: z.enum(["up", "down"]),
+      value: z.number().nullable(),
+    }),
+    response: z.object({
+      fired: z.boolean(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.indicatorAlerts)
+        .where(eq(schema.indicatorAlerts.id, args.id));
+      const alert = rows[0];
+      if (!alert) {
+        return { fired: false, message: "" };
+      }
+      await db
+        .delete(schema.indicatorAlerts)
+        .where(eq(schema.indicatorAlerts.id, args.id));
+      ctx.invalidateQueries();
+      const name = indicatorAlertShort(alert);
+      let message: string;
+      if (alert.kind === "rsi_cross_30" || alert.kind === "rsi_cross_70") {
+        const level = alert.kind === "rsi_cross_30" ? 30 : 70;
+        const reading =
+          args.value != null && Number.isFinite(args.value)
+            ? ` (now ${args.value.toFixed(1)})`
+            : "";
+        message = `Indicator alert — ${name} crossed ${args.direction} through ${level}${reading}. Alert cleared.`;
+      } else if (alert.kind === "macd_cross") {
+        message = `Indicator alert — ${name} crossed ${args.direction === "up" ? "above" : "below"} its signal line. Alert cleared.`;
+      } else {
+        message = `Indicator alert — EMA(${alert.emaFast ?? 9}) crossed ${args.direction === "up" ? "above" : "below"} EMA(${alert.emaSlow ?? 21}). Alert cleared.`;
+      }
+      return { fired: true, message };
+    },
+  }),
+
   // ---------- BTC/USD limit orders (Trade chart) ----------
   // One-shot limit orders set from the chart. A row in limit_orders
   // IS an active order: filling and deleting both remove the row, so
@@ -4185,7 +4914,7 @@ export const Actions = {
     response: leagueActivityResponse,
     async handler(ctx): Promise<LeagueActivityResponse> {
       const db = ctx.db<typeof schema>();
-      const [walletRows, duelRows, tradeRows, txnRows, saveRows] =
+      const [walletRows, duelRows, tradeRows, txnRows, saveRows, pickRows] =
         await Promise.all([
           db.select().from(schema.wallet),
           db.select().from(schema.duels).orderBy(asc(schema.duels.id)),
@@ -4198,6 +4927,10 @@ export const Actions = {
             .select()
             .from(schema.streakSaves)
             .orderBy(asc(schema.streakSaves.id)),
+          db
+            .select()
+            .from(schema.dailyPicks)
+            .orderBy(asc(schema.dailyPicks.id)),
         ]);
       const now = Date.now();
       const entries: LeagueEntry[] = [];
@@ -4460,6 +5193,40 @@ export const Actions = {
         }
       }
 
+      // --- Daily Direction Pick results ----------------------------
+      // A settled pick is a real stored event: the call the player
+      // made, the two real Coinbase midnight prices it settled
+      // against, and the coins it paid (or didn't). It lands in the
+      // feed at its settlement instant — the morning after, when the
+      // lazy settlement ran — exactly as the pick spec promises.
+      for (const p of pickRows) {
+        if (p.settledAt == null || p.outcome == null) continue;
+        const won = p.correct === 1;
+        const pct =
+          p.referencePrice != null &&
+          p.settlementPrice != null &&
+          p.referencePrice > 0
+            ? ((p.settlementPrice - p.referencePrice) / p.referencePrice) * 100
+            : null;
+        push({
+          id: `pick-${p.dayKey}`,
+          kind: "pick",
+          at: p.settledAt.toISOString(),
+          headline: won
+            ? `Daily pick won — you called ${p.pick.toUpperCase()} · +${p.reward} coins`
+            : `Daily pick missed — you called ${p.pick.toUpperCase()}, BTC went ${p.outcome}`,
+          detail:
+            p.referencePrice != null && p.settlementPrice != null
+              ? `BTC $${p.referencePrice.toLocaleString("en-US", { maximumFractionDigits: 2 })} → $${p.settlementPrice.toLocaleString("en-US", { maximumFractionDigits: 2 })}${pct != null ? ` (${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(2)}%)` : ""} across ${p.dayKey} (midnight to midnight, Detroit)${won ? " · 10 coins paid by the house" : " · nothing lost — the pick is free"}`
+              : `Settled for ${p.dayKey}${won ? " · 10 coins paid by the house" : " · nothing lost — the pick is free"}`,
+          direction: null,
+          duel_id: null,
+          subject: "you",
+          badge_name: null,
+          trophy_label: null,
+        });
+      }
+
       // Newest first; at one instant the duel result leads, then its
       // rank moves, its unlocks, and streak news.
       const priority: Record<LeagueEntry["kind"], number> = {
@@ -4468,6 +5235,7 @@ export const Actions = {
         badge: 2,
         trophy: 3,
         streak: 4,
+        pick: 5,
       };
       entries.sort(
         (a, b) =>
@@ -4518,6 +5286,247 @@ export const Actions = {
           };
         }),
         granted,
+      };
+    },
+  }),
+
+  // ---------- Daily BTC Direction Pick (Home) ----------
+  // One free pick per Detroit day: UP or DOWN on whether BTC closes
+  // the day (midnight-to-midnight Detroit) above where it opened it.
+  // Picks are accepted only before noon Detroit and can never be
+  // changed or doubled — the stored row is the pick. Settlement is
+  // lazy and server-owned: reading the pick state settles any due
+  // pick against the real Coinbase hourly candles at the two
+  // midnights (see settleDueDailyPicks), paying exactly 10 coins
+  // through the ledger on a correct call and never debiting on a
+  // miss. No stake ever leaves the wallet for a pick.
+  getDailyPick: defineAction({
+    description: "Load today's Daily BTC Direction Pick state (whether the free pick window is open, today's pick if made, and the pick history), settling any past pick whose Detroit day has closed against the real Coinbase midnight prices first — a correct call pays exactly 10 coins through the ledger, a miss pays and costs nothing.",
+    request: z.object({}),
+    response: dailyPickResponse,
+    async handler(ctx): Promise<DailyPickResponse> {
+      await settleDueDailyPicks(ctx);
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      const todayKey = detroitDayKey(now);
+      const hour = detroitHourNow(now);
+      const rows = await db
+        .select()
+        .from(schema.dailyPicks)
+        .orderBy(desc(schema.dailyPicks.id));
+      const todayRow = rows.find((r) => r.dayKey === todayKey) ?? null;
+      const history = rows
+        .filter((r) => r.dayKey !== todayKey)
+        .slice(0, 14);
+      return {
+        ok: true,
+        message: "Daily pick loaded.",
+        today_key: todayKey,
+        detroit_hour: hour,
+        can_pick: hour < 12 && todayRow == null,
+        today: todayRow ? dailyPickToApi(todayRow) : null,
+        history: history.map(dailyPickToApi),
+      };
+    },
+  }),
+
+  makeDailyPick: defineAction({
+    description: "Make today's free Daily BTC Direction Pick (up or down on BTC's midnight-to-midnight Detroit close). Accepted only before noon Detroit, once per day, never changeable; no coins are staked or debited.",
+    request: z.object({ pick: z.enum(["up", "down"]) }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      // A read of the pick state settles due picks; making a pick
+      // runs the same settlement first so yesterday's result (and
+      // its 10 coins, if won) lands before today's call is stored.
+      await settleDueDailyPicks(ctx);
+      const now = new Date();
+      const todayKey = detroitDayKey(now);
+      const hour = detroitHourNow(now);
+      if (hour >= 12) {
+        return {
+          ok: false,
+          message:
+            "Today's pick window closed at noon Detroit — the call locks at noon so it can't be made with half the day already known. A fresh pick opens at midnight.",
+        };
+      }
+      const existing = await db
+        .select()
+        .from(schema.dailyPicks)
+        .where(eq(schema.dailyPicks.dayKey, todayKey));
+      if (existing.length > 0) {
+        return {
+          ok: false,
+          message: `You already picked ${existing[0]!.pick.toUpperCase()} for today — one pick a day, and a pick can't be changed. It settles at midnight Detroit.`,
+        };
+      }
+      // Capture the day's opening-midnight price from real Coinbase
+      // candles now (it is already final — the day started hours
+      // ago). If Coinbase is unreachable the pick still stands and
+      // settlement fetches the same boundary price later.
+      const openMs = detroitWallToUtcMs(todayKey, 0, 0);
+      const reference = await fetchBtcPriceAtHour(Math.floor(openMs / 1000));
+      await db.insert(schema.dailyPicks).values({
+        dayKey: todayKey,
+        pick: args.pick,
+        pickedAt: now,
+        referencePrice: reference,
+      });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Pick locked in: ${args.pick.toUpperCase()} for today. It settles against the real Coinbase close at midnight Detroit — call it right and the house pays 10 coins; miss and you lose nothing.`,
+      };
+    },
+  }),
+
+  // ---------- Setup of the Day (Home) ----------
+  // Read-only by construction: the day's setup is DERIVED on each
+  // read from the fixed candle set (the 240 hourly Coinbase candles
+  // that closed before today's Detroit midnight) and the player's
+  // stored indicator settings — nothing is stored, so there is no
+  // yesterday to serve, and no wallet / position / order / ledger
+  // write exists anywhere on this path. A settings change re-derives
+  // the cited readings from the same candles on the next read.
+  getDailySetup: defineAction({
+    description: "Load today's Setup of the Day: one computed BTC/USD trade idea (bias, entry zone, stop, target, and the exact RSI/EMA readings behind it) derived server-side from the real Coinbase hourly candles that closed before midnight Detroit and the player's live indicator settings. Read-only — opening it moves no coins, positions, or orders.",
+    request: z.object({}),
+    response: dailySetupResponse,
+    async handler(ctx): Promise<DailySetupResponse> {
+      const db = ctx.db<typeof schema>();
+      const todayKey = detroitDayKey(new Date());
+      const profileRows = await db.select().from(schema.playerProfile);
+      const settings = profileRows[0]
+        ? parseIndicatorSettings(profileRows[0].indicatorSettings)
+        : DEFAULT_INDICATOR_SETTINGS;
+      const openSec = Math.floor(detroitWallToUtcMs(todayKey, 0, 0) / 1000);
+      const fetched = await fetchBtcCandlesWindow(
+        new Date((openSec - SETUP_CANDLE_COUNT * 3600) * 1000).toISOString(),
+        new Date(openSec * 1000).toISOString(),
+      );
+      // Only candles that opened before today's midnight belong to
+      // the day's fixed set — the day's own candles never leak in.
+      const candles = (fetched ?? []).filter((c) => c.t < openSec);
+      const setup =
+        candles.length >= 60 ? computeDailySetup(candles, settings) : null;
+      if (!setup) {
+        return {
+          ok: false,
+          message:
+            "Couldn't reach Coinbase for the candles behind today's setup — it will be back when the candle feed is.",
+          day_key: todayKey,
+          setup: null,
+        };
+      }
+      return { ok: true, message: "Today's setup.", day_key: todayKey, setup };
+    },
+  }),
+
+  // ---------- One-Tap Rematch (Battle) ----------
+  // Re-challenge the SAME bot rival at the SAME stakes as a finished
+  // duel, in one server step: the new stake is escrowed from the
+  // wallet (the finished duel is already settled — its pot was paid
+  // or lost and is never touched again), the new duel is created,
+  // and the bot rival's matched escrow is recorded with the duel
+  // going straight to active, so the VS intro the client plays on
+  // the open → active transition fires for the rematch too.
+  // Anti-abuse: the 5-duels-per-hour creation cap still applies and
+  // is reported honestly. The 24h same-opponent cooldown in
+  // createDuel guards the manual creator; a rematch is the explicit
+  // exception the game promises on the result card — the rival here
+  // is a bot, always available, and the player is deliberately
+  // tapping "run it back", so the cooldown does not block it. If
+  // the wallet can't cover the new stake, nothing is created and
+  // nothing dangles.
+  rematchDuel: defineAction({
+    description: "One-tap rematch: instantly re-challenge the same bot rival at the same stakes as a completed duel — escrows only the new stake, records the bot's matched escrow, and starts the new duel active. Refuses honestly (rate limit, insufficient coins, duel not finished) without creating anything.",
+    request: z.object({ duelId: z.number().int().positive() }),
+    response: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      duelId: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.duels)
+        .where(eq(schema.duels.id, args.duelId));
+      const src = rows[0];
+      if (!src) {
+        return { ok: false, message: "That duel isn't on the record anymore — no rematch was started and no coins moved.", duelId: null };
+      }
+      if (src.status !== "completed") {
+        return {
+          ok: false,
+          message: `Rematch is for finished duels — this one is still ${src.status}, so nothing was started and no coins moved.`,
+          duelId: null,
+        };
+      }
+      const now = Date.now();
+      const allDuels = await db.select().from(schema.duels);
+      const createdLastHour = allDuels.filter(
+        (d) => now - d.createdAt.getTime() < 3600_000,
+      ).length;
+      if (createdLastHour >= 5) {
+        return {
+          ok: false,
+          message:
+            "Rate limit: 5 duels per hour max (blueprint anti-abuse) — the rematch didn't start and no coins moved. Try again in a bit.",
+          duelId: null,
+        };
+      }
+      const walletRows = await db.select().from(schema.wallet);
+      const w = walletRows[0];
+      if (!w) return { ok: false, message: "Wallet not initialized.", duelId: null };
+      if (src.wager > w.balance) {
+        return {
+          ok: false,
+          message: `Rematch needs ${src.wager} coins for the new stake but your balance is ${w.balance} — nothing was started and no coins moved. Sell BTC or win a duel to refill.`,
+          duelId: null,
+        };
+      }
+      await db
+        .update(schema.wallet)
+        .set({ balance: w.balance - src.wager })
+        .where(eq(schema.wallet.id, w.id));
+      await db.insert(schema.walletTxns).values({
+        type: "duel_entry",
+        amount: -src.wager,
+        label: `Rematch vs ${src.opponent} — same stakes (${src.durationLabel})`,
+      });
+      const inserted = await db
+        .insert(schema.duels)
+        .values({
+          opponent: src.opponent,
+          wager: src.wager,
+          durationLabel: src.durationLabel,
+          status: "open",
+        })
+        .returning({ id: schema.duels.id });
+      const newId = inserted[0]?.id ?? null;
+      if (newId == null) {
+        return { ok: false, message: "The rematch room didn't open — try again.", duelId: null };
+      }
+      // The bot rival accepts immediately (it is a bot — always
+      // available): matched escrow on record, duel goes live.
+      const fresh = await db
+        .select()
+        .from(schema.duels)
+        .where(eq(schema.duels.id, newId));
+      const nd = fresh[0];
+      if (nd) {
+        await recordBotEscrow(ctx, nd);
+        await db
+          .update(schema.duels)
+          .set({ status: "active" })
+          .where(eq(schema.duels.id, newId));
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Rematch on — you vs ${src.opponent}, ${src.wager} coins each, pot ${src.wager * 2}. Only the new ${src.wager}-coin stake was charged; the finished duel stays settled.`,
+        duelId: newId,
       };
     },
   }),

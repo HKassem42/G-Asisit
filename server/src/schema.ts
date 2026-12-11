@@ -251,6 +251,66 @@ export const bracketOrders = sqliteTable("bracket_orders", {
     .$defaultFn(() => new Date()),
 });
 
+// Daily BTC Direction Pick (Home tab). One row per Detroit day —
+// the row IS the day's pick: `pick` is the player's free call (up /
+// down) for whether BTC closes that Detroit day above where it
+// opened it (midnight-to-midnight Detroit, real Coinbase hourly
+// candles). Picks are only accepted before noon Detroit; the row is
+// written once and never edited (a second pick for the day is
+// refused, and the unique index on day_key makes a duplicate
+// impossible at the storage layer). reference_price is the real
+// Coinbase price at the day's opening midnight, captured when the
+// pick is made (or at settlement if Coinbase was unreachable then);
+// settlement_price / outcome / correct / reward / settled_at stay
+// null until the pick settles — settlement runs lazily on the next
+// getDailyPick read after the day's closing midnight, pays exactly
+// 10 coins through the wallet ledger (type "daily_pick") on a
+// correct call, and never debits anything on a miss. A settled row
+// can never settle twice: settled_at is the claim.
+export const dailyPicks = sqliteTable("daily_picks", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  dayKey: text("day_key").notNull(), // Detroit day key YYYY-MM-DD the pick is FOR
+  pick: text("pick", { enum: ["up", "down"] }).notNull(),
+  pickedAt: integer("picked_at", { mode: "timestamp_ms" }).notNull(),
+  referencePrice: real("reference_price"), // BTC/USD at the day's opening midnight (Coinbase)
+  settlementPrice: real("settlement_price"), // BTC/USD at the day's closing midnight (Coinbase)
+  outcome: text("outcome", { enum: ["up", "down", "flat"] }), // settlement vs reference
+  correct: integer("correct"), // 1 | 0 once settled
+  reward: integer("reward").notNull().default(0), // coins paid (10 | 0)
+  settledAt: integer("settled_at", { mode: "timestamp_ms" }),
+});
+
+// One-shot BTC/USD indicator alerts (Trade tab). A row is an
+// ACTIVE alert: firing (fireIndicatorAlert) and deleting both
+// remove the row, so a stored alert can fire at most once and a
+// deleted one never fires. The row carries the indicator settings
+// BOUND at set time (rsi_period for the RSI kinds; macd_fast /
+// macd_slow / macd_signal for the MACD cross; ema_fast / ema_slow
+// are the fixed 9 / 21 pair for the EMA cross) — evaluation always
+// uses these stored settings, never the player's current ones, so
+// an alert set on RSI(2) keeps watching RSI(2) after the player
+// changes their chart to RSI(14). Evaluation happens in the app
+// against real Coinbase hourly candles (getBtcCandles) with the
+// game's own indicator math; the server only stores the bound
+// settings and confirms fires. Max 3 active rows — enforced in
+// createIndicatorAlert, its OWN cap (price alerts have their own
+// separate max of 3).
+export const indicatorAlerts = sqliteTable("indicator_alerts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind", {
+    enum: ["rsi_cross_30", "rsi_cross_70", "macd_cross", "ema_cross"],
+  }).notNull(),
+  rsiPeriod: integer("rsi_period"), // bound RSI period (RSI kinds only)
+  macdFast: integer("macd_fast"), // bound MACD params (macd_cross only)
+  macdSlow: integer("macd_slow"),
+  macdSignal: integer("macd_signal"),
+  emaFast: integer("ema_fast"), // fixed pair 9 (ema_cross only)
+  emaSlow: integer("ema_slow"), // fixed pair 21 (ema_cross only)
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 export const signals = sqliteTable("signals", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   symbol: text("symbol").notNull(),
