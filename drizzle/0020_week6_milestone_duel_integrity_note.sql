@@ -1,0 +1,1 @@
+UPDATE milestones SET status_note = 'Sprint integrity enforced server-side: void only if both sides make under 3 qualifying trades (a short side forfeits), 5 duels/hour, 3 games per opponent per 24h, 60 trades/hour. Limit: the shared-device check belongs to the shipped app.' WHERE week = 6;

@@ -127,6 +127,104 @@
       "when": 1796447690361,
       "tag": "0018_indicator_alerts_table",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1797054849780,
+      "tag": "0019_duel_sprint_series_sealed_opening",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1797055639798,
+      "tag": "0020_week6_milestone_duel_integrity_note",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1797055936695,
+      "tag": "0021_duel_final_bell_settlement_price",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1797057301675,
+      "tag": "0022_duel_stage3_bank_bounty_comeback_titles",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1797124003463,
+      "tag": "0023_duel_clarity_points_and_coach_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1797127484062,
+      "tag": "0024_duel_payout_coins",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1797197556756,
+      "tag": "0025_bot_wallets_and_title_ledger",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1797228103753,
+      "tag": "0026_cosmetic_set_claims",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1797310939109,
+      "tag": "0027_free_season_track",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1797312645611,
+      "tag": "0028_bar_replay_trainer",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1797397724443,
+      "tag": "0029_weekend_tournament_gauntlet",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1797483991116,
+      "tag": "0030_weekly_division_ladder",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1797571242265,
+      "tag": "0031_chart_templates_and_candle_theme",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1797572508270,
+      "tag": "0032_personal_record_moment_baseline",
+      "breakpoints": true
     }
   ]
 }

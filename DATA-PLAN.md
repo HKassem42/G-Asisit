@@ -1,5 +1,89 @@
 # Data Plan
 
+## Edit 2026-12-18 — Nightly upgrade 2 of 3: Saved Chart Templates + Candle Themes (Trade)
+- Entry: ONE neutral "Templates" pill (layers icon) beside Patterns/Read on the Trade chart card opens one sheet (presets, saved templates, save-current, candle themes). No new tab/block; locked look, chip families, coin economy untouched; applying never places an order.
+- Presets keep the player's tuned numbers and switch membership + oscillator pane only, membership printed from live settings in the sheet: Trend = EMA + VWAP + Fib on, BB off, RSI pane; Momentum = RSI pane, all overlays off (chart shows ONE pane, so MACD/Stoch stay one tap away on their chips — printed); Levels = BB + Fib on, EMA/VWAP off, Stoch pane (Volume Profile is a Read sheet, not a chip — printed).
+- Saved templates: migration 0031 `chart_templates` (name unique case-insensitively via lower(name) index, full indicator-settings JSON incl. periods/VWAP anchor+bands/Fib lookback/oscillator/ATR) + `player_profile.candle_theme`. Actions getChartTemplates / saveChartTemplate (name required/trimmed/max 32, max 5, duplicate name overwrites — stated in sheet, 6th distinct refused with reason) / deleteChartTemplate / setCandleTheme. Applying (preset or saved) swaps the whole settings object and persists via the existing serialized updateIndicatorSettings queue, so chips/labels/pane/numbers switch together and survive reload.
+- Candle themes (Trade MarketChart candles + Heikin-Ashi only; Line, indicator lines, gutter tags, pane, buttons/tabs/cards unchanged): Classic locked lime #c6f135/red #ff5252 solid; Blue/Orange #2f7bff/#ff8a1e solid; Hollow/Solid neutral #eef1f6 hollow-up/solid-down. Persisted server-side on the player card; chart aria-label names the active non-classic theme.
+- No external source added: indicators still compute from real Coinbase candles exactly as before; templates/themes are player chart state only.
+
+
+## Edit 2026-12-16/17 — Nightly upgrade 1 of 3: Weekly Division Ladder (League)
+- Entry: ONE League row (medallion + "Bronze Division" + rank/pts/finished + projected-move pill) under Standings/Head-to-head, opening the division sheet; rendered hex medallion (`DivisionMedallion3D`, objects.tsx) also rides the standings "You" row and the Profile player-card chip row (+ back-face Division stat). No new tab/block, locked look unchanged.
+- Rules (pure `server/src/divisionLogic.ts`): Mon 12:00 AM–Sun 11:59 PM Detroit league week (duel belongs to its Detroit completion day); Bronze→Silver→Gold→Sapphire→Ruby→Diamond, start Bronze, one move/week max; weekly points = sum of best 5 finished-duel scores (final score stamped on the duel), counted + uncounted scores printed per row; table = Kass + 6 labeled BOT house rivals, bot points only from real finished duels vs Kass (no bot-vs-bot ever; unplayed bot = 0; non-league opponent counts in Kass's row only, named); green promotion zone top 2 / red demotion zone bottom 2 drawn on the table; bots never take a slot; only Kass moves, only with ≥3 finished duels (quiet week holds, stated; Bronze floor / Diamond ceiling hold); live/void excluded and counted in sheet; dead tie goes to Kass over a house rival (printed).
+- Storage/judging: migration 0030 `division_state` (id=1, division + anchor_week_key = first week ever read, so no retroactive judging) + `division_history` (unique week_key). `getDivisionState` lazily judges every elapsed week since anchor oldest-first; each history insert + division update land in one `db.batch`, so concurrent loads apply a week-end move exactly once (loser rolls back, re-reads). Dated history rows ("Week of Dec 7 — Gold, promoted") with rank/points/finished snapshot. No coins move.
+- Verification: pure-logic harness 27/27 (week keys, best-5 cap with 6th duel, bot-only-vs-Kass, promotion rank1/rank2, demotion rank7, quiet/middle/floor/ceiling holds, void/live/other-week exclusion, non-league, null score, fresh-week tie). Sandbox staging (invoke + probe copies only, simulated weeks anchored Mon Oct 26): Oct 26 promotion 350 pts (90+80+70+60+50, 40 uncounted) Bronze→Silver; Nov 2 quiet hold (2 duels, 198 pts); Nov 9 demotion #7/50 Silver→Bronze; then real-record weeks Nov 16 promotion 265 and Dec 7 promotion 174.1 with quiet holds between — 4 concurrent reads + reopen judged 7 weeks exactly once, final Gold, 7 history rows. In-game 390px probe: League row → sheet (Bronze quiet-week hold on the real record; staged Gold/350/on-pace-Sapphire with counted scores), zones + counting rule + history seen, sheet closes cleanly, badge on standings row + Profile card unclipped, zero console errors, zero overflow/clipping in division frames (pre-existing sr-only "Custom coin amount" label + VP bucket span 3px truncation noted, untouched).
+- Volume Profile 1M gap attempt (sandbox, observed): Trade → 1M → Read My Chart → Volume Profile showed POC $59,746.86, VAH $65,383.29, VAL $45,911.99, 720 closed hourly candles Nov 17 12:00 AM–Dec 17 12:00 AM ET, 608,711.59 BTC, POC bucket 66,170.01 BTC/10.9%, VA 78.3%, latest closed $44,962.14. Direct Coinbase hourly fetch (3 chunks, same window) recomputed every figure exactly.
+- Production untouched: The Commissioner/Detroit, wallet 95, ledger 24 rows, position 0.01853361 BTC, 7 duels before (sandbox baseline) and after (durable `app.db` sha256 f90d30b2… and mtime 2026-12-16 05:45 UTC unchanged; audit durable division_state 0). Daily Pick settlement happened only inside audit/probe sandbox copies (wallet pill 105 there). Nothing deployed.
+
+## Edit 2026-12-16 — URGENT money-path fix: Daily Pick settlement exactly-once
+- Bug (found in the 2026-12-16 nightly verification, sandbox only): `settleDueDailyPicks` paid the wallet + ledger BEFORE stamping `settled_at`, with no conditional claim, so concurrent loads (desktop + mobile) could both see the due Dec 12 pick unsettled and pay +10 twice (probe sandbox showed wallet 115, two identical "Daily pick settled +10" rows). Production still holds that pick due and unsettled (wallet 95, ledger 24) and must pay exactly +10 once on Kass's next open.
+- Fix (`server/src/actions.ts` only, no schema/migration, no client change): claim first, pay second. One conditional update stamps reference/settlement prices, outcome, correct, reward, and `settled_at` only `WHERE id = ? AND settled_at IS NULL`, with `.returning({id})`; only the call whose claim returned the row pays, via one `db.batch` of an atomic balance increment (`balance + reward`, never read-modify-write) and the single `daily_pick` ledger row. A losing concurrent call claims nothing, pays nothing, writes no ledger row, and its caller re-reads the winner's settled state. Miss still pays 0 and writes no ledger row. Pick rules, noon lock, prices, and the 10-coin amount unchanged; locked look untouched.
+- Sandbox verification (production copy; `getDailyPick` never called on production): baseline wallet 95, ledger 24 rows, zero `daily_pick` rows, Dec 12 UP pick due/unsettled. Four concurrent `getDailyPick` calls all returned the settled pick (UP, correct, $47,552.13 → $48,089.01, reward 10); wallet 95 → 105 exactly once, ledger 24 → 25 with exactly one `daily_pick` row (+10). Three more parallel calls (reopen/reload) paid nothing; the audit's concurrent desktop+mobile loads also left wallet at 105 with one settlement row in Activity. Deterministic interleaving harness (artifact's real schema + the same claim statements, both claimants read unsettled first): win — claimant A paid, B paid nothing, balance 105, 1 ledger row, reopen claimant C paid nothing; miss — A settled once (correct 0, reward 0), B settled nothing, no ledger row, balance unchanged. (Miss staged in the harness because the sandbox record holds no due miss; `db.batch` itself was exercised by the sandbox calls.)
+- In-game at 390px (probe, sandbox): Daily Direction Pick sheet clean — wallet pill 105, "Dec 12 — you called UP · +10 coins" once in history, today's UP/DOWN pick open, zero console errors, zero overflow; only clipped node is the pre-existing app-bar "Trader · Level 3 · MMR 1075" truncation, untouched.
+- Production untouched: The Commissioner/Detroit, wallet 95, ledger 24 rows, 7 duels, 6 trades, BTC qty 0.01853361 before (brief + sandbox-copy baseline) and after (audit durable rows: daily_picks 1, duels 7; `app.db` mtime 2026-12-16 05:45 UTC, before this edit). Nothing deployed.
+
+## Edit 2026-12-13/14 — Nightly upgrade 1 of 3: ATR Risk Planner (Trade)
+- Entry: ONE violet chart-intelligence pill inside the Read My Chart sheet header, directly under Timeframe Check (Trade → Read → ATR Risk Planner), labeled with the live ATR period. The brief's chip-row placement was rejected on the same observed evidence as Timeframe Check: at 390px the indicator/action chips already wrap three lines and the legend beneath reserves violet for chart type, so the brief's stated fallback (Read sheet header, next to Timeframe Check) was used. Chip row and Kass's 2026-12-11 chip color rules untouched; upgrades 2–3 of tonight not duplicated (Timeframe Check and Streak Calendar already shipped earlier tonight).
+- Data: real Coinbase data only — 300 hourly candles via the existing getBtcCandles action (range 24H = 3600s granularity server-side; the 300 is the candle-count limit, not seconds) plus the live spot via getBtcSpot, fetched only while the sheet is open, refetched on open, Refresh pill in-sheet, spot re-read every 15s while open. ATR is Wilder-smoothed over CLOSED hourly candles only (forming hour excluded, stated with as-of close time + candle count): true range max(H−L, |H−prevClose|, |L−prevClose|), first ATR = mean of first `period` TRs, then (ATR·(period−1)+TR)/period.
+- Math: stop = live − multiplier·ATR; 1R/2R mirror the stop distance above live; whole-coin buy size = floor(riskBudget · livePrice / stopDistance) (a coin buys 1/livePrice BTC, so a stopDistance fall loses stopDistance/livePrice of each coin in), capped at the free wallet with a labeled CAPPED AT YOUR WALLET state showing the uncapped formula size and the actual stop-out loss at the capped size. Risk budget choice (builder's, stated in-sheet): flat coins, default 10. Settings — ATR period (default 14, 2–100), multiplier (default 1.5×, 0.5–3.0×), risk budget (default 10, 1–1000) — persist in the existing indicator-settings JSON via updateIndicatorSettings (no migration; stored profiles load the factory plan), adjust-and-save through the same serialized save as indicator switches. While the sheet is open the red STP stop and lime 2R target draw on the chart with gutter tags (always in scale, de-collided tags, chart aria names both levels); closing removes them. Honest line in-sheet: ATR measures how much BTC has been moving, not which way; the planner sizes the trade, it does not pick it; no order placed, no coins moved, bracket flow named as where the stop becomes real.
+- In-game verification at 390px (probe, sandbox only; wallet 115 free throughout, no order/coins moved, zero console errors, zero overflow/clipping in planner frames): Trade → Read (violet Timeframe Check + ATR Risk Planner ATR(14) pills stacked clean) → ATR Risk Planner showed "BTC typically moves about $391.03 an hour right now", ATR(14) $391.03 · 0.83% of live $47,259.06, as of Dec 13 11:00 PM ET, 299 closed hourly candles Wilder; size 115 coins CAPPED AT YOUR WALLET (formula 805), stop $46,672.5 (−$586.55), 1R $47,845.61, 2R $48,432.16, stop-out ≈1.43 coins. Independent recompute from a direct Coinbase hourly fetch (closed only, Wilder) matched ATR $391.03 / 0.83% / stop / 1R / 2R / formula size to the cent/coin. Multiplier 1.5→2.0×: distance $782.07, stop $46,574.55, 1R $48,138.68, 2R $48,920.75, formula 605, capped risk 1.90 — exact formula. Risk budget 10→1: uncapped 60 coins, stop-out 0.99 of the 1-coin budget, cap label gone. Period 14→15: ATR $391.03→$387.92 (distance $775.83 at 2.0×) — parameter genuinely recomputes. Restoring 14 / 1.5× / 10 returned formula 806 capped 115 (live-price drift only). Chart aria while open named "ATR planner levels: stop … 2R target …" and the scale included both; after Close the chart low returned to $46,956 with no ATR levels. Production record untouched (Daily Pick lazy settlement never triggered via API); nothing deployed.
+- Gap attempts (sandbox, not claimed closed): gap 15 (Read My Chart sheet scroll to bottom) — probe scroll on the sheet produced byte-identical frames (inner-sheet wheel still unreachable); lowest rows confirmed via accessibility tree only, gap stays open. Gap 16 (Analyst Setup stop line on 7D) — copied today's Setup (short, entry $47,262.85–$47,454.45, stop $47,927.84, target $47,096.2; STP 47,928 tag seen on 24H), switched to 7D: ENT 47,454 and TGT 47,096 tags observed, STP tag NOT observed in the 7D frame (scale stretched by AVG entry $64,663 + BB), so gap 16 stays open; copied setup removed after. Planner sheet's own bottom rows (honest line) likewise aria-confirmed, not photographed, same probe scroll limit.
+
+## Edit 2026-12-13 — Nightly upgrade 3 of 3: Streak Calendar Heatmap (Home flame)
+- Entry: tapping the Home streak flame now opens the Streak calendar sheet (one `streak` kind on the single detailSheet state; also reachable from the Daily quests sheet's streak card and League Activity streak entries — one implementation, no new Home rows or blocks, Profile untouched). The sheet's Daily quests button returns to quest claims + freeze buyback, so nothing the flame used to reach is lost. League Power Rankings, Timeframe Check, and the Dec 12 duel work untouched.
+- Server: ONE new read-only action `getStreakCalendar` (no migration, no writes — opening/tapping moves no coins and consumes/records no freeze). `computeStreak` now also returns its exact counted day keys + any virtual (covered but unrecorded) freeze day; the calendar reads it with applyAutoFreeze=false, so the lit current-run days are the flame's own walk and counted_current === current_streak by construction. Day status: played = BTC trade or duel entered that Detroit day (the flame's rule); frozen = recorded streak_saves day or the one covered head gap (sky + shield, visually distinct); missed; today-pending (gold ring); future (dim, disabled); before-record (dim, honest label). Best streak = longest consecutive counted run in the whole record, never below the current number (an at-risk count spans its unsaved gap), with best-run end date or "this run is your best yet". The counting rule is stated in-sheet, including that quests/Pattern Hunter/Daily Pick fill detail + heat but never count alone.
+- Detail + heat: each day's one line is derived server-side from trades, duels entered/won/lost, quest claims, Pattern Hunter rounds answered/correct, the Daily Pick call + settlement, freeze saves, and net ledger coins (starter grant named as such); a day with nothing says so plainly. The 12-week heat strip (Monday weeks, 84 cells ending the current week) intensity = trades + duels entered + quest claims + quiz rounds answered + Daily Pick + ledger moves that day, levels 0–4. Month and heat cells are both tappable (future disabled) and select the same detail line.
+- Sandbox hand-check (action-level, before visual audit): today Dec 13 2026 Detroit; current 1 = counted 1 (Dec 12 played, in-current; Dec 13 today-pending; Dec 1–11 missed; Dec 14–31 future); best 2, best run ended Nov 17 (Nov 16–17 played), independent of current; Dec 12 detail "Entered 3 duels, won 2 duels, lost 1 duel, 2 quests claimed, Pattern Hunter 0/3 correct, Daily Pick UP correct (+10 coins), net +95 coins"; record starts Oct 19 (500-coin starter grant). No freeze-save days exist in the real record (streak_saves = 0), so a frozen cell could not be observed in-game — open gap, not assumed; the sky+shield frozen rendering and virtual-freeze lighting are code-path only until a real freeze lands. In-game verification at 390px (probe, sandbox only): tapped flame ("Streak: 1 day") → calendar showed Current 1 day / Best 2 days ("Best run ended Nov 17"), "1 counted day in this run — the same number as your flame", Dec 1–11 missed, Dec 12 solid lime, Dec 13 gold-ringed today, Dec 14–31 dim + disabled (node enabled=false), "Weekly freeze ready"; tapped Dec 12 → "Dec 12 — Entered 3 duels, won 2 duels, lost 1 duel, 2 quests claimed, Pattern Hunter 0/3 correct, Daily Pick UP correct (+10 coins), net +95 coins · PLAYED · COUNTED IN THIS RUN"; tapped Dec 5 → "Nothing on the record — no trade, duel, quest, quiz, or Daily Pick · MISSED"; scrolled to the 12-week heat strip (Sep 21 – Dec 13, bright Nov 17 + Dec 12, counting rule stated in full) and tapped the Nov 17 heat cell → "Nov 17 — 5 BTC trades, entered 3 duels, won 3 duels"; Daily quests & freeze → quest sheet intact (1-day streak, freeze still ready, Streak calendar button back), reopened calendar and closed clean. Wallet/flame unchanged through every tap (105 free sandbox coins incl. the Dec 12 pick's +10 lazy settlement, bankroll 971, flame 1); zero console errors, zero text issues, zero horizontal overflow in the sheet frames (the only clipped node is the pre-existing app-bar "Trader · Level 3 · MMR 1075" truncation, untouched by this edit). Production record untouched; nothing deployed.
+
+## Edit 2026-12-13 — Nightly upgrade 2 of 3: Timeframe Check (multi-timeframe confluence)
+- Entry: ONE violet pill inside the Read My Chart sheet header (Trade → Read → Timeframe Check). The brief's chip-row placement was rejected on observed evidence: at 390px the indicator/action chips already wrap four lines and the legend directly beneath reserves violet for chart type, so a violet pill there would crowd the row and break Kass's 2026-12-11 color language. The brief's stated fallback (Read sheet header) was used instead. Chip row, League Power Rankings, and the Dec 12 duel work untouched.
+- Data: real Coinbase hourly candles only, via the existing getBtcCandles action — limit cap raised 800 → 3,600 (150 days) so Detroit-day buckets give EMA50 and RSI(100) real daily history; deep paging now fetches the same tiled 300-candle windows four at a time (values byte-identical before/after, observed in-game). Nothing stored; recomputed on every open, refetch forced on open, Refresh pill in-sheet.
+- Math (client, game's own emaSeries/rsiSeries): CLOSED candles only — forming hour, current 4H bucket, and today's Detroit day excluded, stated in-sheet with the as-of close time. 4H buckets start 00/04/08/12/16/20 UTC; 1D buckets Detroit midnight-to-midnight (23/25h DST days at real length); only complete buckets count; both anchors + candle counts stated for hand-checking. Per timeframe: EMA 9/21/50 ordering with values, RSI at the player's live period (label always carries it), score −2…+2 = trend point (full stack price>EMA9>EMA21>EMA50 = +1, mirror −1, mixed 0) + momentum point (RSI vs 50). Rows sum to −6…+6 plain-words headline + "alignment is not a promise… can flip on the next closed candle."
+- In-game verification at 390px (probe, sandbox only): Trade → Read → Timeframe Check showed +3 "Leaning up — 1H up, 4H up, 1D flat", as of Dec 13 12:00 AM ET; 1H Stacked up +2 (Price>EMA9>EMA21>EMA50, $47,900.57/$47,769.23/$47,602.90, RSI(3) 81.2, 3,599 closed), 4H Mixed +1 (EMA50>Price>EMA9>EMA21, RSI(3) 68.4, 899), 1D Stacked down 0 (EMA50>EMA21>EMA9>Price, RSI(3) 55.5, 149). Independent recompute from a direct Coinbase hourly fetch (closed only, same anchors) matched every figure. RSI period changed 3→14 in settings (sandbox), re-opened: RSI(14) 60.7/52.1/32.5, scores +2/+1/−2, +1 "Mixed — 1H up, 4H up, 1D down — they disagree" — also matching the independent recompute; restoring RSI(3) returned a byte-identical frame. No order placed, no coins moved (wallet 95, 6 trades, settings restored exactly); zero console errors, zero clipped text, zero horizontal overflow. Production record untouched; nothing deployed.
+
+## Edit 2026-12-12/13 — App-feel Stage 2 of 3 (A3 depth + A4 motion + A6 type + A1 in-artifact; Kass: "Approve all of it — build in your order")
+- Source: Claude brainstorm spec `~/workspace/goals/project-g-board/hidden_files/claude-duel-clarity-critique-2026-12-12.md`. Stage 1 (D1–D7) shipped first; this edit is depth/motion/type only — no server, schema, migration, economy, or data change. Stage 3 (A2 rendered 3D objects + A5 per-tab moments) NOT built here.
+- A3 Four layers, one light: back layer radial-gradient(120% 55% at 25% -10%, rgba(124,92,255,.14), transparent 60%) over #050507, fixed to the phone column, translated at 0.3x scroll via rAF (transform only). Cards merged to two styles — standard (.card-lit + glow-* hue edges) and hero (.hero-wash/.purple-card/.gold-wash/.hero-glow-*, violet identity kept) — edge light white 14% top fading to 4% bottom, inset 0 -16px 24px rgba(0,0,0,.22) bottom shade, all card gradients 160deg. Glass ONLY on header + bottom tab bar: rgba(13,16,23,.74), blur 24px, saturate 160%, hairline white 10% (the only 2 blurred layers; scoreboard inside the header keeps its solid surface so no glass sits behind numbers). Sheets radius 28; while any sheet is open the screen behind (header+main wrapper) shrinks to scale 0.94 around the viewport centre inside a 24px rounded 60%-black frame; sheets render in a body portal so the shrink never traps/scales them. One-glow-per-screen discipline kept; no moving gradients behind charts.
+- A4 Five motions (reduced motion = fades/instant): (1) room card grows into its sheet — tap captures the card rect, FLIP spring stiffness 300/damping 30, sheet content fades in after 120ms. (2) Sheet follows the finger — shared useSheetDrag on all three sheet shells (detail/indicator/avatar): handle drag tracks 1:1, release past 35% of sheet height or flick >600px/s dismisses from the finger's spot, else springs back 300/30 carrying flick velocity; backdrop/Escape/close + shared scroll lock unchanged. (3) VS avatars travel 450ms cubic-bezier(.32,.72,0,1), settling scale 1.08→1. (4) Exposure tap chip arcs button→chart in 300ms; buttons spring back (400/22 overshoot bezier, fast press). (5) Coins fly to the wallet — 10 coins, 600ms, 40ms apart, wallet pill bumps scale 1.08 on landing — wired ONLY to real gains: duel-win transition, quest claim (from the Claim tap), pattern-hunter payout (reward>0, from the answer tap), daily-pick payout (settled-correct row appearing in-session; first read seeds, no retroactive flight). Tab change: 8px slide in travel direction + 200ms fade; stagger-in first visit per session per tab only; max 1 looping animation per screen (room-card/range live dots made static).
+- A6 Type/icons: units at 55% size in --dim on the baseline (bankroll coins, room pots, replay pts, scoreboard pts, BTC $/cents); letter-spacing -0.03em at 40px+ (hero/score numbers), -0.01em at 24px/header title, body none; 32px screen title atop each tab shrinking into the glass header as 17px on scroll (identity crossfades out); line icons 2px rounded stroke; bottom tab icons full color untouched.
+- A1 in-artifact: launch screen #050507 with coin placeholder from first paint (no white flash, React replaces it); tabs switch instantly KEEPING each tab's scroll (this was NOT already true — switches used to reset to top; now outgoing position saves and incoming restores, refresh-restore kept); active-tab tap scrolls to top (verified, was already true). Standalone/native wrapper remains store-build scope.
+- Verification (audit 2026-12-13T01-33-52Z pass, 0 console errors, 0 mobile overflow, 0 clipped; probe 390px, sandbox only, production untouched): Home title/bankroll unit/glass tab bar/back light seen; scrolled Home — 17px "Home" in glass header, identity gone; all five tabs visited (titles + heroes seen); returned Home at its scrolled spot (scroll kept), Battle/Trade scroll kept too; active-tab tap back to top; room card tap opened BTC/USD Cup sheet over shrunk screen (node boxes 337px wide at x27 = 0.94), Escape closed to same scroll; quest sheet + Coach's Review + indicator sheet all shrunk the screen (indicator nodes scaled, sheet full width), Escape/close dismissed; three real 10-coin sells completed Make-3-trades, Claim paid +20 with a flying coin captured mid-flight toward the wallet and the quest toast; Comeback duel entered — VS intro captured (avatars settled, coins in pot, Free · win +25) over secret pick, picked ½ in, flip to live, All-in tap registered (Now, thick line, Same bet sentence), Leave restored tabs with live-duel banner in glass header.
+- OPEN GAPS (plainly): mid-animation frames not photographed for room-card grow, tab slide direction, VS travel, chip arc, wallet bump, parallax offset, or stagger-once (settled states + one coin mid-flight captured; probe settle/timers freeze rAF count-ups, so wallet pill visual lagged its aria value); finger-drag dismiss/spring-back not driven — the probe has no pointer-drag op, so the 35%/600px/s thresholds rest on the shared hook code, with backdrop/Escape/close/scroll-lock driven live; coin flight exercised on quest claim only — duel-win/pattern/daily-pick triggers share the same flyCoins path but were not landed in-session (pattern done for the day, pick settles midnight, comeback duel left running in sandbox).
+
+## Edit 2026-12-12/13 — Duel clarity Stage 1 of 3 (D1–D7, Claude brainstorm; Kass: "Approve all of it — build in your order")
+- D1 Named buttons: "How much rides on BTC?" over Out / ¼ in / ½ in / All in (~84×64, 8px gaps), Sell/Now/Buy sublabels from current exposure, current lime pushed-in, others raised with lip; tap chip ("Bought ½, now All in" / "Sold ¾, now ¼ in") flies to chart ~320ms. Server duelTrade accepts only 0/25/50/100 and replies in named-bet words.
+- D2 Fair rules server-enforced: sprint duels settle on POINTS only (big shown number picks winner/pot/MMR/series); 5-part score is result badges/breakdown only; 3-qualifying-trade forfeit dropped — forfeit only never-tapped (no pick above Out and no exposure change), void only neither-tapped (plus existing feed-stall void and dead-tie void when points tie within 0.05 and laps don't break it); stopping trading never refunds. Kept: identical 1,000 buying power, escrow/pot, quarter rule, comeback room, bot banks, bounties, best-of-3/run-it-back, caps 5/hr + 3/opponent/24h. "How duels work" rewritten in plain words. Migration 0023 adds duels.your_points/opp_points + player_profile.coach_duel_state (pending|skipped|done, default pending so existing players incl. Kass get the offer).
+- D3 Chart shows your bet: sprint line grey thin Out, lime 2.5/3.5/5px at ¼/½/All in, past stretches keep their thickness; one dashed "Start" line; 10px marks filled=buy hollow=sell, lime circles you, violet diamonds rival (kind hidden until 20s reveal).
+- D4 Two sentences: tug bar "You lead by N" / "<Rival> leads by N" / "Tied"; above buttons exposure sentence (Out/¼/½/All in variants); comparative sentence when both bets public (flip, 2:30 peek).
+- D5 Secret pick cards: title/subline verbatim, your card shows pick + lock, rival face-down "Locked in" with BOT tag (bot locks immediately), same named buttons without sublabels, "Change until zero. No pick means Out." Cards flip together ~420ms at zero, shared fill price drops between, sprint starts 2s later (REVEAL_PAUSE_MS server-side; duelTrade refuses during pause and now advances the flip first so a tap at zero isn't refused pre-poll).
+- D6 Coached first duel: one-time 90s free practice vs labeled Practice Bot with stated habit (starts ½, adds on rise, trims on fall), real Coinbase spot, no coins/rating/forfeit; runs client-side (stakes nothing, never a duel row) with only skip/complete persisted server-side (skipCoachDuel/completeCoachDuel, idempotent from pending). Pick waits for first tap then 3-2-1; coach bubbles per spec (one at a time, above buttons, gone on action/4s); peek 62s, lock 80s, final-10s average needs ≥4 real closing ticks (grace to +15s, never settles on a guess); end = one factual reason + "Play for 50 coins" into creator at 50. Practice clock anchored to server time (getBtcSpot now returns server_now; offset re-anchored every poll/tap) after probe showed client timers/clock frozen in the audit browser — also device-skew-proof. "?" in duel header opens 3-line how-it-works sheet in all duels.
+- D7 Full-screen duel: tab bar hidden while focused, Leave/Done exits without forfeit, re-enter via Battle card/pinned scoreboard/DuelSheet Enter; duel going live auto-enters. Cut from live screen: lap dots (result only), high/low banners, arrows, 1,000-coin stack, points-to-lead. Kept: crown, gold final minute + label, last-10s pulse, rival blip/reveal, 2:30 peek, 2:50 lock grey + "Locked. Last 10s averaged.", turning-point replay, result badges.
+- Verification (sandbox copies only; production untouched): pure-rule proof on real duelLogic (badge winner ≠ points winner settles to points; never-tapped forfeits even vs negative points; neither-tapped voids; pick-and-hold tapped; dead tie laps/void). Probe 390px: practice offer → intro bubble/habit/live price → secret pick cards + coach ring → countdown → flip → live (thick-lime coach, exposure sentence, Sell/Now/Buy, tug "Tied", line thickness segments + hollow sell mark, rival moved/reveal countdown, peek card + comparative sentence, final-minute gold + crown + lead sentence, help sheet 3 lines, locked grey + lock text) → result "Practice Bot wins +0.2 – +2.8 pts, BTC rose 0.029% while you averaged 71% in… average of 4 ticks" → Play for 50 landed creator at 50, offer gone, tab bar back. Real UI duel vs Nova 50: VS intro over secret pick (Pot 100, tab bar hidden), pick ½ and HOLD → flip comparative "Same bet", Leave restored tab bar, pinned scoreboard re-entered, final minute crown/diamonds, settled Victory −0.6 vs −1.0 pts took 100 pot, badges + laps 3–1 on result (Nova Activity badge 100 higher, points still picked winner), Done restored tabs. Server duels: named-bet messages observed ("Bought ½, now All in", "Sold ¾, now ¼ in"), tapped flags correct (never-tap duel tapped:false vs bot tapped:true).
+- OPEN GAPS (plainly): never-tapped FORFEIT settlement not observed live — four staged server duels (active/hold/never-tap ×2) all feed-stall voided because manual action polling starved the final-10s average (needs ≥4 closing ticks; got 1,1,1,3) and the 5-duels/hour cap then blocked another staging; forfeit decision is pure-rule proven + tapped state observed live, settlement path identical to the observed points settlement. Skip button observed but not clicked in-game (practice completed instead in audit DB); skipCoachDuel action proven in invoke DB (pending→skipped, complete-after-skip no re-arm). Fly-chip flight and card-flip animation frames not photographed mid-animation (chip text/animations in code + tap messages observed). Audit: pass, 0 console errors, 0 mobile overflow, 0 clipped.
+
+## Edit 2026-12-12 (nightly upgrade 3 of 3) — Anchored VWAP (Trade chart)
+- Verbatim request: a VWAP indicator chip on the Trade chart computed from real Coinbase candle volume — session VWAP anchored at midnight Detroit by default, settings sheet to move the anchor (Today / This week / This month / Last swing high / Last swing low) plus optional ±1σ bands; chip label always shows the anchor (VWAP·Day / VWAP·Week / VWAP·Swing↓); sheet explains in one plain line ("the average price everyone paid since the anchor — above it, buyers since then are in profit") and cites the current reading (% vs VWAP); settings persist server-side like the other indicators; Read My Chart may cite it when on. Kass's chart rules: main-chart indicator, chip tap toggles directly (no sheet), gear opens settings, sky-blue family (solid when on, dim when off). Upgrades 1 (Trade Journal) and 2 (Rival Scouting Report) untouched; locked look, one chip in the existing row, existing sheet pattern, BTC/USD only, coin economy untouched, production data untouched, nothing deployed.
+- Design decisions where the brief left room: (1) VWAP always accumulates from the real Coinbase HOURLY candles (typical price (H+L+C)/3 × volume ÷ volume from the anchor candle through the still-forming hour), whatever display range/chart type is on screen — Heikin-Ashi never touches it, and the 7D/1M views map the same hourly accumulation onto their candles by time. (2) Anchors: Today = midnight Detroit today; This week = Monday midnight Detroit (the streaks' Monday week); This month = the 1st, midnight Detroit; swing high/low = the most recent hourly candle whose high/low is the extreme of its 11-candle neighbourhood (5 either side, so the swing is confirmed), accumulation including the swing candle; the sheet states the swing price + Detroit time. (3) ±1σ bands = volume-weighted standard deviation of typical price around the VWAP, accumulated the same way. (4) getBtcCandles limit raised 300→800 with start/end paging past Coinbase's ~300 cap (800 hourly ≈ 33 days covers a month anchor on the 31st); the 800-hourly fetch runs only while VWAP is on, the settings sheet is open, or Read My Chart is open. If fetched history doesn't reach the anchor, no line is drawn and the legend/sheet say so — never a truncated average. (5) Settings vwapOn/vwapAnchor/vwapBands added to the existing indicator-settings JSON (defaults off/day/off, so the stored production chart loads unchanged); no migration. Sheet edits preview live and Save/Cancel follow the existing contract; chip tap persists through the same serialized switch save. (6) Line is sky #7dd3fc at 2.2px (thicker than the EMA's sky so the two never read as one), bands dashed sky, endpoint dot (a one-candle-old session line just after Detroit midnight stays visible), hollow dot on the anchor candle when in view; VWAP joins the chart scale only within one candle span (the alerts/bracket near-level rule) so a far month average can't squash the candles — the legend always states the exact value + % vs price. (7) Read My Chart cites VWAP in its indicator readings and as a 0-point context reason only while the line is on; the five-signal tally is unchanged.
+- In-game probe verification (audit session 2026-12-12T05-10-39Z, 390px, zero console errors in every frame, audit mobile overflow 0 / no clipped text; baseline sandbox getState matched production copy exactly — "The Commissioner"/Detroit, wallet 0, BTC 0.01853361, 6 trades, 4 duels, RSI(3)/BB on/EMA off): Trade tab → VWAP·Day chip sat dim sky in the Main group → tapped the chip: NO sheet opened, chip went solid sky, legend read "VWAP·Day $47,590.48 · price +0.1% vs it" with the endpoint dot on the last candle — hand recomputation from a direct Coinbase hourly fetch at that moment (1 candle since Detroit midnight, typical price × volume ÷ volume) = $47,590.48, exact match. Tapped the gear: settings sheet opened scrolled to the VWAP·Day section (MAIN CHART sky pill, plain-words line, anchor radios, bands Off) reading "Price $47,621.46 is 0.1% above VWAP·Day ($47,591.98), anchored at midnight Detroit today (Dec 12, 12:00 AM ET) · 1 hourly candle" (refreshed forming-candle value; hand fetch minutes earlier also $47,591.98). Switched anchor to This week: section + chip relabeled VWAP·Week, reading $47,942.43, 0.7% below, Monday Dec 7, 121 candles — hand value $47,942.43 exact. Bands On: reading added "±1σ $46,693.54 – $49,191.32" — hand bands exact. Save → toast, solid-sky VWAP·Week chip, sky line across the chart with dashed σ bands, legend $47,942.43 −0.7%. Gear → Last swing low: VWAP·Swing↓ $47,086.84, swing low $46,364.84 Dec 11 4:00 PM ET, 9 candles (hand $47,086.83, 1¢ forming-candle drift); also exercised This month ($48,888.36, Dec 1, 265 candles, hand exact) and Last swing high (VWAP·Swing↑ $46,913.64, swing high $47,026.21, 13 candles, hand exact) in the sheet. Back to swing low + bands Off + Save: line now starts at the swing candle and rises to the endpoint dot, dashed bands gone, legend $47,086.84 +1.1% with no ±1σ. Reload → Trade: VWAP·Swing↓ still on, bands still off, line + legend $47,086.83 — persistence confirmed. Read My Chart (VWAP on): indicator readings include "VWAP·Swing↓ $47,086.83 — price 1.1% above" and reasons include "Price is 1.1% above your VWAP·Swing↓ — buyers since the anchor are in profit on average (0)". Tapped the chip off: dim sky, line and legend gone. Turned it back on and switched to 7D: same $47,086.83 legend, line segment at the right edge — hourly accumulation mapped onto 6-hour candles. Only clip flags are the pre-existing Patterns badge 6px overhang and the 1×1 visually-hidden label, both unrelated.
+- Guardrails held: locked look unchanged (sky main-chart family per Kass's 2026-12-11 rules, existing sheet/chip patterns, no new CSS), Trade keeps its blocks (one chip in the indicator row, one section in the settings sheet, legend line under the chart — no new stacked block, no duplicated stat), BTC/USD only, coin-only economy untouched (VWAP reads candles, writes only its own settings), production data untouched (all probe setting changes in the sandbox session; durable settings still RSI(3)/BB on/EMA off with VWAP defaulting off/day), nothing deployed. Upgrades 1 and 2 not modified.
+
+## Edit 2026-12-12 (nightly upgrade 2 of 3) — Rival Scouting Report "Tale of the Tape" (rival tap → sheet)
+- Verbatim request: tapping a rival (room card, standings row, or My Duels entry) opens a scouting sheet for that opponent: both avatars face-off, head-to-head W–L, coins won/lost head-to-head, last meeting result, each side's recent form as a W/L strip from real completed duels, average and best duel score for each side, and the stakes you've played them at; a Challenge (or Rematch if you've met) button starts the duel flow at the last-played stakes; every figure from the real duel record only; a never-faced rival says "First meeting — no history yet"; bots labeled as bots; room/detail sheets keep their jobs, no duplicated content, no sheet stacking that breaks dismissal/scroll-lock; locked look, one job per tab, BTC/USD only, coin-only server-enforced escrow exactly once, production data untouched, nothing deployed. Trade Journal (upgrade 1) untouched.
+- Design decisions where the brief left room: (1) Entry points = Featured rival room card tap (Home; the Enter button keeps its creator-prefill job via stopPropagation), League standings rival rows + podium rivals (your own row/podium still opens your player card), and a Scout pill on every My Duels card; the player card also gained a "Scouting report" doorway and the scout sheet a player-card doorway — single DetailSheet state swaps sheets, never stacks, so the shared scroll lock/dismissal is unchanged. (2) Scope labels are explicit so no figure mixes populations: head-to-head W–L / net coins / average / best / stakes count FINISHED meetings vs that rival only (a win nets the bot's matched escrow, a loss costs your wager — Nova: +400, not the 800 pot); your form strip is your last ≤5 finished duels vs anyone, the rival's form is their results in your meetings (their only duels on record — no league form invented); no published-card numbers (MMR/win rate) in the sheet, those stay the player card's job. (3) Void/live rooms vs the rival are named in a footnote and never counted; void-only (BearTrap) reads "No finished meeting yet" + the void line, while zero duels at all reads the exact "First meeting — no history yet". (4) Bottom button: Rematch at last-played stakes via the existing rematchDuel server path when you've met; Challenge at opening stakes (100 coins / 30 min, the creator default, stated on the button) via existing createDuel + startDuel (bot accept) when you haven't, so the duel goes live and the VS intro plays; if the accept step fails after create, the sheet reports the open room + single escrow plainly and lands on Battle. Button disabled while pending and when the wallet can't cover the stake (honest need/have line, RoomSheet wording); server refusals render verbatim in-sheet. Success closes the sheet, toasts the server message, refreshes, and lands on Battle. Client-only change (`client/src/App.tsx`); no server/schema/CSS change — figures derive from getState duels exactly like RoomSheet/PlayerSheet.
+- In-game probe verification (audit session 2026-12-12T05-03-57Z, 390px, 25/25 acts ok, zero console errors in every frame, audit mobile overflow 0 / no clipped text; baseline sandbox getState matched production copy exactly — "The Commissioner"/Detroit, wallet 0, BTC 0.01853361, 6 trades, 4 duels): Home → tapped Nova's Featured room card → Tale of the Tape showed face-off (Commissioner vs Nova, BOT RIVAL chip, Momentum chaser), 1W–0L, +400 coins head-to-head, 1 finished meeting, "Last meeting: you won 95–65 · 400-coin stakes · 30 min · Nov 18", average 95.0 vs 65.0, best 95 vs 65, stakes 400 coins, your form W-W-W, Nova's form vs you L — every figure matching the independent hand computation from the duel record; scrolled inside the sheet (page behind unmoved) to Rematch Nova — 400 coins, disabled at 0 free with the need/have line; Escape closed back to the Featured rooms at the same scroll position. Tapped KasKing's card → "First meeting — no history yet", no rival figures, your real W-W-W form only, Challenge KasKing — 100 coins disabled at 0 free. Funded sandbox only (Trade UI sell 500 coins in the probe DB; production never touched) → reopened Nova scout → tapped Rematch → VS intro (YOU vs NOVA, 400 each · Pot 800), landed on Battle live room (escrow 400/400, pot 800), balance 500 → 100 (exactly one stake), server toast verbatim. League → tapped Nova standings row → same sheet, now noting the live Nova room, figures unchanged. Battle → My Duels Scout pill on the BearTrap void card → "No finished meeting yet" + "1 void duel vs BearTrap on file — wager refunded, never counted above" → tapped Challenge BearTrap — 100 coins → VS intro (YOU vs BEARTRAP), escrow 100/100, pot 200, balance 100 → 0 (exactly once). Scout → "Nova's player card" swapped sheets (single sheet, no stack) → "Scouting report" swapped back → closed → Featured Enter KasKing still lands on Battle creator with KasKing prefilled.
+- Guardrails held: locked look (true-black, lime CTA, violet face-off card, existing avatar/bot-label treatment, no new CSS/icons), sheets over stacked blocks (one new sheet, doorway pills only), no stat duplicated (scout = head-to-head record only; room sheet = stakes, player card = rank/MMR/card), BTC/USD only, coin-only economy through existing server paths with exactly-once escrow observed twice, real data only (first-meeting/void/live states stated plainly), production data untouched (all sells/duels in sandbox DBs; durable row counts unchanged per audit scope), nothing deployed.
+
+## Edit 2026-12-11 (nightly upgrade 1 of 3) — Trade Journal realized-P&L scorecard (Trade-history header sheet)
+- Verbatim request: build "Trade Journal — Realized P&L Scorecard" (Robinhood Legend pattern): ONE entry point (Profile wallet-history area OR Trade history header — builder's call) opening a Journal sheet with closed-trade win rate, profit factor (gross winning ÷ gross losing coins), average coins per closed trade, best/worst closed trade, a per-day realized-P&L bar strip (green/red, Detroit days), and All/Wins/Losses filters; every number from the real wallet ledger + trade history with the Coach's FIFO matching; open positions excluded and labeled; under 3 closed trades it says "Close 3 trades to unlock your scorecard — you have N" instead of a fake 0%; tapping a day bar or best/worst row re-opens that trade's Coach Review; read-only (opening/filtering/tapping moves no coins); locked look, one job per tab, no duplicated stat, BTC/USD only, production data untouched, nothing deployed.
+- Design decisions where the brief left room: (1) Entry point = a violet "Journal" pill in the Trade-history header (the Coach's Review already lives in that section, so tap-through stacks the review over the journal and closing it lands back on the journal); the history block now renders its header + Journal button even with zero trades (honest empty line) so a new player can reach the locked scorecard. (2) The scorecard is server-derived, not client-derived: getState carries only the latest 100 trades / 50 ledger rows, so a client walk would silently drop older closes. (3) A "closed trade" = one sell slice FIFO-matched to its buys — the Coach's unit; a partially matched sell books only its matched portion (labeled "part close"), a sell with no buy on record is excluded and counted in the footer, never guessed. (4) A day bar taps through to that day's biggest close by |P&L| (named in the bar's aria-label and the strip caption). (5) Filters partition the closed-trade list only; the scorecard aggregates stay overall (a Wins-filtered win rate would be a meaningless 100%); flat closes (exactly 0) show under All only and are called out when they exist. (6) Realized coin P&L renders at two decimals everywhere (journal + Coach's Review share fmtSignedCoins) — whole-coin rounding printed a real −0.13-coin close as "−0". The Coach's note parser also now reads the bracket close's stamped coins ("Bracket take-profit · N coins out"), matching the journal's parser, so both surfaces book a bracket close identically.
+- Server (no migration — derived, never stored): ONE new read-only action, `getTradeJournal` ({}), reading ALL trades + wallet ledger rows + positions. `computeTradeJournal` mirrors the client's buildCoachWalk FIFO exactly (buys open lots at coin cost per BTC, sells close oldest first, prorated coins-out on a partial match). Coin amounts come from the wallet ledger: each coin trade pairs with the unmatched trade_buy/trade_sell ledger row of the same side and amount stamped within 10s of it (the rows are written in the same step); a trade with no ledger pair falls back to its note stamp, then qty × price (the Coach's fallback order), and the sheet footer states which source applied. Aggregates (total, gross won/lost, win rate, profit factor, average, best, worst, Detroit-day bars via detroitDayKey) are null/empty until 3 closed trades exist — the locked state is enforced server-side, not just hidden client-side; profit factor is null when there are no losing closes (rendered "— · no losing closes yet", never infinity). The closed list returns newest-first capped at 100 with the full closed_count beside it. No write path exists on the action.
+- Client (`client/src/App.tsx` only; no CSS, no new icon — existing `list`/`lock`/`chevron`): JournalSheet on the shared BottomSheet — violet realized-P&L hero, Win rate / Profit factor / Average stat trio, tappable Best/Worst rows, Detroit day-bar strip (lime above the zero line, red below; latest 14 days with closes, value labels when ≤7 days), the "Closed trades only — your open BTC isn't counted" line, SlidingSegmented All/Wins/Losses with counts, tappable close rows (entry → exit, coins in → out), locked card with progress bar under 3 closes, method footer. Loading skeleton + error/retry states. Query refetches on every open (staleTime 0).
+- Sandbox action verification (builder sandbox DB only; baseline getState byte-matched the known record — wallet 0, MMR 1075, position 0.01853361 BTC @ $64,662.89, 6 trades, 4 duels, 20 ledger rows, "The Commissioner" / Detroit): getTradeJournal returned closed 4, wins 0, losses 4, flats 0, unmatched 0, ledger-paired 6/6, has_open_btc true, total −1.5633, gross won 0 / lost 1.5633, win rate 0, profit factor 0, average −0.3908, best sell #5 −0.1338, worst sell #4 −0.7291, one day 2026-11-17 (Detroit) −1.5633 across 4 closes, biggest sell #4. Independent hand FIFO (buy #1: 500 coins / 0.00765852 BTC = 65,286.77 coins/BTC; sells credit 25/25/50/10 against cost 25.3626/25.3378/50.7291/10.1338) matched every figure; second-method check: sold qty 0.00170882 is 111.5633 coins of buy #1's cost against 110 credited = −1.5633. Repeated reads left the record unchanged.
+- In-game probe verification (audit session, 390px, zero console errors and zero text issues in every frame; the only clipped flags are the pre-existing Patterns badge overhang and the 1×1 visually-hidden input label, neither from this edit): Trade tab → scrolled to Trade history → tapped Journal → sheet showed −1.56 coins across 4 closed trades, Win rate 0% (0W–4L), Profit factor 0.00 (won 0.00 / lost 1.56), Average −0.39, Best −0.13 (Nov 17, 9:11 PM ET), Worst −0.73 (Nov 17, 8:56 PM ET), one red Nov 17 day bar at −1.56, "Closed trades only — your open BTC isn't counted", filters All 4 / Wins 0 / Losses 4, and the four close rows (−0.13 / −0.73 / −0.34 / −0.36) — every displayed figure matching the hand computation. Tapped Wins 0 → "No winning closed trades yet."; tapped Losses 4 → the four loss rows (0 + 4 partitions All 4 exactly); tapped the Nov 17 day bar → Coach's Review for the 8:56 PM close, booked −0.73 coins (same figure); closed it (landed back on the journal) → tapped Best closed trade → Coach's Review booked −0.13 coins (same figure); closed it → tapped All 4 → full list restored; Escape closed the journal back to Trade history. Wallet pill read 0 free coins in every frame and the position still read 0.0185 BTC @ $64,662.89 / 0 free coins after — opening, filtering, and tapping moved no coins.
+- OPEN GAP (stated plainly, not claimed as verified): the under-3-closes locked state ("Close 3 trades to unlock your scorecard — you have N") could not be observed in the running game — the sandbox record already has 4 closed trades and no action deletes trades, so there is no honest way to stage a <3 record in the audit session. It is enforced server-side (aggregates null below 3) and the locked card renders from that state, but the visual locked frame itself is unverified in-game.
+- Guardrails held: locked look unchanged (violet hero/pill, lime/red P&L, existing icons, no new CSS), zero new stacked blocks (one header pill + one sheet; the history header now also shows for a zero-trade player), no stat duplicated (journal shows only closed-trade aggregates that appear nowhere else; bankroll/MMR/level untouched), BTC/USD only, coin-only economy untouched (the feature has no write path), production data untouched (durable rows identical before/after per audit scope — 6 trades, 4 duels, 20 ledger rows, 1 position; all probe activity read-only in sandbox), nothing deployed.
+
 ## Edit 2026-12-05 (thirty-seventh pass) — Indicator Alerts (Trade: set from the indicator settings sheets, bound settings, hourly-candle watcher)
 - Verbatim request: build "Indicator Alerts" — alerts that fire on indicator events, the sequel to the price alerts (2026-11-23). Events: RSI crosses 30 / crosses 70, MACD line crosses signal, EMA(9) crosses EMA(21). Set from the indicator's own settings sheet on Trade; evaluated only against real Coinbase candles plus the player's live indicator settings; one-shot; max 3 server-enforced (shared or own cap — builder's call, documented in the alerts sheet); managed in the existing alerts sheet (list, delete) with the same bell + count badge treatment as price alerts. A deleted alert never fires; an alert set on RSI(2) fires on RSI(2), not RSI(14) — bound to the player's live indicator settings at set time and evaluated with those exact settings. BTC/USD only; coin-only economy; real Coinbase data only — a parameter change must actually change the evaluation; game data untouched; nothing deployed; locked look and simplified structure stay.
 - Design decisions where the brief left room: (1) Indicator alerts get their OWN max of 3 (price alerts keep their separate 3) — stated in the alerts-sheet footer and in the cap refusal message. (2) "RSI crosses 30 / 70" fires on a cross in EITHER direction (the toast names the direction: "crossed down through 30 (now 27.4)"); the MACD and EMA line-crosses likewise fire on either direction's sign change of the gap between the lines. (3) Evaluation runs on the real Coinbase HOURLY candles — the same 300-candle set (getBtcCandles 24H, limit 300) the Trade chart warms its indicators on — including the still-forming candle's live close, the same "checked while the app is open" discipline as the spot-price watchers. (4) The EMA cross is the fixed EMA(9) × EMA(21) pair named in the brief; it does not follow the player's EMA overlay period, and the sheet button says so.
@@ -322,3 +406,817 @@ None.
   **Why rejected**: The parent-chat inventory established those sheets are copies of a public template (stockbot.us) with no original code, while G-Asisit has a real blueprint + working prototype in the workspace and matches the artifact name the user approved.
 
 Imagery not needed: this is a data-dense trading terminal (numbers, tables, score bars); the subject has no photographic content, and the project's own mockup screenshots are design references, not dashboard content.
+
+## Edit 2026-12-12 — Design Pass 1 (Claude design critique picks)
+- Source: Kass asked Claude (claude.ai) for a design critique of the game (brief + theme.css sent 2026-12-12), then delegated: "pick the best stuff of it's suggestions that will make our game more better looking and also more enjoyable and just all around better". Full critique saved at `~/workspace/goals/project-g-board/hidden_files/claude-design-critique-2026-12-12.md`.
+- Built (pass 1): two CSS bug fixes (placeholder selector painting inputs grey; unlayered base styles overriding Tailwind utilities), cards lit from above + surface/border token lifts, physical lip on Buy/Sell + Join + Daily Pick Up/Down, sliding active-tab pill under full-color icons, one-glow-per-screen discipline (hero only; gold-wash rank/win only), numbers as artwork (Archivo width axis; 56px bankroll hero + 24H change pill; 40px duel scores/BTC price), contrast token fixes (--faint, violet text, text on red), radius scale tokens, premium sheets (28px radius, grabber, 72% backdrop, full-height enter + 220ms exit), web-habit removal (selection/callout off game UI, overscroll, touch-action, tap highlight, touch scrollbars, theme-color #050507).
+- Queued next pass, NOT built: broadcast scoreboard duel room, chart-owns-Trade layout, podium staging, coin asset/tier stacks, win coin-flight, sound, haptics.
+- No behavior, data, or server changes; locked look (true black, lime, violet feature cards, full-color tab icons, chart color families) preserved.
+
+## Edit 2026-12-12 — Duel rebuild Stage 1 (integrity + Claude's ship-three)
+- Source: Kass ordered Claude's duel-fun plan built ("Do it all in whatever order you think and do what's best for the game!!"). Full plan at `~/workspace/goals/project-g-board/hidden_files/claude-duels-critique-2026-12-12.md`. This edit is Stage 1 only: integrity fixes, sprint view + broadcast scoreboard, run-it-back best-of-3, sealed opening. Later stages (turning-point replay, rival-move blips, final bell, laps, bot habits/bankroll, pot/bounties, quarter rule, rivalry ladder) are NOT built here.
+- Integrity (server-enforced, pure rules in `server/src/duelLogic.ts`): void+refund only when BOTH sides under 3 qualifying trades; one side under 3 vs 3+ forfeits the pot; a trade qualifies only at >=10% of duel buying power; activity credit full at 3, flat after; 24h rematch cooldown replaced by max 3 games per opponent per 24h (series games count, void games excluded so a void replay is never cap-blocked); 5 duels/hour and 60 trades/hour kept (duel trades now count toward the trade cap).
+- Equal buying power: every duel side trades an isolated 1,000-duel-coin portfolio (cash + BTC) regardless of wallet size; wallet and Trade-tab position never enter duel scoring. Exposure-target trading (0/25/50/75/100%).
+- Sprint: 3 minutes from the sealed flip; live line from real Coinbase spot ticks sampled server-side (~2s), vertical span never tighter than 0.1% of price; points display (1 pt = 0.01% return), settlement keeps the weighted formula (R40/K25/C15/A10/B10) with returns mapped from sprint points (flat=50, ±50pts saturates), risk from tick-record drawdown, consistency from time at/above buying power.
+- Sealed opening: 10s secret pick 0/25/50/100% (no pick = 0%, >0% counts qualifying); bot pick generated server-side at accept from rival style + per-duel seed, stored hidden until reveal; both fill at one live Coinbase price. Bot moves at 40/95/150s, style-driven, each >=15 exposure points so each qualifies; bot trades hidden live, revealed after the bell.
+- Series: best-of-3, series dots, gold Decider at 1-1, void replays same game number, decided series run-it-back opens a fresh series; each game own escrow + caps; accept deadline/accepted timestamps stored for the future 30s human accept window (bots accept instantly, labeled).
+- Manual score entry and live-duel void retired server-side (escape hatches); open rooms can still be cancelled for refund. Legacy duels settle under the new integrity rules.
+- No new external source: prices remain the free Coinbase public API already in use. Production game data untouched; verification in sandbox copies only.
+
+## Edit 2026-12-12 — Duel rebuild Stage 2 (the middle and the ending)
+- Source: Kass ordered Claude's duel-fun plan built in full ("Do it all in whatever order you think and do what's best for the game!!"). Full plan at `~/workspace/goals/project-g-board/hidden_files/claude-duels-critique-2026-12-12.md`. Stage 1 (integrity + sprint + series + sealed opening) shipped first; this edit is Stage 2 only: turning-point replay, rival-move blips, final bell, laps + market moments. Stage 3 (bot habits/bankroll, pot/bounties, quarter rule, comeback room, rivalry ladder) is NOT built here.
+- Rival moves: `getDuelSprint` returns `opp_moves` — the blip (time + price) lands the moment the bot trades; kind/coins stay server-side until 20s after the move (anti-copy delay) or the finish. Your trades mark the line in lime as they happen; rival blips are violet (diamond while unrevealed, triangle once revealed). The sprint line's x-axis is now true duel time so markers/shade/replay sit at their real moments.
+- Final bell (server-enforced): 2:00 timer gold (Stage 1) + closing-stretch gold shade/frame on the chart; 2:30 holdings snapshot derived exactly from stored duel trades + the tick nearest the mark (both exposures revealed; missed snapshot says so); 2:50 orders lock — `duelTrade` refuses server-side, UI disables exposure buttons and says why; settlement price = average of real Coinbase ticks sampled over the final 10 seconds (room polls 1s in the final stretch, ticks sample ~1/sec), stored on the duel row with its tick count (`settlement_price`/`settlement_tick_count`, migration 0021). Feed stall in the window (too few ticks / long gap / nothing near the bell, assessed in `duelLogic.assessSettlementWindow` after a 15s grace) voids + refunds both sides with reason `void_feed_stall` and a plain explanation — never settles on a stale price.
+- Laps + market moments: leader at each 30s mark takes a lap dot by their avatar (6 total, read off the tick record; dead-even/no-tick marks award none); laps break score ties only in `settleDecision`, never override score. Market-moment banner (crossing opening price / new duel high / new duel low) from real ticks, max one per 10s, pointer-events off.
+- Turning-point replay (result card): result + margin 2s → ~4s redraw with both sides' trade markers → freeze at the last lead change (shared `lastLeadChange` rule) with a plain fact caption naming the nearest real trade, plus ONE true fact about the player's duel computed from their trades/ticks (cash-through-the-rise, best trade vs the bell, or time over 50% exposed). Tap to skip; Run it back always below; reduced-motion and reopened old results show the static frozen frame + captions with a Replay button.
+- Bot third move moved 150s → 140s so its 20s reveal and the 2:30 snapshot both land before the 2:50 lock instead of stacking on one second.
+- No new external source: prices remain the free Coinbase public API. Production game data untouched; verification in sandbox copies only.
+
+## Edit 2026-12-12 — Duel rebuild Stage 3 (rivals, stakes, the coin)
+- Source: Kass ordered Claude's duel-fun plan built in full ("Do it all in whatever order you think and do what's best for the game!!"); plan at `~/workspace/goals/project-g-board/hidden_files/claude-duels-critique-2026-12-12.md`, coin/tier design from `claude-design-critique-2026-12-12.md`. Stages 1-2 shipped first; this is the last duel stage.
+- Bot habits: existing named rivals keep identity/history and map to four published rule-based styles that actually drive sealed picks + in-sprint targets (Nova/PixelPete Breakout Chaser, BearTrap/KasKing Dip Buyer, HodlQueen Holder, SteadyEddie Closer with late move offsets). Bots stay labeled BOT/bot rival.
+- Bankroll: each bot can lose at most 500 coins net to the player per Detroit day, derived from the completed-duel record (pure math in `server/src/duelLogic.ts`), server-enforced at creation (resting/insufficient-bank refusals name the bank); emptying it stamps bank_broken + Bank Breaker title/badge and the bot rests till tomorrow. Bank bars on Featured Rooms, room-sheet rival picker, scouting report.
+- Pot + bounties: VS intro coins fly from both sides into the pot (2x wager), pinned in the live room all duel. A 3+ win streak (player overall, bot vs this player) carries a bounty worth 20% of the wager, separate from the pot, paid once per pair per Detroit day, ledger-recorded (bounty_win/bounty_refund/bounty_lost); a player-carried bounty escrows with the wager and refunds on win/void/cancel.
+- Quarter rule + Comeback room: stake <= 25% of free wallet (50 needs 200, 100 needs 400, 250 needs 1,000), server-enforced on create/rematch with plain refusals; locked rooms/chips/sheets show the requirement. Under 200 free coins: free Comeback duel vs a bot, win pays 25, max 4 paid wins per Detroit day (creation + settlement checks), counts for XP/quests, never MMR (stated in the room); bot bank still applies.
+- Rivalry ladder + titles: Rival at 3 meetings, Nemesis when the bot leads by 2 (red ring/chip; beating them stamps +25 XP bonus = double duel-win XP, exactly once), Solved when the player leads by 3 (standing title on the player card). Facts-only memory lines from the real record; no bot dialogue. Titles Revenge / Comeback (trailing at the 2:30 snapshot) / Bank Breaker stamped at settlement, shown on player card + trophy shelf with locked explanations.
+- One coin + tiers: single Coin asset (face #ffc93c, rim #e0a800, highlight #fff3c4) everywhere money shows; Practice 50 / Mid 100 / High Roller 250 carry 1/2/3 coin stacks with bronze/silver/gold trim; join sheet + creator show "Win +X coins · Lose −X coins" (plus bounty escrow/payout) before committing. Gold reserved for pot/winnings/rank.
+- Migration 0022 adds kind/bounty/xp_bonus/earned_titles/bank_broken to duels. No new external source: prices remain the free Coinbase public API. Production game data untouched; money paths proven in sandbox + pure-logic fixtures.
+
+## Edit 2026-12-12 — App-feel Stage 3 (rendered objects + one moment per tab)
+- Source: Kass approved the full duel-clarity + app-feel plan (`~/workspace/goals/project-g-board/hidden_files/claude-duel-clarity-critique-2026-12-12.md`); Stage 1 (duel clarity) and Stage 2 (depth/motion/type) shipped first. This is Stage 3 of 3: A2 rendered 3D objects + A5 one "this is real" moment per tab. No new external source; prices remain the free Coinbase public API. Production record untouched; money paths verified in sandbox only.
+- A2 object set (`client/src/objects.tsx`, layered SVG, one top-left light, ~20° camera, contact shadows, no blur layers): Coin3D replaces the flat coin everywhere money shows (wallet pill, bankroll stack, pots, shop, flights); CoinStack3D stake stacks (Practice 2 discs bronze trim / Mid 4 silver / High Roller 6 gold); Crown3D (duel leader, podium champion); Trophy3D gold earned / slate locked (shelf, sheet, season stats, quest sheet); Lock3D steel padlock for every locked state. Coin flights spin 12 frames (stepped rotateY). Avatars break their frame by 12px over a 56×10 soft shadow on the Profile player card, podium champion, and player-card sheet.
+- A5 moments: Battle arena entry (avatars land on a lit floor ellipse with contact shadows, coins spin into the pot stack; secret-pick cards/timing unchanged); Home coin-drop only on a real wallet-balance rise vs the device-stored last-seen balance (`ptl:last-seen-balance`, seeded silently on first visit, marker moves at load so in-session gains never relabel; a fall states "−N since your last visit" with no drop; unchanged shows nothing); League row lift/slide only on a real rank change vs `ptl:last-seen-rank` (same seeding discipline, "▲/▼ from #N" pill); Profile drag-tilt ≤8° + tap flip to a stats back (same record re-presented, full-card sheet one tap from the back, springs flat on release); Trade order chip flies ticket→chart on a real fill only, AVG entry line (new: position average entry drawn on the chart, edge-pinned with an arrow tag when far off-scale) draws in, position card rises.
+- Reduced motion: fades only — no tilt/spin/flight/drop/slide; delta and rank facts still stated as text/pill. Transforms/opacity only; no new blur layers beyond Stage 2's budget. No schema/server changes.
+
+## 2026-12-13 full audit + fix-on-sight (owner bug report)
+
+- Root cause of "pop-ups won't scroll / stops at 2": the Muse shell
+  viewport runs under its own header + bottom tab bar. The SDK root
+  pads the scrolling page via `--header-height` / `--bottom-padding`,
+  but `position: fixed`/sticky surfaces ignore root padding — sheet
+  bottoms, the game tab bar, and the toast rendered under the shell
+  bar, and the sticky app bar stuck under the shell header (clipped
+  identity row). Fix: host-inset utilities in theme.css
+  (.sheet-panel/.app-bar-sticky/.tab-bar-host/.toast-host/
+  .fullscreen-host/.tour-host) consuming those vars + safe-area.
+  Verified by temporarily simulating --header-height:110px /
+  --bottom-padding:92px in the running game (help sheet item 3,
+  sticky header, tab icons all clear), then reverting the simulation.
+- Comeback "0-coin pot": settlement now stamps actual coins credited
+  in duels.payout_coins (migration 0024); all result/payout copy
+  derives from it via duelPayoutCoins/duelWinPhrase/duelLossPhrase
+  with a legacy fallback (comeback win = 25). Profile/League
+  "total won" sums actual payouts.
+- Also fixed in the same pass: animated-number clock (bankroll hero
+  pinned at 0), sheet focus-on-open (keyboard scroll was dead),
+  Setup level numbers wrapping mid-digit, room-sheet stakes ladder
+  clipping the THIS ROOM pill, grammar plurals (1 day, 1 loss,
+  "How your score is built").
+
+## Edit 2026-12-12 — Nightly upgrade 1/3: League Power Rankings
+- Source: nightly research pick #1 (2026-12-12) via the g-board-nightly-upgrades schedule. One "Power Rankings" doorway row on the League tab (between Standings and Activity) opens a sheet ranking every league player by current strength from finished duels only.
+- Server: new read-only `getPowerRankings` action derives everything from the full stored duel record (same record standings/scouting read): GP, W–L, win %, average duel score (final score stamped on each finished duel), last-5 form (oldest→newest), net coins per duel (pots + bounties + Comeback payouts won from / lost to the other side; returned own escrow excluded; legacy rows without payout_coins use the same arithmetic from duel terms). Bots never play each other: a bot row is only its finished duels against the player; the player's row is all finished duels, including any vs a non-league opponent (named in the sheet, no row created).
+- Formula (printed in the sheet): only 3+ finished duels rank; among ranked, category points by league rank in average score / win % / last-5 form (best gets N, next N−1…; ties share the better rank's points; no stored score ranks last in that category), summed; total tie breaks on average score, win %, name. Movement = standings rank − power rank. Under 3 finished duels = Provisional divider with real numbers, no rank. Void and live/open duels excluded and counted as excluded in the sheet footer.
+- Row taps open the existing Rival Scouting sheet (bots) or player card (own row). Opening moves no coins and starts no duel; no schema change, no new external source. Production record untouched; verification in sandbox copies only.
+
+## Edit 2026-12-13 — Massive Upgrade Phase 1: bot wallets + title ledger
+- Source: Kass ordered the massive upgrade started ("Go ahead and build everything you need to and make this game the best it can be! Start the massive upgrade"). Design source of truth: `~/workspace/goals/project-g-board/hidden_files/mockups-v1/muse-v1-mockups.html` (FINAL v1) + FINAL v1 merge record in `claude-premium-deepdive-critique-2026-12-12.md`. Phase 1 of 5 only: server foundation + minimal honest readouts; objects/tabs (2), tab surfaces (3), ceremonies (4), loading screen (5) NOT built here. Tonight's queued midnight 3 (ATR Risk Planner, Shareable Result Card, Cosmetic Collection Sets) untouched.
+- Bot wallets (migration 0025: bot_wallets + bot_wallet_txns): six rivals seeded ONCE idempotently on first read at HodlQueen 2,500 / Nova 1,800 / BearTrap 1,200 / SteadyEddie 800 / KasKing 1,000 / PixelPete 650. Duel escrow (wager + a bot-carried bounty) debits the bot's real stack at accept; settlement credits back exactly once under duels.bot_stack_settled (bot win: escrow + player wager + player bounty; player win: escrow/bounty stay with player; void/cancel: escrow released). No top-ups in a season. Creation/start/rematch refuse honestly when the stack cannot cover the stake; rooms/rival pickers show the stack and disable short-stack rivals. 500/day bot bank cap unchanged. House coins documented in code: Comeback +25 and quest/pick/quiz/starter rewards are league-house money, never debited from a bot stack.
+- Champion Belt (title_state + title_history): Nova opens House Champion, 0 defenses, BOT-tagged. Shot = 3 straight WAGERED-duel wins vs 2+ different rivals (Comeback/title games never count, voids don't break it) OR #1 Power Ranking (existing formula); progress derives from the duel record after a shot epoch (losing/winning a title fight moves the epoch = streak reset). Title fight = free best-of-3 vs holder via createTitleFight + run-it-back (kind "title", wager 0, no escrow, caps exempt so a series always finishes; decided series cannot run back). Win transfers belt, defenses reset 0, permanent history (dates/opponent/series score). Player-held: defense due +3 days, 7 more days to play or belt returns to house (Nova) with permanent history (lazy expiry on title reads/creation, never while a defense series is live); challenger = best bot not yet beaten for the title, then Power Ranking/MMR order. Bot-held belt has no defense clock (bots don't play each other).
+- Richest Crown: HodlQueen opens at 2,500. Value = free coins + open BTC at cost (never live-marked). Checked ONLY on duel settle (completed) or sale close (market/limit/bracket/manual sell); ties stay, strictly greater takes it; transfers permanent with amounts. Player stack + exact coins-to-crown + check-pending exposed. Pure decision rules in duelLogic (crownTransfer, shotStreak) fixture-proven at boundaries (2,500 tie stays, 2,501 takes it).
+- Client (minimal, no tab redesign): gold TitlesStrip on Battle (holders + BOT tags, defenses, shot progress/earned, defense due/challenger, crown stack + chase, Challenge/Defend button when earned/holding) and League (readout); standings rows show real coin stacks + 👑/🏆 holder marks + BOT tags; Featured Rooms + room-sheet rival picker show stacks and can't-cover states. getState gains titles{} + rival stack/seeded_stack + duel title_kind.
+- Production record: seeding is idempotent and touches only the new bot/title tables; Kass's wallet/position/MMR/history untouched (his real record already earns the shot: 3 straight standard wins vs 3 rivals + #1 power at seed time). All money/title paths verified in sandbox only (escrow 650→630, void release, settle win 630→670 exact, title series 2–0 belt transfer + defense due/challenger/history, crown check on settle + sale close). No new external source; Coinbase prices unchanged. Nothing deployed.
+
+## Edit 2026-12-13 — Massive Upgrade Phase 3: Home / Battle / League / Profile surfaces
+- Source: same Kass order; FINAL v1 mockups Boards 2/3/7/8 + FINAL merge record. Phases 4 (ceremonies) and 5 (loading screen) NOT built here; title-fight entry uses the existing createTitleFight flow. Tonight's queued midnight 3 untouched.
+- Home (Board 2): stack hero + 24H coin curve (existing), Champion Belt strip (belt 80, holder + BOT, defenses, shot pips 0/3–3/3 + plain-words next step or defense due/challenger; tap → Battle), Richest Crown strip (crown 72, holder + BOT, holder stack, "N+1 takes it", chase meter with exact player stack + coins-to-crown; tap → League), Daily Pick + quest rows (existing states), Find a duel CTA (replaces hero Enter/Trade buttons — one duel doorway), Pattern Hunter / Setup of the Day / Featured Rooms / Activity rows unchanged and reachable. Streak flame stays in the app bar.
+- Battle (Board 3): violet arena title-path hero (champion avatar gold ring, holder + BOT + style, defenses, pips + "win N more in a row, against 2+ rivals" / earned lime "Fight for the belt" / defense-due challenger + dates), run-it-back card only while a best-of-3 series is live (undecided, no game open), duel rooms Practice 50/Mid 100/High Roller 250 with coin-stack objects, suggested rival + BOT (smallest real stack that covers the stake, from duel_meta; Enter prefills creator rival+wager), quarter-rule locks stated plainly, no-rival-can-cover state honest + Enter disabled, Comeback room when eligible (existing). Scouting / My Duels / rules sheet unchanged.
+- League (Board 7): Richest Crown showcase top (crown 96, holder avatar gold ring + BOT, exact stack, "biggest real stack · N+1 takes it" + chase; tap → scouting/player card), Champion Belt strip (belt 64, holder + BOT, defenses, shot progress; tap → Battle), standings re-sorted by REAL coin stack (player + six bots, belt/crown object marks, own row lime, rank-slide marker re-seeded under a new key so MMR rank never reads as a move; MMR/W–L second on the row). MMR podium removed (showcase is the podium now); head-to-head compare, Power Rankings, Activity, trophy shelf stay reachable. Power Rankings movement now compares against stack standings (server stackRanks; getPowerRankings passes real stacks). No invented bot-vs-bot history.
+- Profile (Board 8): fighter card (avatar, handle, home market, level, Contender/Champion/Crown-holder chip as real state, stack + shot pills; champion state belt hero 120 + defenses, crown-holder crown 96), record/defenses/best-streak trio from real record (best_win_streak added to duel_meta, derived server-side from the full record; win rate/total won stay on the flip back), Titles section (both holders + BOT, exact distance/shot; rows → Battle/League), earned/locked hex badges on the card (existing), Locker & frames row labeled cosmetics-only-never-stats (renamed Customize doorway). Levels, cosmetics shop, journal/wallet history, settings reachable; drag-tilt/tap-flip preserved.
+- Verification (sandbox, 390px probe, clicked through): Home strips (shot earned 3/3, chase 1,313 of 2,501 = 1,188 exact), belt strip → Battle hero earned state + run-it-back live card, High Roller room rival/lock copy, Comeback eligible, League showcase/standings order 2,500/1,800/1,313/1,200/1,000/800/650 exact, standings row → scouting, belt strip → Battle, Profile contender card (5–1, defenses —, best streak 4), Titles rows, locker → cosmetics sheet. Zero console errors, zero phone overflow. GAPS (not staged — sandbox actions cannot reach them without playing real duels or owner wallet adjustment, which is owner-gated): locked-shot button state, champion/defense-due hero + belt-hero card, crown-holder showcase/chip. Those render from the same server state fields verified in the bot-held/earned states. Production data untouched apart from lazy bot/title seeding; nothing deployed.
+
+## Massive Upgrade Phase 4 — title-fight flow + ceremonies (2026-12-13)
+
+Design sources: mockups-v1 Boards 4–5 + motion notes and the FINAL v1 merge
+record in claude-premium-deepdive-critique-2026-12-12.md. No new external
+source; prices remain live Coinbase only. No schema change/migration.
+
+- Server: getState.titles.history now carries from_kind/to_kind (limit 50);
+  trophy/crown emoji removed from all server title copy; createTitleFight
+  refuses a fresh game 1 over an undecided series (returns last duelId);
+  defense expiry never fires mid-series.
+- Client: ceremonies derive from permanent title_history rows (opening and
+  bot-to-bot rows never ceremonial), queue behind live duels/sheets/off-tab,
+  belt on Battle, crown on League/Battle, exactly-once via localStorage
+  marker seeded at first sight so pre-Phase-4 events never replay. Variants:
+  NEW CHAMPION (belt 140, 120px rise 450ms cubic-bezier(.32,.72,0,1), sheen,
+  name scale, buttons 1.8s, real XP/defenses chips, first-defense card,
+  Defend/Share/Done), STILL CHAMPION (defense count roll), belt lost /
+  shot lost / belt returned (900ms respectful fade), crown won/lost
+  (crown 130, 32px spring stiffness 300 damping 22). Tap skips; reduced
+  motion = fades. Share uses navigator.share/clipboard only (no result card).
+- Live title duel dressing around shipped controls: gold TITLE FIGHT pill
+  (game N of 3, Decider at 1–1), dark outlined name pills (rival two-line
+  name · BOT / style; Champion · defending vs Challenger on defense),
+  honest "Free title fight — no wager, no pot. The belt is the prize." on
+  focus, result, VS intro, duel list, scoreboard aria. Run-it-back enters
+  the next game; decided series shows no rematch.
+- Profile Titles gains Title history sheet: permanent belt/crown rows
+  newest first (date Detroit, opponent + BOT, score/amounts, detail),
+  honest opening-record state before any event.
+
+Sandbox verification at 390px (audit 2026-12-13T22-22-22Z, pass, 0 console
+errors, 0 overflow/clipping): three full title series on live Coinbase
+prices — shot lost 1–2 with Decider (respectful ceremony, Back to Battle),
+reload with no replay, Profile history row exact, NEW CHAMPION 2–0
+(+50 XP, 0 defenses, first defense due Dec 16 vs Nova BOT, Share copied,
+Defend the belt started the defense), defense lost 0–2 (belt changes
+hands ceremony). Wallet stayed 115 coins through every series (free, no
+escrow). Production untouched; Kass's earned shot remains his.
+
+Named gaps (not observed): STILL CHAMPION, crown won/lost, and
+belt-returned ceremonies (sandbox stack 1,313 vs HodlQueen 2,500 cannot
+honestly cross; defense was lost), reduced-motion fade path (probe cannot
+emulate), tap-to-skip mid-choreography. Logic proof: server crown check +
+history row shape, client ceremonyKindOf derivation, overlay render/actions,
+audit content/security review.
+
+## Massive Upgrade Phase 5 — loading screen (2026-12-13)
+
+Final v1 Board 1 built: gold-arena splash on every game open
+(radial gold top / violet bottom / #050507), HOUSE CHAMPION pill
+(CHAMPION when the player holds the belt), the REAL belt holder
+from getState.titles (avatar in gold ring, name + BOT tag, style,
+defenses — empty gold ring + reserved lines until title state
+lands, never an invented holder), Belt3D full-width hero, stacked
+PAPER/TRADING(lime)/LEAGUE wordmark, "Earned. Never bought.",
+lime bar tied to getState load/completion + "Loading arena…".
+Dismisses when state lands past a 1.8s readable minimum; tap
+skips once ready; load error drops to the existing Retry screen.
+Game mounts underneath (tab/scroll restore untouched), splash
+precedes first-run onboarding without replacing it. Reduced
+motion: static frame, no fade/rise, bar fill jumps. No server,
+schema, or data change; production untouched.
+
+Sandbox verification at 390px: splash frame observed held in
+sandbox (minimum temporarily extended for capture, reverted to
+1.8s before submit) — Nova BOT, Breakout Chaser, 0 defenses,
+belt hero, wordmark, tagline, full bar, no clipping/overflow,
+0 console errors; tap-skip landed on Home; shipped-timing
+reloads auto-dismissed into the game. Named gaps: player-as-
+champion variant (sandbox belt sits with Nova; winning it back
+is a live title series), reduced-motion frame (probe cannot
+emulate), first-run onboarding behind splash (sandbox profile
+already onboarded), pre-load placeholder frame (state lands
+before capture).
+
+## Nightly upgrade 2026-12-13 research #2 — Shareable Result Card (built 2026-12-14)
+
+Client-only; no server, schema, or data change and no external source.
+A "Share result" button on a finished duel (Battle result card incl.
+full-screen, My-duels cards, duel detail sheet), on a settled Daily
+Pick (settled-today card + settled history rows), and on real
+title-history rows (never the opening seed rows) opens one result
+card in a bottom sheet: avatar in equipped ring, equipped card frame
+on the card edge, handle in equipped nameplate style, result in big
+type (VICTORY/DEFEAT/VOID, CALLED IT/MISSED, NEW/STILL CHAMPION,
+BELT LOST/STAYS, RICHEST CROWN/CROWN MOVES), rival labeled BOT,
+score/points, pot/payout or pick prices, series, date — every figure
+read off the stored duel/pick/title-ledger row already in client
+state. Under the card: a one/two-line copy-text version (handle,
+result, score, pot/pick, date, "Earned. Never bought.") copied via
+clipboard (textarea fallback), plus the device share sheet where
+navigator.share exists. The game posts nothing; no feed, no follower
+counts, no coins move; loss cards share the same clean layout.
+Title-fight duel results decided at series level headline the belt
+outcome; the ceremony overlay keeps its existing share line.
+
+Verification (390px probe, sandbox copy): Battle latest result Share
+→ VICTORY +25 coins vs HodlQueen (BOT), score 70.8–67.4, series 1–0,
+Dec 12, 2026; Copy text → "Copied ✓" (clipboard works in probe;
+navigator.share absent in the Library-shell probe, so no device
+Share button rendered — that path shows only where the device offers
+it). My-duels loss card → DEFEAT, nothing lost, 52.7–54.1, series
+1–1, Dec 12. Daily Pick history Share → CALLED IT +10, UP,
+$47,552.13 → $48,089.01 (+1.13%), Dec 12 (pick settled in the
+sandbox copy only; durable/production rows unchanged — duels 7,
+wallet_txns 24, title_history 0 — so production settlement remains
+Kass's own open). Title variant sandbox-staged by playing the real
+title series vs Nova (BOT): game 1 VICTORY +8.4–+7.2 card, Decider
+NEW CHAMPION card (series 2–1, Dec 14), and the Profile title-history
+row card (NEW CHAMPION, Nova BOT, 2–1) — all sandbox only, no fake
+production title result. Crown card not observed: sandbox stack
+1,303 cannot honestly cross HodlQueen's 2,500 and adjustWallet is
+owner-only; same builder/sheet as the belt card. Wallet pill stayed
+105 through every share tap; zero console errors; no overflow.
+
+## Nightly upgrade 2026-12-13 research #3 — Cosmetic Collection Sets (built 2026-12-14)
+
+Inside the existing Profile Customize sheet only (zero new Profile
+blocks): a "Collection sets" section above the shop sections groups
+the shop + Trader Level cosmetics into three named sets, each one
+ring + one frame + one nameplate — Lime Surge (Teal ring, Lime Surge
+frame, Lime Glow nameplate; bonus +25), Violet Aura (Frost ring,
+Violet Aura frame, Violet nameplate; +30), Champion Gold (Crimson
+ring, Champion Gold frame, Gold nameplate; +50). Every piece is in
+COSMETIC_CATALOG (buyable today) and on the level ladder (granted
+free), so every set is completable; the Ember ring stays standalone
+as the shop's coin-only top ring, labeled as such in the sheet. Each
+set card shows pieces filled when owned ("Yours", with level-reward
+source where granted) and "Still to find" with shop price + free
+level source when missing, a progress count ("1 of 3") and segment
+bar, and the fixed bonus stated up front. Completing a set never
+auto-pays: the bonus is claimable by the player's own tap
+(claimCosmeticSet), paid once through the wallet ledger (type
+"cosmetic_set_bonus") in one batch with the cosmetic_set_claims row,
+whose unique set_id index makes a second payment impossible at the
+storage layer; partial sets and re-claims refuse and pay nothing.
+Set state is read by no duel/trade/scoring path (grep-verified:
+catalog, loadState claimed list, claim action, sheet only); the
+bonus is the only coin movement. Migration 0026 adds
+cosmetic_set_claims; getState profile gains claimed_cosmetic_sets.
+
+Production state at build: Kass owns 2 cosmetics (Teal ring L2,
+Violet nameplate L3), so Lime Surge 1/3, Violet Aura 1/3, Champion
+Gold 0/3 — no complete set, nothing claimable, nothing auto-paid
+(durable cosmetic_set_claims 0, cosmetic_purchases 2).
+
+Verification (390px probe, sandbox copy): Profile → Locker & frames
+→ Customize; hand-checked all three sets against catalog/ladder
+(prices 40/75, 60/60, 75/100/50; grant levels 2/4/9, 5/7/3, 8/10/6;
+progress 1/3, 1/3, 0/3; bonuses +25/+30/+50). Bought Lime Surge frame
+(-40, 115→75) and Lime Glow nameplate (-75, →0) by taps; set showed
+3 of 3 with claim button and no auto-pay; tapped claim → completion
+moment in sheet ("Set complete — Lime Surge! +25 coins…"), wallet
+25, toast "paid once, through your ledger. Wallet: 25 coins."
+Close/reopen and full reload both showed "Bonus claimed — +25
+coins, paid once" at wallet 25 with no claim button. Profile ledger
+showed exactly one "Collection set complete — Lime Surge +25" row.
+Equip per piece still works (Violet nameplate → Lime Glow nameplate
+re-equipped by taps). Server-side in the action sandbox: partial
+claim refused ("still to find… Partial sets pay nothing"), complete
+claim paid +25 (wallet 30), immediate re-claim refused ("already
+claimed — it pays once, ever. Nothing was paid again"). Zero console
+errors, no overflow/clipping at 390px. All purchases/claims were
+sandbox-only; durable/production record untouched. Note: sandbox
+copies settled the Dec 12 Daily Pick on open (+10 rows in the probe
+ledger, wallet 115 vs durable 95 free) — pre-existing sandbox
+behavior, not this upgrade; durable rows unchanged.
+
+## Nightly upgrade 2026-12-14 research #1 — Free Season Track (built 2026-12-15)
+
+Season 1 is a 14-Detroit-day FREE-ONLY reward track (no premium/pay
+track ever): Home row ("Season 1 · free track", points, Day N/14,
+days left, progress bar, claimable pill) → season sheet; Profile
+flair row under the player card. Season 1 anchors on the first
+Detroit day the track is live in the player's game (first
+getSeasonState read creates the seasons row; sheet states the start
+date and that only in-window actions earn). Points derive server-side
+from the real record inside the window only, exact table printed in
+the sheet with the player's counts: finished duel 10, quest claimed
+5, Daily Pick settled 10, Pattern Hunter round answered 5, BTC sale
+5. Day attribution uses each record's own Detroit day (quest_date /
+pick day_key / quiz day_key), so a pre-season pick settled lazily
+after the season starts earns nothing. 10 milestones (25/50/100/150/
+200/275/350/450/550/700 pts): coin prizes 10/15/25/30/—/40/50/75/
+100/150 house-paid through the wallet ledger (type "season_reward")
+on the player's claim tap only (no auto-pay), exactly once via
+season_claims unique (season_id, milestone_id) in the same batch;
+200 pts is the "Season N Veteran" flair (Profile row + a
+title_history "season" row, share card included), 700 also writes a
+track-completed title-history row. Milestone rows expand to what
+earned the points (recent earning events) + Claim; locked Claim taps
+surface the server refusal with points-to-go. Sheet carries a
+progress ring (pts/700), next-milestone line, and days-left
+countdown from real Detroit dates. Season end: first read past the
+end day stamps final_points + a final-standings snapshot (points,
+milestones/coins claimed, league stacks) on the season row, starts
+the next season clean that day, past seasons stay viewable via chips
+with earned milestones still claimable. Migration 0027 adds seasons
++ season_claims. Actions: getSeasonState, claimSeasonMilestone.
+
+Verification (390px probe, sandbox copy; production untouched —
+durable seasons 0 / season_claims 0, wallet 95): Home row read
+"0 pts · Day 1/14 · 14 days left" (pre-season record counted zero);
+sheet Dec 15–28, ring 0/700, exact points table all ×0, milestones
+locked with distances; locked First-steps Claim refused in-sheet
+("needs 25… you have 0… Nothing was paid"), wallet unchanged.
+Earned 25 pts for real in the sandbox: Pattern Hunter 3 rounds
+answered (1 correct, +5 coins) = 15 pts + free Comeback duel vs
+HodlQueen finished/won (−7.7 vs −14.7, +25 coins) = 10 pts; quests
+2 done but unclaimed counted 0, Dec 12 pick counted 0. Sheet
+breakdown hand-matched (duel ×1=10, pattern ×3=15, total 25) and
+the expanded milestone listed the 4 earning events. Claimed First
+steps: wallet 145→155, Claimed pill, exactly one ledger row
+"Season 1 milestone — First steps (25 pts) +10 Dec 15"; locked
+Finding-rhythm Claim refused in-sheet with reason, wallet stayed
+155; close/reopen and full reload kept Claimed at 155 (no re-pay).
+Profile flair row rendered locked state ("25 of 200 pts toward
+Season 1 Veteran flair"). Zero console errors, zero overflow at
+390px. NOT observed (gaps): earned flair on Profile / season
+title-history row (200 pts not honestly stageable in one sandbox
+session), season-end rollover + final-standings snapshot +
+past-season view (needs a season to actually end; code path mirrors
+the verified claim/derivation paths but was not seen on screen).
+
+Gap attempts this build: gap 15 CLOSED — Read My Chart sheet
+scrolled in-game: Stoch(12,5) %K 8.1 row, Bearish Engulfing pattern
+card, "Tally −4 → SELL read", honesty block, all unclipped at 390px.
+Gap 16 CLOSED — Setup of the Day (stop $44,324.31 stated) copied to
+chart, Trade chart switched to 7D: red stop line + "STP 44,324"
+gutter tag drawn at the stated stop (ENT/TGT tags also shown).
+Gap 20 NOT closed — sandbox record has 4 closed trades; Journal
+showed the unlocked scorecard (−1.56 coins, 0W–4L); under-3 locked
+frame still needs a fresh record. Gap 25 PARTIAL — ranked ▼ pill
+now observed (HodlQueen #2 ▼1 vs standings #1; Kass #1 ▲2, 6 pts =
+2+2+2, HodlQueen 3 = 1+1+1) but still only 2 ranked players, so
+the >2 ranked formula remains unobserved. Gap 26 NOT closed —
+streak calendar Dec 2026 shows played Dec 12/15, missed 13/14,
+"Weekly freeze ready", no frozen cell exists (streak_saves 0).
+
+## Nightly upgrade 2026-12-14 research #2 — Chart Bar Replay Trainer (built 2026-12-15)
+
+Trade-tab doorway row ("Bar Replay Trainer", +10 XP / Practice pill)
+under the unchanged Trade chart → trainer sheet. Server picks a
+random past window of REAL Coinbase BTC/USD hourly candles (24
+history shown + 12 replay steps, contiguous, ending ≥48h before
+now), stores the full window in replay_sessions (migration 0028),
+and sends only revealed candles with timestamps stripped — future
+candles and dates never reach the device until the end-screen
+reveal (full Detroit date+year, cut/final prices, B/S markers,
+calls list). Each step: Buy (all-in) / Sell (all-out) / Hold
+executes at the last shown real close, Next candle reveals the
+next real candle and marks the 1,000-coin PRACTICE stack at its
+close. Practice stack lives only in the session row; no replay
+path touches wallet/ledger/positions/trades. End screen grades
+practice result vs buy-and-hold (same 1,000 from cut close to
+final close, identical window). First completed replay per
+Detroit day earns +10 Trader Level XP exactly once
+(replay_credits unique day_key; XP derives from counting credit
+rows, new "Bar Replay scored days" source); later replays are
+labeled practice-only with no credit and never pay coins.
+Actions: getReplayStatus, startReplay, stepReplay.
+
+Verification (390px probe, sandbox copy; production untouched —
+durable replay_sessions 0 / replay_credits 0): entry row +10 XP,
+intro scored/practice labeling, start dealt 24 hidden-date
+candles. Run 1 (final build): Buy at cut $69,295.67 → step 1
+marked 1,002.22 at $69,449.46, Hold marked 1,001.16 at
+$69,375.72, Sell there for 1,001.16, 9 Holds flat; end
+1,001.16 vs buy-and-hold 1,004.40 (beat by 3.25), +10 XP,
+reveal Mar 10, 2026 11:00 PM → Mar 12, 2026 10:00 AM Detroit.
+Independent Coinbase fetch of that window matched every close,
+mark, and the buy-and-hold figure exactly (an earlier run,
+Aug 12–13 2024, likewise matched to the cent). Replay again:
+labeled Practice-only · no credit (entry row flipped too),
+completed 12 Holds flat at 1,000.00 vs buy-and-hold 1,011.01,
+end screen "no XP credit". Profile: 203 XP total (193 + 10
+once), levels sheet "Bar Replay scored days +10 XP each · 1 on
+your record · 10 XP". Wallet pill 115 before and after both
+runs, trade history unchanged, latest ledger row still the
+pre-existing Dec 12 Daily Pick settlement — no replay ledger
+row. Zero console errors, zero overflow/clipping at 390px.
+
+## Order Book Depth — "Buyers vs Sellers" (nightly upgrade 3, 2026-12-15)
+
+- Source: Coinbase Exchange public level-2 book, `GET https://api.exchange.coinbase.com/products/BTC-USD/book?level=2` (free, no key; verified live at build time — HTTP 200, bids/asks as [price, size, num-orders] string tuples plus sequence).
+- Server action `getOrderBook` aggregates into 10 price buckets per side (width ≈0.05% of mid snapped to a clean dollar step), returns best bid/ask, spread $/%, bucket BTC/USD totals, level counts, biggest-wall flag per side, lean (bids/asks/even at a 10% band), sequence, and snapshot timestamp. Read-only: nothing stored, no coins/orders moved.
+- Client sheet is snapshot-only (loads on open + Refresh tap, shows snapshot age, stale banner on failed refresh, honest unavailable state on failed first load — never invented levels).
+
+## Weekend Tournament Gauntlet (2026-12-16 nightly upgrade 1 of 3)
+
+- Window: Fri 12:00 AM – Sun 11:59 PM America/Detroit (closes Monday
+  00:00 Detroit), one entry per weekend, weekend key = Friday Detroit
+  date. Before Friday the bracket sheet shows a real server-anchored
+  countdown to Friday plus last weekend's result if one exists.
+- Bracket: 8 slots, only the player's path is real — quarterfinal →
+  semifinal → final Sprint duels (existing duel room, sealed pick,
+  live Coinbase BTC/USD). Seeds snapshot at entry from Power Rankings
+  order (ranked first, then provisional): weakest bot seed in the
+  quarterfinal, third-strongest bot in the semifinal, top bot seed in
+  the final. The other three seeded bots plus an open seed-#8 slot show
+  as "awaiting"; no bot-vs-bot scores or results are ever invented.
+- Money: fixed 25-coin stake per round, escrowed only when the round
+  starts (entry moves no coins). Quarter rule still applies (25 needs
+  100 free); insufficient-free and quarter-rule entries/rounds are
+  refused with the reason and take no entry. Win takes the normal
+  50-coin pot from the bot's real finite stack. Winning the final
+  before Sunday midnight pays a one-time +50 house champion bonus
+  through the wallet ledger (`gauntlet_bonus`) plus a dated Gauntlet
+  Champion trophy (sheet + trophy shelf). Loss ends the run, stake
+  lost as in any duel. Void refunds and the round can replay in the
+  same weekend. Unfinished runs expire at Sunday midnight; a duel
+  still live then settles for its pot only, no bonus/trophy (final
+  bell must beat midnight).
+- Storage: migration 0029 adds `gauntlet_entries` (unique weekend_key,
+  seed snapshot JSON, per-round duel links, status, bonus stamp) and
+  `gauntlet_bonus_claims` (unique weekend_key) — the claim row makes
+  the +50 exactly-once inside one DB batch with the wallet credit and
+  ledger row. Duel kind `gauntlet`: wagered Sprint, no series, no
+  bounty, no rematch, counts toward the title-shot streak.
+- Actions: `getGauntletState`, `enterGauntlet`, `playGauntletRound`
+  (re-entering a live round returns the same duel, never re-escrows).
+  Settlement hook reconciles the bracket inside `autoCompleteDuel`.
+- Surfaces: Battle tab doorway row → bracket sheet; one-line League
+  strip above Power Rankings; Gauntlet Champion row in the trophy
+  shelf; gauntlet labels in the duel room, VS intro, result screen
+  ("Back to the bracket", no rematch), duel lists, How Duels Work.
+- Verification (sandbox only, 390px probe, 2026-12-16): shipped-clock
+  Wednesday state showed the countdown to Fri Dec 18 with projected
+  seeds (Commissioner #1, PixelPete #7 QF, BearTrap #4 SF, HodlQueen
+  #2 final, Nova/KasKing/SteadyEddie + open slot awaiting, BOT labels,
+  no invented scores). With a temporary simulated gauntlet clock
+  (reverted before ship) three simulated weekends were played:
+  insufficient-coins (24 free) and quarter-rule (95 free) entry
+  refusals observed inline; entry locked seeds and moved no coins;
+  quarterfinal escrowed exactly 25 once (wallet 115→90, bot stack
+  650→625); all three quarterfinals were lost at live prices, each
+  ending the run with the stake lost, no bonus, and the bracket
+  showing where it ended. League strip and locked trophy observed;
+  VS intro showed the teal cosmetics ring (gap 5). NOT observed
+  (open gaps): semifinal/final advance, champion bonus + dated
+  trophy + no-repay on reopen, Sunday-midnight expiry, last-weekend
+  result card, void replay, second-entry server message, and gap 4
+  reduced-motion VS skip (probe has no reduced-motion emulation).
+- Production untouched: The Commissioner/Detroit, wallet 95, ledger
+  24 rows, 7 duels, 6 trades, BTC qty 0.01853361 before and after;
+  durable gauntlet tables empty. All play was sandbox-only.
+
+## Visible-Range Volume Profile (nightly upgrade 2026-12-16, pick #2)
+- Source: real Coinbase BTC/USD hourly candles via the existing
+  `getBtcCandles` action (free public API, no new source). Client-side
+  derivation only; nothing stored, no order placed, no schema change.
+- Doorway: third violet pill inside Read My Chart (chip row already
+  wraps at 390px), one entry point.
+- Window follows chart range: 24H = last 24 closed hourly candles,
+  7D = 168, 1M = 720 (still-forming hour excluded, stated in sheet,
+  so numbers are hand-checkable exactly). 24 equal buckets over the
+  window low–high; each candle's whole volume allocated by typical
+  price (high+low+close)/3, stated in sheet. POC = heaviest bucket
+  (midpoint line), 70% Value Area grown to heavier neighbour,
+  VAH/VAL = area edges. POC/VAH/VAL chart lines + gutter tags only
+  while the sheet is open.
+
+## Receipts Wall (nightly upgrade 2026-12-16, pick #3)
+- Source: the stored game record only — no new external source, no
+  schema change, nothing stored, no coins move. One "Receipts" row
+  on Profile (between Title history and Locker & frames) opens a
+  sheet of curated receipt cards; League entry skipped (Profile
+  only, no new stacked block).
+- Derivation: biggest duel win (biggest pot, then payout, then
+  newest; pot + score + rival with BOT tag), best closed trade
+  (FIFO Coach's Review walk, most coins booked, grade recomputed
+  with the review's exact candle inputs), and title moments
+  (belt/crown history rows the player was part of; opening house
+  rows and season-flair rows excluded) derive client-side from
+  getState. Longest Daily Pick streak (correct settled picks on
+  consecutive Detroit days), best Pattern Hunter day (most correct,
+  then coins, then newest; needs a correct round), and highest
+  season milestone reached (points at/past threshold, claimed or
+  claimable) come from the new read-only `getReceipts` action.
+- Read-only guarantees: `getReceipts` reads already-settled pick
+  rows only and never calls settleDueDailyPicks, and reads season
+  rows as stored without ensureSeasons — opening Receipts settles
+  nothing, creates no season, and writes nothing. A category with
+  no real event returns null / renders no card (never zero-filled).
+- Order stated in-sheet: prestige — title moments newest first,
+  biggest duel win (biggest pot), best closed trade, longest Daily
+  Pick streak, best Pattern Hunter day, highest season milestone
+  reached. Taps open the existing Shareable Result Card surface
+  (duel/title via their existing builders; pick streak / Pattern
+  Hunter / season via the same card sheet) or Coach's Review for
+  the trade.
+- Verification (sandbox only, 390px probe, 2026-12-16): Profile →
+  Receipts row → sheet showed exactly 3 cards, hand-checked against
+  the record — Beat Nova (BOT), 800-coin pot, 95.0–65.0, Nov 17
+  2026; best closed trade −0.13 coins booked, Coach grade C
+  (47/100), −1.3%, sold Nov 17 2026 (all four closes booked
+  negative; this is the best); Daily Pick streak 1, +10 coins,
+  final call UP Dec 12 2026. Title moments (only the two opening
+  house rows), Pattern Hunter (no correct day), and season
+  milestone (Season 1 at 0 pts) were absent, not zero-filled.
+  Duel receipt → Share result card matched (VICTORY, 800-coin pot,
+  Nova · BOT, 95.0–65.0, Nov 17); trade receipt → Coach's Review
+  matched (C, 47/100, −0.13 coins, −1.3%); pick receipt → CALLED
+  IT card matched (+10, UP, Dec 12, BTC $47,552.13 → $48,089.01).
+  Sheet fit whole at 390px (footer visible, scroll no-op), page
+  locked behind, closed cleanly to the same Profile scroll, zero
+  console errors, zero clipped text, zero horizontal overflow.
+  NOT observed (open gaps): title-moment, Pattern Hunter, and
+  season-milestone receipt cards and their tap-throughs — no such
+  event exists on the record yet, so those frames are unobserved,
+  not verified.
+- Production untouched: The Commissioner/Detroit, wallet 95,
+  ledger 24 rows, 7 duels, 6 trades, BTC qty 0.01853361,
+  gauntlet_entries 0 before and after (audit durable-row counts +
+  sandbox action reads). `getReceipts` on the sandbox copy returned
+  all-null categories and moved nothing. NOTE: the probe sandbox
+  copy showed wallet 115 with two identical "Daily pick settled
+  +10" ledger rows — the audit's concurrent desktop+mobile loads
+  raced the pre-existing lazy settlement in getDailyPick (pays
+  before stamping settled_at, no conditional claim), settling the
+  due Dec 12 pick twice in the sandbox only. Receipts taps moved
+  no coins (115 before and after). The settlement race is a
+  pre-existing money-path issue flagged for a separate fix, not
+  changed in this upgrade.
+
+## Auto Fibonacci Levels (Trade) — nightly upgrade 2 of 3, 2026-12-17
+
+- Sky-blue MAIN-family chip `Fib·<lookback>` (default `Fib·168`, off):
+  tap toggles the lines directly, gear opens the indicator settings
+  sheet at the Fib section (Kass's 2026-12-11 chart rules). Settings
+  `fibOn` / `fibLookback` (24–720, step 24) persist server-side in the
+  existing indicator-settings JSON; old profiles load off/168.
+- Math: highest high / lowest low of the last `lookback` CLOSED
+  hourly Coinbase candles (rides the existing 800-candle hourly
+  fetch; forming hour never anchors). Later extreme = swing end:
+  levels 0 / 0.236 / 0.382 / 0.5 / 0.618 / 0.786 / 1 measure
+  retracement from that end, so 0.618 is always the deep line.
+  Lines join the chart scale while on; gutter widens for exact-cent
+  ratio+price tags, de-collided against each other, the price tag,
+  and the AVG tag. Nothing stored beyond settings; no order/coins.
+- Settings sheet states swing high/low prices + Detroit dates,
+  every level to the cent, between-levels line, and a direction-
+  aware plain-words read ("…levels are watched prices, not
+  promises"). Read My Chart cites the nearest Fib level (0 pts)
+  only while the lines are on.
+- Verification (sandbox only, 390px probe, 2026-12-17): Trade →
+  Fib·168 chip on (no sheet): 7 sky lines, tags 1 48,862.05 /
+  0.786 47,489.87 / 0.618 46,412.65 / 0.500 45,656.03 /
+  0.382 44,899.40 / 0.236 43,963.24 / 0 42,450.00 — hand-recomputed
+  exact to the cent from a direct Coinbase hourly fetch (168 closed
+  candles, down-swing, high Dec 10 1:00 AM ET, low Dec 16 1:00 PM
+  ET). Chip off restored the chart. Gear sheet showed anchors +
+  dates + "Price $45,033.29 sits between the 0.382 level
+  ($44,899.40) and the 0.500 level ($45,656.03)" and the
+  holding-below-0.618 plain read. Lookback 168→144 moved the high
+  anchor to $48,720.72 (Dec 13 12:00 AM ET) with all levels matching
+  the 144 hand-recompute; Save + chip on + reload kept Fib·144 on;
+  Read My Chart cited "Fib·144 nearest 0.382 at $44,845.42 — price
+  0.4% above". Sheet scrolled inside with page locked, closed
+  cleanly; zero console errors, zero clipped text, zero horizontal
+  overflow. Sandbox settings restored to off/168 afterward.
+  Production untouched: The Commissioner/Detroit, wallet 95,
+  ledger 24 rows, position 0.01853361 BTC, 7 duels (audit durable
+  counts + sandbox getState before/after). NOTE: probe copy pill
+  showed 105 coins — the pre-existing lazy Daily Pick settlement
+  in the sandbox copy only, same as prior nights; no Fib tap moved
+  coins or orders.
+
+## Today in the League — Morning Briefing (Home) — nightly upgrade 3 of 3, 2026-12-17
+
+- ONE "Today in the League" row directly under the Home bankroll hero
+  (named choice: Home already carries its doorway rows, so the briefing
+  takes the top slot instead of lengthening the page; no per-card Home
+  rows). Headline = nearest real deadline (belt defense due / Daily Pick
+  noon lock or midnight settle / quest board end / gauntlet open-close /
+  season end) + season day.
+- Sheet of five swipeable snap cards (dots + Prev/Next too), every figure
+  derived read-only from state the game already loaded (getState, Daily
+  Pick, quests/streak, season, gauntlet, Power Rankings, limit orders,
+  price/indicator alerts, bracket) plus real Coinbase hourly candles
+  (300h, existing getBtcCandles) and spot (existing getBtcSpot) for the
+  overnight move and book mark. The briefing calls NO settling action —
+  it reuses the Daily Pick state Home already fetched, so opening it
+  cannot settle a pick, move coins, or store anything.
+- Cards: (1) BTC overnight — Detroit-midnight candle open → live spot
+  $/% with "can still reverse" plain words + nearest labeled key level
+  among VWAP·Day (existing anchored-VWAP engine), POC (existing 24h
+  volume-profile engine), EMA(player period, hourly), other two listed;
+  (2) Due today — Daily Pick lock/settle state, quests done/left with
+  titles+progress, streak state, real Detroit times; (3) Season — day
+  X/14, points, days left, next milestone gap (claimable named when
+  true); (4) Battle — gauntlet countdown/open rounds-left, title
+  defense line ONLY when the player holds the belt with a defense due,
+  rival-to-beat ONLY when a Power Rankings row sits above the player
+  (BOT-labeled, points gap); (5) Your book — free coins, BTC qty marked
+  at live spot in coins, limit-order/alert counts, bracket line only
+  when active. Absent facts are absent lines/cards, never zero-filled.
+  Every line and card footer taps through to its existing sheet/tab
+  (Trade, Daily Pick, quests, streak calendar, season track, gauntlet
+  bracket, Power Rankings, Battle) — no duplicate UI.
+- Verification (sandbox only, 390px probe, 2026-12-17 ~12:42–12:49 AM
+  ET): Home row under hero read "Daily Pick locks 12:00 PM · Season day
+  1/14". Card 1/5: +$97.07 (+0.22%), midnight Detroit $44,962.15 → spot
+  $45,059.22, nearest VWAP·Day $45,000.87 (above by $58.35, 0.13%),
+  POC $43,831.16, EMA(20) $44,313.37 — midnight open and POC exact vs a
+  direct Coinbase hourly fetch, move arithmetic exact, VWAP/EMA within
+  forming-candle drift of the hand recompute. Card 2/5: pick not picked
+  yet locks 12:00 PM, quests 0 of 3 (Finish a duel up on coins 0/1 ·
+  Buy BTC with coins 0/1 · Make 5 trades 0/5), no streak yet. Card 3/5:
+  Day 1 of 14, 0 pts, 14 days left, ends after Dec 30, next First steps
+  25 pts to go. Card 4/5: gauntlet only — opens Fri 12:00 AM Detroit in
+  23h 17m (Fri Dec 18 – Sun Dec 20); NO title-defense line (Nova (BOT)
+  holds the belt) and NO rival line (player is Power #1, 6 pts) —
+  absent as designed. Card 5/5: 105 coins free in the probe copy (see
+  settlement note), 0.01853361 BTC marked ≈833 coins at live $44,956.2
+  (1,198 coins in), 0 limit orders · 0 alerts. Taps driven: Next/dot
+  through all five cards; footers/lines landed on Trade (Fib·168 chip
+  intact — upgrade 2 unregressed), Daily Pick sheet (unpicked, Dec 12
+  +10 history; UP/DOWN not tapped), Daily quests sheet, Streak
+  calendar, Season 1 track, Weekend Gauntlet bracket; League tab still
+  shows the Bronze division badge (upgrade 1 unregressed). Briefing
+  closed cleanly to the same Home scroll; wallet pill 105 before and
+  after every briefing tap; zero console errors, zero clipped card
+  text, zero horizontal overflow (off-screen snap cards are the swipe
+  deck, not page overflow). NOT observed (open gaps): the finger-swipe
+  gesture itself (probe has no swipe op — Next/Prev/dots and the snap
+  container were driven/seen), and the title-defense / rival-to-beat /
+  gauntlet-open / claimable-milestone / bracket lines — none is true on
+  the current record, so those frames are unobserved, not verified.
+- Production untouched: The Commissioner/Detroit, wallet 95, ledger 24
+  rows, position 0.01853361 BTC, 7 duels (audit durable-row counts +
+  sandbox action reads before/after; sandbox balance still 95 after).
+  NOTE: the probe copy pill showed 105 — the pre-existing lazy Daily
+  Pick settlement in the sandbox copy only, triggered by the game's
+  existing Home load (getDailyPick), before any briefing tap; the
+  briefing itself adds no settling call and moved no coins.
+
+## Pattern Library + Your Hit Rate — nightly upgrade 1 of 3, 2026-12-18
+
+- Entry inside the Trade Pattern Radar sheet and a link in the Home
+  Pattern Hunter sheet (summary and round views) open one Pattern
+  Library sheet. No new rows on Trade/Home tabs.
+- The library covers exactly the 11 patterns Pattern Radar detects
+  (morning/evening star, three white soldiers, three black crows,
+  bullish/bearish engulfing, bullish/bearish harami, hammer,
+  shooting star, doji) — server mirrors the client's scanPatterns
+  definitions exactly (scanRadarPatterns in server/src/actions.ts).
+- New read-only action getPatternLibrary: fetches closed Coinbase
+  BTC-USD hourly candles (api.exchange.coinbase.com, existing
+  source) paged in 300-candle windows; sample = last 720 closed
+  hourly candles scanned alone; an occurrence counts only when
+  four hourly closes follow its final candle inside the sample;
+  forward-4h move = close four candles after the final pattern
+  candle vs its close, beyond ±0.25% = up/down, inside = sideways
+  (threshold and window printed in the sheet). Example = most
+  recent counted occurrence, else most recent in the wider
+  3,600-closed-candle search window, labeled older than the
+  sample; zero-count patterns say so plainly. A missing candle
+  page shortens the search window (reported) instead of splicing
+  a gap; under 720 contiguous closed candles = honest error state.
+- Hit rate: answered pattern_hunter_plays rows re-read from their
+  stored cut points; a round counts toward a pattern when it fired
+  ending on the last candle of the 24-candle snippet the player
+  saw; hit = stored correct flag; unreadable snippets reported,
+  never guessed. Nothing stored, no coins move.
+- Verification (sandbox, 390px probe, 2026-12-18 ~12:05 AM ET):
+  Trade → Patterns (9 found) → Pattern Library entry at top of
+  Radar sheet → library loaded: sample Nov 18, 2026 12:00 AM –
+  Dec 18, 2026 12:00 AM ET, ±0.25% rule, 7 of 7 answered Hunter
+  rounds re-read. All 11 cards present (aria + screenshots):
+  Morning Star 3 (up 0/down 2/sideways 1), Evening Star 0,
+  Three White Soldiers 0, Three Black Crows 3 (3/0/0), Bullish
+  Engulfing 67 (24/34/9), Bearish Engulfing 56 (18/27/11),
+  Bullish Harami 39 (14/20/5), Bearish Harami 49 (15/25/9),
+  Hammer 8 (2/3/3), Shooting Star 14 (6/5/3), Doji 86 (29/40/17).
+  Independent recomputation from a direct Coinbase fetch of the
+  exact stated sample matched all 11 occurrence + partition
+  counts exactly; Morning Star / Evening Star / Three White
+  Soldiers / Doji example candles matched direct Coinbase hourly
+  fetches candle-for-candle (OHLC exact). Zero patterns show
+  older examples labeled as such (Evening Star Nov 8, 2026;
+  Soldiers Oct 1–2, 2026, from the 3,600-candle search). Hit
+  rates: Bullish Engulfing 0 of 2, Bearish Engulfing 0 of 1,
+  other nine "No reads yet — Pattern Hunter will fill this in".
+  Tapped Morning Star and Evening Star cards → detail sheets with
+  enlarged example candles + per-candle Detroit OHLC, same
+  numbers; close returned to the library. Home → Pattern Hunter
+  → Library link opened the same library (today's quiz unplayed
+  in sandbox, so the summary frame itself was not observed; the
+  same button renders in summary and round views). Wallet pill
+  0 before/after every tap; zero console errors; no clipped
+  library text or horizontal overflow at 390px (only the
+  pre-existing sr-only "Custom coin amount" label flag).
+- Step 0 gap attempts (sandbox probe): Gap 36 — Fib settings at
+  720: swing high $64,889.54 Nov 18 2:00 AM ET, swing low
+  $40,787.96 Dec 5 8:00 AM ET, "High came first, then the low —
+  a down-swing; levels measure the bounce up from the low",
+  levels 0/0.236/0.382/0.5/0.618/0.786/1 listed; set 24: high
+  $46,444.44 Dec 17 1:00 PM, low $44,257.34 Dec 17 9:00 PM, same
+  down-swing wording, levels relisted; restored to 720 and closed
+  without saving (chip stayed Fib·720, off). Gap 11 — Profile:
+  lime progress ring around avatar, level badge 3 on profile and
+  header avatars, XP 80/150; tap avatar → Trader Levels sheet
+  (Level 3 of 10, 230 XP, XP table); Locker & frames → Customize:
+  Teal ring "Yours — Level reward · Level 2 · Apprentice" with
+  check, a second "Yours" piece, Equipped ×3 + Equip button in
+  aria, clipped [] at 390px. Gap 33 — Read My Chart → Volume
+  Profile: "Most trading happened near $45,669.84; price is below
+  the value area — above value often means buyers in control,
+  below means sellers; it can still reverse." Latest closed hour
+  $44,585.32, value area $45,077.5–$46,262.18 holds 74.6%;
+  POC $45,669.84 / VAH $46,262.18 / VAL $45,077.5 rendered in
+  sheet; chart gutter tags not observed (sheet covers chart and
+  lines leave on close) — remains unobserved.
+- Production untouched: audit durable rows unchanged (sandbox
+  pattern_hunter_plays 24 vs durable 21 = today's rounds
+  generated in sandbox copy only); no Daily Pick settlement
+  triggered by this upgrade, no orders/trades/duels placed.
+
+## Personal Records + Tiered Medals — nightly upgrade 3 of 3, 2026-12-18
+
+- One Personal Records row on Profile, immediately after Receipts
+  and before Locker & frames, opens one sheet. No new blocks
+  elsewhere. The row carries only the earned-medal count; the
+  sheet carries the eight records, rendered Medal3D medallions
+  (gold/silver/bronze, dark slate when unearned), printed tier
+  thresholds, exact next-tier gaps, and source event/date.
+- Read-only derivation (getPersonalRecords) from the real record:
+  best duel score = max stamped your_score on completed duels;
+  biggest pot won = max wager + opponent_escrow on completed
+  duel wins; longest duel win streak = finished duels in record
+  order, matching the fighter card/bounty rule; best closed
+  trade = Trade Journal FIFO booked coin P&L; longest Daily
+  Pick streak = settled correct picks on consecutive Detroit
+  days (opening records settles nothing); best Pattern Hunter
+  day = answered rounds grouped by day_key, most correct then
+  most coins; most Season Points = stored season rows only,
+  stamped finalPoints or the season track's own points table,
+  running season labeled as still able to grow; longest play
+  streak = streak calendar rule (Detroit days with a trade or
+  duel entered, freeze-saved days included, looking records no
+  freeze). No coins are paid for records.
+- Thresholds (bronze/silver/gold), anchored to the game's own
+  scale: duel score 55/70/85; pot won 100/200/500 coins (the
+  Practice/Mid/High Roller pots); duel win streak 3/5/8 (bronze
+  = the existing 3-win bounty/title-shot line); best closed
+  trade +5/+25/+100 coins; Daily Pick streak 2/4/7; Pattern
+  Hunter day 1/2/3 correct (gold = perfect day); Season Points
+  100/275/550 (season milestone ladder); play streak 3/7/14
+  days (silver = the existing 7-day streak milestone).
+- Honest states: no underlying event = value null, shown as
+  "None yet" with no gap measured from an invented zero; a real
+  below-bronze best stays visible and reads "Not yet — bronze
+  at X" plus the exact gap. Record taps open the underlying
+  duel sheet, Coach's Review, or share card nested above the
+  records sheet, so closing returns to the records.
+- One-time moment: personal_record_moments (migration 0032)
+  stores only a JSON snapshot {record_key: {value, tier}} plus
+  a version counter — celebration bookkeeping no coin, duel,
+  trade, or record code reads. First Profile open posts medals
+  already earned once; later, a tier-up or a new best on a
+  medal record (Season Points at tier-ups only while a season
+  runs) is pending until the next Profile open.
+  claimPersonalRecordMoments recomputes and advances the
+  snapshot under a version guard; only the claim whose write
+  lands returns moments, so reload/second-device claims return
+  none. A failed claim shows nothing and retries next Profile
+  open. The overlay mirrors the title-ceremony shape (fixed
+  dim, inner scroller, no portal/scroll lock) and reuses the
+  moment-in/ceremony-sheen CSS that collapses under
+  prefers-reduced-motion.
+- Legacy duel sheet fix found during verification: completed
+  legacy duels carry a stamped 0–100 badge score, not sprint
+  points; the DuelSheet scoreboard now shows that stamped score
+  (95.0–65.0, "You won by 30.0") instead of 0.0–0.0 "Tied"
+  contradicting its own final-score line.
+- Verification (sandbox, 390px probe, 2026-12-18 ~12:53 AM ET):
+  Profile tab → board moment fired once ("Your records are on
+  the board": Best duel score 95.0 Gold, Biggest pot won 800
+  coins Gold, Longest duel win streak 4 Bronze, Best Pattern
+  Hunter day 1 correct Bronze) → tapped "See your records" →
+  sheet matched hand recomputation from the real record:
+  95.0 gold vs Nova (BOT) Nov 17 (55/70/85); 800 coins gold vs
+  Nova (BOT) Nov 17 (100/200/500); 4 straight wins bronze
+  Nov 17–Dec 12, 1 more to silver (3/5/8); best closed trade
+  −0.13 coins, "Not yet — bronze at +5.00 coins · 5.13 coins
+  to go" (+5/+25/+100), sold Nov 17, entry $65,286.77 → exit
+  $64,423.36; Daily Pick streak 1, bronze at 2, 1 more correct
+  in a row (2/4/7), Dec 12; Pattern Hunter 1 correct bronze,
+  1 more to silver (1/2/3), Dec 17, 1 of 3, +5 coins; Season
+  Points 20 pts, bronze at 100, 80 pts to go (100/275/550),
+  Season 1 Dec 17–30 still running; play streak 2 days,
+  bronze at 3, 1 more day (3/7/14), Nov 16–17. Bots labeled
+  BOT; gold/bronze/slate medallions rendered unclipped.
+  Taps: Best duel score → DuelSheet You vs Nova 95.0–65.0
+  FINAL, 800-coin pot, close returned to records; Best closed
+  trade → Coach's Review booked −0.13 coins, entry $65,286.77,
+  close returned; Best Pattern Hunter day → share card 1/3
+  correct, +5 coins, Dec 17, close returned; Close Personal
+  Records → Profile row beside Receipts reading 4 medals,
+  wallet pill 0 throughout. Reload landed on Profile with no
+  moment re-fire (exactly once). Regression: Trade →
+  Templates opened (presets, 0 of 5 saved, nothing applied or
+  saved); Trade → Patterns → Pattern Library opened (Morning
+  Star card, 720-candle sample rule), closed cleanly. Zero
+  console errors; clipped [] and no horizontal overflow on
+  the moment/records/duel/coach/share surfaces at 390px (only
+  the pre-existing sr-only "Custom coin amount" label flag on
+  Trade).
+- Open gaps, named not claimed: the "None yet" state is not
+  present on the current record (all eight records have real
+  events), so it was not observed on screen; a post-baseline
+  tier-up/new-PR moment was not staged (only the first
+  board-posting moment and its exactly-once reload were
+  observed); no silver medallion is earned on the current
+  record, so the silver medal object itself was not observed
+  (silver threshold chips were); reduced-motion collapse rests
+  on the shared ceremony/moment CSS, not a direct probe
+  observation.
+- Production untouched: audit durable rows show
+  personal_record_moments 0 and duels 7 (sandbox
+  pattern_hunter_plays 24 vs durable 21 remains the earlier
+  sandbox-only round generation); the only write this upgrade
+  made anywhere was the sandbox moment-baseline claim. No
+  trades, duels, or picks placed; wallet pill stayed 0.

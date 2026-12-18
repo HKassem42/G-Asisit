@@ -39,9 +39,28 @@ export const playerProfile = sqliteTable("player_profile", {
   indicatorSettings: text("indicator_settings")
     .notNull()
     .default(
-      '{"emaOn":true,"emaPeriod":20,"rsiPeriod":14,"macdFast":12,"macdSlow":26,"macdSignal":9,"bbOn":false,"bbPeriod":20,"bbStdDev":2,"stochKPeriod":14,"stochDPeriod":3,"oscillator":"rsi"}',
+      '{"emaOn":true,"emaPeriod":20,"rsiPeriod":14,"macdFast":12,"macdSlow":26,"macdSignal":9,"bbOn":false,"bbPeriod":20,"bbStdDev":2,"stochKPeriod":14,"stochDPeriod":3,"oscillator":"rsi","vwapOn":false,"vwapAnchor":"day","vwapBands":false}',
     ),
+  // Trade-chart candle theme (Templates sheet): "classic" is the
+  // locked lime/red look; "blue_orange" is the color-blind set;
+  // "hollow" reads by fill (hollow up / solid down), hue-free.
+  // Applies to the Trade chart's candles only — no other surface
+  // reads this column.
+  candleTheme: text("candle_theme", {
+    enum: ["classic", "blue_orange", "hollow"],
+  })
+    .notNull()
+    .default("classic"),
   onboardedAt: integer("onboarded_at", { mode: "timestamp_ms" }),
+  // Coached first duel (duel clarity D6): "pending" = the one-time
+  // 90-second free practice duel is still offered; "skipped" (the
+  // player tapped Skip) and "done" (played it to the bell) both end
+  // coaching forever. Server-persisted so it survives devices.
+  coachDuelState: text("coach_duel_state", {
+    enum: ["pending", "skipped", "done"],
+  })
+    .notNull()
+    .default("pending"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -75,7 +94,7 @@ export const wallet = sqliteTable("wallet", {
 
 export const walletTxns = sqliteTable("wallet_txns", {
   id: integer("id").primaryKey({ autoIncrement: true }),
-  type: text("type").notNull(), // starter_grant | duel_entry | duel_win | duel_refund | adjustment | opponent_escrow | opponent_escrow_release | cosmetic_purchase | pattern_hunter
+  type: text("type").notNull(), // starter_grant | duel_entry | duel_win | duel_refund | adjustment | opponent_escrow | opponent_escrow_release | cosmetic_purchase | cosmetic_set_bonus | pattern_hunter
   amount: integer("amount").notNull(), // signed: + credit, - debit
   label: text("label").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
@@ -126,12 +145,141 @@ export const duels = sqliteTable("duels", {
   opponentEscrow: integer("opponent_escrow").notNull().default(0),
   opponentEscrowAt: integer("opponent_escrow_at", { mode: "timestamp_ms" }),
   winner: text("winner"), // "you" | "opponent" | null
+  // 5-part badge score totals (result-screen badges/breakdown only
+  // since the duel-clarity rules — they decide nothing).
   yourScore: real("your_score"),
   oppScore: real("opp_score"),
+  // Final sprint points (return; 1 pt = 0.01%) — the number that
+  // settled the duel. Null on duels settled before points ruled.
+  yourPoints: real("your_points"),
+  oppPoints: real("opp_points"),
+  // Sprint duels (Stage 1 duel rebuild): every new duel is game 1 of
+  // a best-of-3 series (series_id groups the games; a void game
+  // replays at the same game_number) and runs sealed opening (10s)
+  // -> 3-minute sprint. phase: legacy (pre-sprint rows) | open | sealed |
+  // live | done. Both sides trade an isolated duel portfolio with
+  // IDENTICAL buying power (1,000 duel coins) regardless of wallet
+  // size — your_cash/your_btc and opp_cash/opp_btc are that
+  // portfolio, never the wallet or the Trade-tab position.
+  // opp_pick_pct is generated server-side when the bot accepts and
+  // is never returned to the client until pick_revealed_at is set.
+  // accept_deadline_at carries the 30s human accept window for the
+  // shipped multiplayer build; bot rivals accept instantly, so
+  // accepted_at lands in the same step the room goes live.
+  seriesId: text("series_id"),
+  gameNumber: integer("game_number").notNull().default(1),
+  phase: text("phase", { enum: ["legacy", "open", "sealed", "live", "done"] })
+    .notNull()
+    .default("legacy"),
+  buyingPower: integer("buying_power").notNull().default(1000),
+  acceptDeadlineAt: integer("accept_deadline_at", { mode: "timestamp_ms" }),
+  acceptedAt: integer("accepted_at", { mode: "timestamp_ms" }),
+  sealedEndsAt: integer("sealed_ends_at", { mode: "timestamp_ms" }),
+  sprintStartedAt: integer("sprint_started_at", { mode: "timestamp_ms" }),
+  sprintEndsAt: integer("sprint_ends_at", { mode: "timestamp_ms" }),
+  yourPickPct: integer("your_pick_pct"), // 0 | 25 | 50 | 100 once picked
+  oppPickPct: integer("opp_pick_pct"), // hidden until reveal
+  pickRevealedAt: integer("pick_revealed_at", { mode: "timestamp_ms" }),
+  openingPrice: real("opening_price"), // one live price both sealed fills used
+  yourCash: real("your_cash").notNull().default(1000),
+  yourBtc: real("your_btc").notNull().default(0),
+  oppCash: real("opp_cash").notNull().default(1000),
+  oppBtc: real("opp_btc").notNull().default(0),
+  botMovesDone: integer("bot_moves_done").notNull().default(0),
+  // Final bell (Stage 2): the settlement price is the average of the
+  // real Coinbase ticks sampled over the final 10 seconds, stored
+  // with how many ticks went into it so the result can show its work.
+  // Null until a sprint duel settles (feed-stall voids store the tick
+  // count that fell short, with settlement_price null).
+  settlementPrice: real("settlement_price"),
+  settlementTickCount: integer("settlement_tick_count"),
+  // Stage 3: kind standard | comeback (free, win pays 25, no MMR) |
+  // title (free best-of-3 for the belt) | gauntlet (Weekend
+  // Tournament Gauntlet round: fixed 25-coin stake, 50 pot, single
+  // duel — never a best-of-3 series, never a bounty, never a
+  // rematch; the bracket lives in gauntlet_entries).
+  // The coached practice duel is NOT a duel row: it stakes nothing,
+  // so it runs client-side on live prices and only its completion
+  // state persists (player_profile.coach_duel_state).
+  // bounty_coins/bounty_holder: a 3+ win-streak holder carries a
+  // bounty worth 20% of the wager, separate from the 2x pot; beating
+  // the holder pays it once per pair per Detroit day. When the
+  // player is the holder the bounty escrows with the wager at
+  // creation. xp_bonus: extra XP stamped at settlement (Nemesis
+  // double XP = +25), read by the derived Trader Level exactly
+  // once because settlement writes it once. earned_titles: comma
+  // list (revenge, comeback, bank_breaker) stamped at settlement.
+  // bank_broken: this win emptied the bot's 500-coin daily bank.
+  kind: text("kind", { enum: ["standard", "comeback", "title", "gauntlet"] })
+    .notNull()
+    .default("standard"),
+  bountyCoins: integer("bounty_coins").notNull().default(0),
+  bountyHolder: text("bounty_holder", { enum: ["you", "opponent"] }),
+  xpBonus: integer("xp_bonus").notNull().default(0),
+  earnedTitles: text("earned_titles").notNull().default(""),
+  bankBroken: integer("bank_broken").notNull().default(0),
+  // Coins actually credited to the player's wallet at settlement,
+  // stamped once by the settle path: standard win = pot + bounty
+  // collected + bounty escrow returned; comeback win = 25, or 0
+  // when the day's paid-win cap was already banked; loss/void =
+  // refund credited (void) or 0. Null on duels settled before this
+  // column existed — result copy falls back to the pot / 25 there.
+  // This is the number result copy must state, never a recomputed
+  // pot (a comeback pot is 0 and read as "you took the 0-coin pot").
+  payoutCoins: integer("payout_coins"),
+  // Massive Upgrade Phase 1 (bot wallets + titles): title_kind marks a
+  // Champion Belt game ("shot" = player challenging the holder,
+  // "defense" = player defending vs a bot challenger); wager is 0 and
+  // no escrow moves either side. bot_escrow_debited / bot_bounty_escrow
+  // / bot_stack_settled make the bot-stack money path exactly-once:
+  // the wager (+ a bot-carried bounty) leaves the bot's real stack when
+  // it accepts, and settlement credits the stack back only under the
+  // bot_stack_settled claim. Pre-Phase-1 rows keep 0s — their escrow
+  // was game-side and never touches a bot stack retroactively.
+  titleKind: text("title_kind", { enum: ["shot", "defense"] }),
+  botEscrowDebited: integer("bot_escrow_debited").notNull().default(0),
+  botBountyEscrow: integer("bot_bounty_escrow").notNull().default(0),
+  botStackSettled: integer("bot_stack_settled").notNull().default(0),
+  resultReason: text("result_reason"), // score | forfeit_you | forfeit_opponent | void_both_under_3 | void_feed_stall | legacy
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
   completedAt: integer("completed_at", { mode: "timestamp_ms" }),
+});
+
+// Every trade inside a sprint duel, both sides. coins is the duel-coin
+// value moved (buy spend / sell proceeds). qualifying is a legacy
+// flag (moved at least 10% of buying power) kept for the historical
+// record — since the duel-clarity rules it decides nothing: points
+// settle, and only never tapping at all forfeits. Taps are read from
+// these rows plus the sealed pick.
+export const duelTrades = sqliteTable("duel_trades", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  duelId: integer("duel_id").notNull(),
+  side: text("side", { enum: ["you", "opponent"] }).notNull(),
+  kind: text("kind", { enum: ["sealed_open", "buy", "sell"] }).notNull(),
+  coins: real("coins").notNull(),
+  qty: real("qty").notNull(),
+  price: real("price").notNull(),
+  qualifying: integer("qualifying").notNull().default(0), // 0 | 1
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Real Coinbase spot ticks sampled while a sprint is live (the live
+// room polls; the server records at most one tick per ~2s). These draw
+// the sprint line and feed the risk/consistency score components, so
+// both survive a reload exactly as observed — never reconstructed.
+export const duelTicks = sqliteTable("duel_ticks", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  duelId: integer("duel_id").notNull(),
+  price: real("price").notNull(),
+  yourEquity: real("your_equity").notNull(),
+  oppEquity: real("opp_equity").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
 });
 
 // Daily quest reward claims. One row per (Detroit calendar day,
@@ -358,4 +506,367 @@ export const milestones = sqliteTable("milestones", {
     .default("deploy-step"),
   statusNote: text("status_note").notNull().default(""),
   sort: integer("sort").notNull().default(0),
+});
+
+// ---------- Massive Upgrade Phase 1: bot wallets + title ledger ----------
+// The six named rivals hold REAL finite coin stacks. Seeded once (see
+// ensureTitleFoundation in actions.ts) at the published opening stacks;
+// after that a stack moves ONLY through duel escrow/settlement — no
+// top-ups in a season. The 500/day bot bank cap is a separate derived
+// limit and stays exactly as it was. House coins (Comeback room +25,
+// quest/pick/quiz rewards, starter grant) come from the league house,
+// never from a bot stack, so bot stacks stay honest.
+export const botWallets = sqliteTable("bot_wallets", {
+  name: text("name").primaryKey(), // Nova | BearTrap | KasKing | SteadyEddie | PixelPete | HodlQueen
+  style: text("style").notNull(),
+  stack: integer("stack").notNull(), // free coins right now (escrowed coins are already out)
+  seededStack: integer("seeded_stack").notNull(), // opening stack, for the permanent record
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Every coin that enters or leaves a bot stack, one row per move with
+// the balance after — the bot-side mirror of wallet_txns. amount is
+// signed from the bot's side (escrow debit negative, winnings back
+// positive). duel_id names the duel that moved it (null only for the
+// opening seed row).
+export const botWalletTxns = sqliteTable("bot_wallet_txns", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  botName: text("bot_name").notNull(),
+  duelId: integer("duel_id"),
+  type: text("type").notNull(), // seed | escrow | escrow_release | duel_win | bounty_win
+  amount: integer("amount").notNull(),
+  balanceAfter: integer("balance_after").notNull(),
+  label: text("label").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// The two titles' current state, one row (id = 1). Champion Belt:
+// Nova opens as House Champion (BOT), 0 defenses. Richest Crown:
+// HodlQueen opens at 2,500. Holder kind "you" | "bot"; holder name is
+// the bot's name or the player's handle at transfer time.
+// shot_reset_after_duel_id is the title-shot epoch: the player's shot
+// streak derives from completed wagered duels after that id, so losing
+// a title fight (or winning the belt) resets the shot by moving the
+// epoch — progress can never drift from the duel record.
+// defense_due_at / defense_deadline_at / challenger_name only apply
+// while the player holds the belt: due 3 days after the title fight,
+// 7 more days to play it or the belt returns to the house (Nova).
+// crown_stack is the holder's stack at the last crown check (checks
+// run only when a duel settles or a sale closes).
+export const titleState = sqliteTable("title_state", {
+  id: integer("id").primaryKey(),
+  beltHolderKind: text("belt_holder_kind", { enum: ["you", "bot"] })
+    .notNull()
+    .default("bot"),
+  beltHolderName: text("belt_holder_name").notNull().default("Nova"),
+  beltDefenses: integer("belt_defenses").notNull().default(0),
+  beltSince: integer("belt_since", { mode: "timestamp_ms" }),
+  defenseDueAt: integer("defense_due_at", { mode: "timestamp_ms" }),
+  defenseDeadlineAt: integer("defense_deadline_at", { mode: "timestamp_ms" }),
+  challengerName: text("challenger_name"),
+  shotResetAfterDuelId: integer("shot_reset_after_duel_id")
+    .notNull()
+    .default(0),
+  crownHolderKind: text("crown_holder_kind", { enum: ["you", "bot"] })
+    .notNull()
+    .default("bot"),
+  crownHolderName: text("crown_holder_name").notNull().default("HodlQueen"),
+  crownStack: integer("crown_stack").notNull().default(2500),
+  crownSince: integer("crown_since", { mode: "timestamp_ms" }),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Permanent title history: every belt/crown opening, transfer, defense,
+// and house return, with dates, opponent, series score, and the stacks
+// involved. Rows are never edited or deleted.
+export const titleHistory = sqliteTable("title_history", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  // "season" rows are the Free Season Track's title-history flair
+  // (flair earned / track completed), written once by the claim.
+  title: text("title", { enum: ["belt", "crown", "season"] }).notNull(),
+  event: text("event").notNull(), // opened | won | defended | lost | returned_to_house | transferred
+  fromKind: text("from_kind"),
+  fromName: text("from_name"),
+  toKind: text("to_kind").notNull(),
+  toName: text("to_name").notNull(),
+  opponent: text("opponent"),
+  score: text("score"), // series score for belt events, e.g. "2–1"
+  amountFrom: integer("amount_from"), // crown: old holder stack at check
+  amountTo: integer("amount_to"), // crown: new holder stack at check
+  detail: text("detail").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Cosmetic Collection Sets (Profile → Customize): one row per set
+// whose one-time completion bonus has been paid. The unique index on
+// set_id (migration 0026) makes a second payment for the same set
+// impossible at the storage layer, on top of the claim action's own
+// check — re-opening, reloading, or re-buying can never re-pay. The
+// bonus itself moves through the wallet ledger (type
+// "cosmetic_set_bonus"); this table is only the paid-once proof.
+// Set state is read by NOTHING in duel/trade/scoring code paths.
+export const cosmeticSetClaims = sqliteTable("cosmetic_set_claims", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  setId: text("set_id").notNull(), // set id, e.g. "lime-surge"
+  bonus: integer("bonus").notNull(), // coins paid at claim time
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---------- Free Season Track (Home row → sheet; Profile flair) ----------
+// One row per season: a 14-Detroit-day window. Season 1 anchors on
+// the first Detroit day the track is live in the player's game (the
+// first getSeasonState read creates it); each later season anchors
+// the same way on the first read after the previous window ends.
+// Season Points are DERIVED from the real record inside the window
+// (finished duels, quest claims, settled Daily Picks, answered
+// Pattern Hunter rounds, BTC sales) — never stored while a season
+// runs, so they can always be hand-recomputed. At close (first read
+// past end_day_key) final_points + final_standings (JSON snapshot:
+// points, milestones/coins claimed, league stacks) are stamped once
+// and the next season starts clean; past seasons stay viewable and
+// their earned milestones stay claimable. Free-only forever: no
+// premium track, points cannot be bought.
+export const seasons = sqliteTable("seasons", {
+  id: integer("id").primaryKey(), // season number: 1, 2, ...
+  startDayKey: text("start_day_key").notNull(), // Detroit day key, day 1
+  endDayKey: text("end_day_key").notNull(), // start + 13 days (day 14)
+  finalPoints: integer("final_points"), // stamped at close
+  finalStandings: text("final_standings"), // JSON snapshot at close
+  closedAt: integer("closed_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// One row per claimed season milestone — the paid-once proof. The
+// unique index on (season_id, milestone_id) in migration 0027 makes
+// a second claim impossible at the storage layer, on top of the
+// claim action's own check. Coin prizes move through the wallet
+// ledger (type "season_reward") in the same batch; the flair
+// milestone pays 0 coins and its row IS the flair ownership record
+// (Profile reads it). Nothing auto-pays: a row exists only after
+// the player's own claim tap.
+export const seasonClaims = sqliteTable("season_claims", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  seasonId: integer("season_id").notNull(),
+  milestoneId: text("milestone_id").notNull(), // e.g. "m1".."m10"
+  rewardCoins: integer("reward_coins").notNull().default(0),
+  claimedAt: integer("claimed_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---------- Chart Bar Replay Trainer (Trade tab) ----------
+// TradingView-style bar replay on REAL historical Coinbase hourly
+// candles. The server picks a random past window (24 history candles
+// shown + 12 replay steps), stores the FULL window here, and only
+// ever sends the player the candles revealed so far — timestamps
+// stay server-side until the end-screen reveal, so the date is
+// genuinely hidden, not just unrendered. The practice stack (1,000
+// practice coins, cash + BTC qty below) is physically separate from
+// the wallet: no replay code path reads or writes wallet /
+// wallet_txns / positions / trades, so playing can never win, lose,
+// or spend a wallet coin. Buy = all-in at the last shown close,
+// Sell = all-out at the last shown close, Hold = keep the position;
+// each step then reveals the next real candle and marks the stack
+// at its real close. calls is the JSON record of every call with
+// its execution close, the revealed close, and the marked equity.
+export const replaySessions = sqliteTable("replay_sessions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  dayKey: text("day_key").notNull(), // Detroit day the session started
+  status: text("status", { enum: ["active", "completed", "abandoned"] })
+    .notNull()
+    .default("active"),
+  stepIndex: integer("step_index").notNull().default(0), // future candles revealed, 0..12
+  cash: real("cash").notNull().default(1000), // practice coins, never wallet coins
+  btcQty: real("btc_qty").notNull().default(0),
+  candles: text("candles").notNull(), // JSON: full 36-candle window incl. timestamps (server-only until reveal)
+  calls: text("calls").notNull().default("[]"), // JSON call record
+  scoredEligible: integer("scored_eligible").notNull().default(0), // no credit yet today at start
+  creditAwarded: integer("credit_awarded").notNull().default(0), // this session won today's XP credit
+  finalEquity: real("final_equity"), // practice coins at the final close
+  buyHoldEquity: real("buy_hold_equity"), // 1,000 held from the cut close to the final close
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  completedAt: integer("completed_at", { mode: "timestamp_ms" }),
+});
+
+// One scored replay per Detroit day: the first completed replay of
+// the day inserts the day's credit row (unique day_key in migration
+// 0028 makes a second credit impossible at the storage layer, even
+// for simultaneous completions) and Trader Level XP derives from
+// counting these rows — no coin prize, no farming. Later replays
+// the same day are practice-only and insert nothing.
+export const replayCredits = sqliteTable("replay_credits", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  dayKey: text("day_key").notNull(), // Detroit day the credit was earned
+  sessionId: integer("session_id").notNull(),
+  xp: integer("xp").notNull().default(10),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---------- Weekend Tournament Gauntlet (Battle tab) ----------
+// One entry per Fri–Sun Detroit weekend: weekend_key is the Friday
+// Detroit day key, unique-indexed in migration 0029 so a second
+// entry the same weekend is impossible at the storage layer. seeds
+// is the JSON seeding snapshot locked at entry (you + the six bot
+// rivals in Power Rankings order, each with its basis) — the bracket
+// never re-seeds mid-weekend. Only the player's path is real:
+// quarterfinal -> semifinal -> final Sprint duels (kind "gauntlet",
+// fixed 25-coin stake) vs the weakest, middle, and top bot seeds;
+// the other seeded rivals are shown awaiting and no bot-vs-bot
+// result exists anywhere. qf/sf/final_duel_id link the latest
+// attempt at each round (a void attempt is replaced when the round
+// is replayed; a loss eliminates, a win advances current_round).
+// status: active | champion | eliminated | expired (unfinished at
+// Sunday midnight Detroit — a duel still live then settles normally
+// for its pot, but no champion bonus). bonus_coins stamps the
+// one-time +50 house champion bonus once paid.
+export const gauntletEntries = sqliteTable("gauntlet_entries", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  weekendKey: text("weekend_key").notNull(), // Friday Detroit day key YYYY-MM-DD
+  status: text("status", {
+    enum: ["active", "champion", "eliminated", "expired"],
+  })
+    .notNull()
+    .default("active"),
+  currentRound: integer("current_round").notNull().default(0), // 0 QF | 1 SF | 2 Final | 3 done
+  seeds: text("seeds").notNull(), // JSON seeding snapshot locked at entry
+  qfDuelId: integer("qf_duel_id"),
+  sfDuelId: integer("sf_duel_id"),
+  finalDuelId: integer("final_duel_id"),
+  eliminatedRound: integer("eliminated_round"), // round the run ended, when eliminated/expired
+  bonusCoins: integer("bonus_coins").notNull().default(0),
+  championAt: integer("champion_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// The champion bonus's paid-once proof: one row per weekend, unique
+// weekend_key in migration 0029. The +50 house bonus moves through
+// the wallet ledger (type "gauntlet_bonus") in the same batch as
+// this insert, so a second payment — reopen, reload, double settle,
+// simultaneous reads — is refused by the storage layer and the whole
+// batch rolls back. The trophy itself is the champion entry row
+// (weekend_key + champion_at), read by the bracket sheet and the
+// Profile trophy shelf.
+export const gauntletBonusClaims = sqliteTable("gauntlet_bonus_claims", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  weekendKey: text("weekend_key").notNull(), // Friday Detroit day key
+  coins: integer("coins").notNull(), // house bonus paid (50)
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---------- Weekly Division Ladder (League row -> sheet) ----------
+// One row (id = 1): the player's current division on the Bronze ->
+// Diamond ladder and the league week the ladder started judging.
+// anchor_week_key is the Monday Detroit day key of the first week
+// the ladder ever read — weeks before it are never judged, so a
+// player starts in Bronze in the current week instead of being
+// moved retroactively for duels finished before the ladder
+// existed. The weekly table itself is derived from the duel record
+// on every read (see divisionLogic.ts); only the current division
+// and the judged-week history below are stored. No coins move here.
+export const divisionState = sqliteTable("division_state", {
+  id: integer("id").primaryKey(),
+  division: text("division", {
+    enum: ["Bronze", "Silver", "Gold", "Sapphire", "Ruby", "Diamond"],
+  })
+    .notNull()
+    .default("Bronze"),
+  anchorWeekKey: text("anchor_week_key").notNull(), // Monday Detroit day key
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// One row per judged league week — the dated history ("Week of
+// Dec 14 — Gold, promoted") and the exactly-once proof: week_key
+// (the week's Monday Detroit day key) is unique-indexed in
+// migration 0030, and the history insert lands in the same batch as
+// the division_state update, so a week-end move can apply at most
+// once however many reads race it — reopen, reload, simultaneous
+// loads. rank/points/finished_duels snapshot the player's judged
+// week so the row can be checked against the duel record forever.
+export const divisionHistory = sqliteTable("division_history", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  weekKey: text("week_key").notNull(), // Monday Detroit day key of the judged week
+  fromDivision: text("from_division").notNull(),
+  toDivision: text("to_division").notNull(),
+  outcome: text("outcome", { enum: ["promoted", "demoted", "held"] }).notNull(),
+  rank: integer("rank").notNull(), // player's table rank that week, 1..7
+  points: real("points").notNull(), // best-5 weekly points that week
+  finishedDuels: integer("finished_duels").notNull(),
+  detail: text("detail").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---------- Saved Chart Templates (Trade -> Templates sheet) ----------
+// One row per saved template (max 5, enforced in saveChartTemplate):
+// the player's name plus the FULL indicator-settings object as JSON
+// — which overlays are on, the oscillator pane choice, and every
+// exact number (periods, VWAP anchor + bands, Fib lookback, ATR
+// planner settings) — so applying a template restores the setup
+// exactly, not approximately. Names are unique case-insensitively
+// (unique index on lower(name) in migration 0031): saving under an
+// existing name overwrites that template instead of taking a second
+// slot. Templates are chart state only — applying one writes the
+// player card's indicator_settings and can never place an order or
+// move coins.
+export const chartTemplates = sqliteTable("chart_templates", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  settings: text("settings").notNull(), // JSON IndicatorSettings
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---------- Personal Records + Tiered Medals (Profile row -> sheet) ----------
+// One row (id = 1): the last Personal Records snapshot the player has
+// already had their one-time moment for, as JSON
+// { record_key: { value, tier } }, plus a version counter. The claim
+// action compares the freshly derived records against this snapshot
+// and advances it with a conditional update on `version` (or the
+// first insert), so a new-PR / tier-up moment can be claimed exactly
+// once however many Profile opens race it. This table is celebration
+// bookkeeping only: no coin, duel, trade, or record code path reads
+// it, and claiming writes nothing else.
+export const personalRecordMoments = sqliteTable("personal_record_moments", {
+  id: integer("id").primaryKey(),
+  snapshot: text("snapshot").notNull(), // JSON { key: { value: number|null, tier: number } }
+  version: integer("version").notNull().default(1),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
 });

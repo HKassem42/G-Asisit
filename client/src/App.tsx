@@ -1,9 +1,14 @@
-import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import { api, type ApiResponse } from "./api";
 import type { Actions } from "../../server/src/actions";
+// Pure duel rules shared with the server (no server runtime in this
+// module): the replay's turning point is read with the exact code
+// the settlement lap/tie logic uses.
+import { lastLeadChange } from "../../server/src/duelLogic";
 import {
 AVATARS,
 AvatarFace,
@@ -16,6 +21,7 @@ ringHex,
 type AvatarId,
 type RingColorId
 } from "./avatars";
+import { Belt3D, Coin3D, CoinStack3D, Crown3D, DivisionMedallion3D, Lock3D, Medal3D, RichestCrown3D, Trophy3D } from "./objects";
 
 // Form inputs take their limits from the actions' request schemas
 // (platform v29): spread the matching field onto each input instead
@@ -25,16 +31,33 @@ const FIELDS = actionFields<typeof Actions>();
 type State = ApiResponse<typeof api, "getState">;
 type Duel = State["duels"][number];
 type QuestState = ApiResponse<typeof api, "getQuestState">;
+type StreakCalendar = ApiResponse<typeof api, "getStreakCalendar">;
+type StreakDay = StreakCalendar["days"][number];
 type PatternState = ApiResponse<typeof api, "getPatternState">;
 type PatternRound = PatternState["rounds"][number];
 type PatternAnswer = ApiResponse<typeof api, "answerPatternRound">;
+type PatternLibrary = ApiResponse<typeof api, "getPatternLibrary">;
 type LeagueActivity = ApiResponse<typeof api, "getLeagueActivity">;
 type LeagueEntry = LeagueActivity["entries"][number];
+type PowerRankings = ApiResponse<typeof api, "getPowerRankings">;
+type DivisionState = ApiResponse<typeof api, "getDivisionState">;
+type PowerRow = PowerRankings["rows"][number];
 type TraderLevel = ApiResponse<typeof api, "getTraderLevel">;
 type DailyPickState = ApiResponse<typeof api, "getDailyPick">;
 type DailyPickRow = DailyPickState["today"];
 type DailySetupState = ApiResponse<typeof api, "getDailySetup">;
 type DailySetup = NonNullable<DailySetupState["setup"]>;
+type TradeJournal = ApiResponse<typeof api, "getTradeJournal">;
+type JournalSlice = TradeJournal["slices"][number];
+type SeasonState = ApiResponse<typeof api, "getSeasonState">;
+type SeasonView = SeasonState["current"];
+type ReplayStatus = ApiResponse<typeof api, "getReplayStatus">;
+type ReplaySession = ApiResponse<typeof api, "startReplay">;
+type GauntletState = ApiResponse<typeof api, "getGauntletState">;
+type GauntletPathRound = GauntletState["path"][number];
+type ChartTemplatesState = ApiResponse<typeof api, "getChartTemplates">;
+type ChartTemplate = ChartTemplatesState["templates"][number];
+type CandleTheme = ChartTemplatesState["candle_theme"];
 
 // Levels copied from the Setup of the Day onto the Trade chart.
 // Purely local chart state (plus a localStorage copy so a refresh
@@ -51,6 +74,44 @@ type ChartSetupLevels = {
   stop: number;
   target: number;
 };
+
+// What a finished duel actually paid the player, in plain words.
+// Reads the server-stamped payout_coins (settlement credits: pot +
+// bounty, comeback 25 or 0 at the paid-win cap, void refund); rows
+// settled before that column existed fall back to the pot for a
+// standard win and 25 for a comeback win. Result copy must use
+// this — a comeback pot is 0, and recomputing it read "you took
+// the 0-coin pot" on a win that paid 25.
+function duelPayoutCoins(d: Duel): number {
+  if (d.payout_coins != null) return d.payout_coins;
+  if (d.status === "void") return d.wager;
+  if (d.winner !== "you") return 0;
+  return d.kind === "comeback" ? 25 : d.wager + d.opponent_escrow;
+}
+function duelWinPhrase(d: Duel): string {
+  const pay = duelPayoutCoins(d);
+  if (d.kind === "title")
+    return "title game won — free fight, the belt is the prize";
+  if (d.kind === "comeback")
+    return pay > 0
+      ? `you won ${pay} coins`
+      : "the paid-win cap was already banked, so no coins";
+  const pot = d.wager + d.opponent_escrow;
+  return pay > pot
+    ? `you took the ${pot}-coin pot plus ${pay - pot} bounty coins`
+    : `you took the ${pot}-coin pot`;
+}
+function duelLossPhrase(d: Duel): string {
+  if (d.kind === "title")
+    return `${d.opponent} took the title game — free fight, no coins lost`;
+  if (d.kind === "comeback")
+    return `${d.opponent} won the Comeback — free entry, nothing lost`;
+  const bounty =
+    d.bounty_holder === "you" && d.bounty_coins > 0
+      ? ` and collected your ${d.bounty_coins}-coin bounty`
+      : "";
+  return `${d.opponent} took the ${d.wager + d.opponent_escrow}-coin pot${bounty}`;
+}
 
 // ---------- formatting helpers ----------
 
@@ -76,6 +137,20 @@ function clamp(n: number, lo: number, hi: number): number {
 
 // Candle timestamps are epoch seconds (Coinbase). Readouts speak
 // Detroit time — Kass's timezone — with a 12-hour clock.
+// Reveal-grade Detroit timestamp with the year — the Bar Replay
+// end screen names the real window, and Aug 12 without a year is
+// not a date a player can check.
+function fmtDetroitDateTime(epochSec: number): string {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Detroit",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(new Date(epochSec * 1000));
+}
+
 function fmtDetroitTime(epochSec: number): string {
   return new Intl.DateTimeFormat("en-US", {
     timeZone: "America/Detroit",
@@ -126,16 +201,23 @@ function useAnimatedNumber(value: number, duration = 650): number {
       return;
     }
     let raf = 0;
-    const start = performance.now();
+    // The clock starts on the first rAF frame, not performance.now():
+    // a rAF timestamp can precede a performance.now() start
+    // (frame-boundary / virtual-time clocks) — clamping that to
+    // t=0 pinned the bankroll hero at "0 coins" for whole frames,
+    // and an unclamped negative t once exploded the ease to
+    // −88,091,470 in the wallet pill.
+    let start: number | null = null;
     const tick = (now: number) => {
-      // Clamp BOTH ends: a rAF timestamp can precede the
-      // performance.now() start (frame-boundary / virtual-time
-      // clocks), and an unclamped negative t explodes the ease —
-      // the wallet pill and duel final scores rendered values like
-      // −88,091,470 mid-animation in the running game.
+      if (start == null) start = now;
       const t = Math.min(1, Math.max(0, (now - start) / duration));
       const eased = 1 - Math.pow(1 - t, 3);
-      setDisplay(from + (value - from) * eased);
+      const shown = from + (value - from) * eased;
+      // Track the displayed value so a mid-animation value change
+      // (live-priced bankroll) rolls from where the number is,
+      // never restarting from a stale origin.
+      fromRef.current = shown;
+      setDisplay(shown);
       if (t < 1) {
         raf = requestAnimationFrame(tick);
       } else {
@@ -173,6 +255,56 @@ function ScoreCountUp({ value }: { value: number }) {
       <span aria-hidden>{display.toFixed(1)}</span>
     </span>
   );
+}
+
+// A unit ("pts", "coins") at 55% size in --dim on the baseline,
+// so the number stays the artwork (A6).
+function Unit({ children }: { children: ReactNode }) {
+  return <span className="unit"> {children}</span>;
+}
+
+// One spring integrator for the Stage 2 motions (room card grows
+// into its sheet at stiffness 300 / damping 30; sheet spring-back
+// the same family). Semi-implicit Euler with substeps, transform
+// values only; returns a cancel function.
+function animateSpring(opts: {
+  from: number;
+  to: number;
+  stiffness: number;
+  damping: number;
+  velocity?: number;
+  onUpdate: (value: number) => void;
+  onDone?: () => void;
+}): () => void {
+  let x = opts.from;
+  let v = opts.velocity ?? 0;
+  let raf = 0;
+  let last = performance.now();
+  let cancelled = false;
+  const tick = (now: number) => {
+    if (cancelled) return;
+    const dt = Math.min(0.032, Math.max(0.001, (now - last) / 1000));
+    last = now;
+    const steps = 4;
+    const h = dt / steps;
+    for (let i = 0; i < steps; i++) {
+      const force = -opts.stiffness * (x - opts.to) - opts.damping * v;
+      v += force * h;
+      x += v * h;
+    }
+    opts.onUpdate(x);
+    if (Math.abs(x - opts.to) < 0.001 && Math.abs(v) < 0.01) {
+      opts.onUpdate(opts.to);
+      opts.onDone?.();
+      return;
+    }
+    raf = requestAnimationFrame(tick);
+  };
+  raf = requestAnimationFrame(tick);
+  return () => {
+    cancelled = true;
+    cancelAnimationFrame(raf);
+  };
 }
 
 // Sliding-pill segmented control (Bencho / Ripplix pattern): one
@@ -263,38 +395,11 @@ function SlidingSegmented<T extends string>({
   );
 }
 
-// ---------- scoring engine (blueprint §6) ----------
-// Score = 0.40·R + 0.25·K + 0.15·C + 0.10·A + 0.10·B
-// R: returns normalized 0–100, capped at ±50%
-// K: risk-adjusted (Sharpe-ish); penalized when trades < 3
-// C: consistency = winning trades / total trades
-// A: activity = min(trades / 10, 1) × 100
-// B: bonus = +10 winner, 0 loser (as written in V3)
-
-function computeScore(input: {
-  returnsPct: number;
-  sharpe: number;
-  winRate: number;
-  trades: number;
-  winner: boolean;
-}) {
-  const r = clamp(input.returnsPct, -50, 50) + 50;
-  let k = clamp(((input.sharpe + 1) / 4) * 100, 0, 100);
-  const kPenalized = input.trades < 3;
-  if (kPenalized) k = k * 0.5;
-  const c = clamp(input.winRate, 0, 100);
-  const a = Math.min(input.trades / 10, 1) * 100;
-  const b = input.winner ? 10 : 0;
-  const parts = [
-    { key: "R", label: "Returns", raw: r, weight: 0.4 },
-    { key: "K", label: "Risk control", raw: k, weight: 0.25 },
-    { key: "C", label: "Consistency", raw: c, weight: 0.15 },
-    { key: "A", label: "Activity", raw: a, weight: 0.1 },
-    { key: "B", label: "Badge bonus", raw: b, weight: 0.1 },
-  ];
-  const total = parts.reduce((sum, p) => sum + p.raw * p.weight, 0);
-  return { parts, total, kPenalized };
-}
+// ---------- duel scoring ----------
+// POINTS settle every duel: the big shown number (return, 1 pt =
+// 0.01%) picks the winner, pot, MMR, and series game. The 5-part
+// score (0.40·R + 0.25·K + 0.15·C + 0.10·A + 0.10·B) is result
+// badges only, computed server-side — see server/src/duelLogic.ts.
 
 // ---------- league identity, derived from real state ----------
 // The MMR tier (Bronze → Platinum) comes from the wallet's real MMR —
@@ -336,6 +441,7 @@ function badgesOf(s: {
   btcTrades: number;
   balance: number;
   mmr: number;
+  bankBroken?: boolean;
 }): Badge[] {
   return [
     {
@@ -377,6 +483,14 @@ function badgesOf(s: {
       desc: "A four-figure free-coin balance — double the 500 every player starts with.",
       progress: clamp(s.balance / 1000, 0, 1),
       progressLabel: `${Math.min(s.balance, 1000).toLocaleString()} of 1,000 free coins`,
+    },
+    {
+      name: "Bank Breaker",
+      req: "Empty a bot rival's 500-coin daily bank",
+      earned: s.bankBroken === true,
+      desc: "You took a bot's whole daily bank — 500 coins in one day — and sent it to rest until tomorrow.",
+      progress: s.bankBroken ? 1 : 0,
+      progressLabel: s.bankBroken ? "A bot's bank emptied" : "No bank broken yet",
     },
     {
       name: "League Ready",
@@ -423,11 +537,11 @@ const primaryBtn =
 const ghostBtn =
   "rounded-full border border-[var(--border-strong)] bg-[var(--surface2)] px-4 py-2 text-sm font-semibold text-[var(--text)] disabled:opacity-40";
 const cardCls =
-  "rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] elev";
+  "card-lit rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]";
 
 // ---------- icon system ----------
 // One consistent line-icon set for the whole product: 24px grid,
-// 1.7 stroke, round caps, currentColor. No emoji anywhere in the UI.
+// 2px stroke, round caps, currentColor (A6: line icons = tap). No emoji anywhere in the UI.
 // One deliberate exception: the bottom tab bar uses the full-color
 // TabIcon artwork further below — Kass explicitly prefers the
 // colorful tab icons from his screenshot there.
@@ -458,6 +572,7 @@ type IconName =
   | "sparkle"
   | "candles"
   | "gear"
+  | "share"
   | "list";
 
 const ICON_PATHS: Record<IconName, ReactNode> = {
@@ -598,6 +713,14 @@ const ICON_PATHS: Record<IconName, ReactNode> = {
       <path d="M12 2.6V6M12 18v3.4M2.6 12H6M18 12h3.4M5.4 5.4l2.4 2.4M16.2 16.2l2.4 2.4M18.6 5.4l-2.4 2.4M7.8 16.2l-2.4 2.4" />
     </>
   ),
+  share: (
+    <>
+      <circle cx="6" cy="12" r="2.6" />
+      <circle cx="18" cy="5.8" r="2.6" />
+      <circle cx="18" cy="18.2" r="2.6" />
+      <path d="m8.3 10.7 7.4-3.7M8.3 13.3l7.4 3.7" />
+    </>
+  ),
   list: (
     <>
       <path d="M9 6.2h10.5M9 12h10.5M9 17.8h10.5" />
@@ -612,7 +735,7 @@ export function Icon({
   name,
   size = 22,
   className,
-  strokeWidth = 1.7,
+  strokeWidth = 2,
 }: {
   name: IconName;
   size?: number;
@@ -637,13 +760,4269 @@ export function Icon({
   );
 }
 
-// ---------- bottom tab bar icons (full color) ----------
-// Kass's preferred tab look, drawn as crisp multi-color SVG artwork
-// (not emoji, not monochrome line icons): red-roof house, crossed
-// silver swords, white chart card with a red rising line, gold
-// trophy, blue profile silhouette. The icons stay in full color on
-// BOTH active and inactive tabs; only the label color and the top
-// indicator line change with the active tab.
+
+// ---------- one coin, everywhere money shows ----------
+// The single rendered coin (objects.tsx Coin3D): face lit from
+// the top-left, rim thickness at the lower-right, contact shadow
+// beneath. Balances, pots, shop prices, and the bankroll hero all
+// render this exact object — gold means winnings and rank only.
+function Coin({ size = 18, className }: { size?: number; className?: string }) {
+  return <Coin3D size={size} className={className} />;
+}
+
+// Stake tiers: Practice 50 / Mid 100 / High Roller 250 as physical
+// coin stacks (2 / 4 / 6 discs) with bronze / silver / gold trim
+// inlaid on the top face (objects.tsx CoinStack3D).
+const STAKE_TIERS: Record<number, { name: string; coins: number; trim: string }> = {
+  50: { name: "Practice", coins: 1, trim: "#cd7f32" },
+  100: { name: "Mid", coins: 2, trim: "#c0c8d4" },
+  250: { name: "High Roller", coins: 3, trim: "#ffc93c" },
+};
+function CoinStack({ wager, size = 20 }: { wager: number; size?: number }) {
+  return <CoinStack3D wager={wager} size={size} />;
+}
+
+// Avatar frame-break (A2): the head overlaps its card's top edge
+// and a 56x10 soft shadow grounds it on the card surface beneath.
+// The shadow is a radial gradient (no blur layer); the avatar
+// rides above it. Used where layout allows without clipping —
+// Profile player card, podium champion, player-card sheet.
+function AvatarBreak({
+  children,
+  shadowWidth = 56,
+}: {
+  children: ReactNode;
+  shadowWidth?: number;
+}) {
+  return (
+    <span className="relative inline-grid place-items-center">
+      <span
+        aria-hidden
+        className="pointer-events-none absolute left-1/2 -translate-x-1/2 rounded-full"
+        style={{
+          bottom: -5,
+          width: shadowWidth,
+          height: 10,
+          background:
+            "radial-gradient(ellipse at center, rgba(0,0,0,0.55) 0%, rgba(0,0,0,0.28) 55%, transparent 72%)",
+        }}
+      />
+      <span className="relative z-[1] grid place-items-center">{children}</span>
+    </span>
+  );
+}
+
+type DuelMeta = State["duel_meta"];
+type RivalMeta = DuelMeta["rivals"][number];
+function rivalMeta(meta: DuelMeta | undefined, name: string): RivalMeta | undefined {
+  return meta?.rivals.find((r) => r.name === name);
+}
+const TITLE_LABELS: Record<string, string> = {
+  revenge: "Revenge",
+  comeback: "Comeback",
+  bank_breaker: "Bank Breaker",
+  solved: "Solved",
+};
+function BankBar({ meta }: { meta: RivalMeta }) {
+  const pct = Math.round((meta.bank_remaining / meta.bank_total) * 100);
+  return (
+    <span className="block">
+      <span className="mono flex items-center justify-between text-[10px] font-bold">
+        <span className="tracking-wider text-[var(--dim)] uppercase">
+          {meta.resting ? "Bank broken — rests till tomorrow" : "Bank today"}
+        </span>
+        <span style={{ color: meta.resting ? "var(--red)" : "var(--gold)" }}>
+          {meta.bank_remaining} / {meta.bank_total}
+        </span>
+      </span>
+      <span className="mt-1 block h-1.5 overflow-hidden rounded-full bg-[var(--surface2)]" role="img" aria-label={`${meta.name}'s bank: ${meta.bank_remaining} of ${meta.bank_total} coins left today${meta.resting ? " — bank broken, resting until tomorrow" : ""}`}>
+        <span className="bar-anim block h-full rounded-full" style={{ width: `${pct}%`, background: meta.resting ? "var(--red)" : "var(--gold)" }} />
+      </span>
+    </span>
+  );
+}
+function RivalryChip({ meta }: { meta: RivalMeta }) {
+  if (meta.rivalry === "none") return null;
+  const cfg =
+    meta.rivalry === "nemesis"
+      ? { label: "Nemesis", color: "var(--red)", bg: "rgba(255,82,82,0.14)" }
+      : meta.rivalry === "solved"
+        ? { label: "Solved", color: "var(--gold)", bg: "rgba(255,201,60,0.14)" }
+        : { label: "Rival", color: "#b79cff", bg: "rgba(124,92,255,0.16)" };
+  return (
+    <span className="mono ml-2 rounded-full px-1.5 py-0.5 align-middle text-[10px] font-bold uppercase" style={{ color: cfg.color, background: cfg.bg, boxShadow: `inset 0 0 0 1px ${cfg.color}` }}>
+      {cfg.label}
+    </span>
+  );
+}
+
+
+// ---------- titles surfaces (Massive Upgrade Phase 3) ----------
+// Home / Battle / League / Profile per final v1 mockups Boards
+// 2/3/7/8. Every figure comes from getState.titles (server-owned:
+// holders, defenses, shot progress, defense due/challenger, crown
+// stack + exact coins-to-crown) and duel_meta rival stacks. BOT tag
+// on every bot holder everywhere. Size ladder: belt Home 80 /
+// Battle hero avatar ring / League 64 / Profile hero 120; crown
+// Home 72 / League 96. Title-fight entry uses the existing
+// createTitleFight flow (ceremonies are Phase 4).
+type Titles = State["titles"];
+function BotTag() {
+  return (
+    <span className="mono ml-1.5 inline-block rounded-full bg-[var(--surface2)] px-1.5 py-0.5 align-middle text-[9px] font-bold tracking-wider whitespace-nowrap text-[var(--dim)] uppercase">
+      BOT
+    </span>
+  );
+}
+
+// LOADING (Board 1, Massive Upgrade Phase 5): the champion greets
+// you. Gold arena, holder avatar in a gold ring + name + BOT tag +
+// style + defenses, belt as the full-width hero object, stacked
+// wordmark, "Earned. Never bought.", lime bar. The holder is the
+// REAL Phase 1 title state (getState.titles) — while it is still
+// loading the belt and wordmark show first with an empty gold ring
+// and reserved name lines, and the holder fills in when it lands;
+// a holder is never invented. The bar creeps while state loads and
+// completes when it lands (App dismisses as soon as the game is
+// ready past a short readable minimum; a tap skips once ready).
+function LoadingScreen({
+  titles,
+  meta,
+  youAvatarId,
+  youRing,
+  ready,
+  exiting,
+  onSkip,
+}: {
+  titles: Titles | null;
+  meta: DuelMeta | undefined;
+  youAvatarId: string;
+  youRing: string;
+  ready: boolean;
+  exiting: boolean;
+  onSkip: () => void;
+}) {
+  const belt = titles?.belt ?? null;
+  const holderStyle =
+    belt && !belt.holder_is_you
+      ? (rivalMeta(meta, belt.holder_name)?.style ??
+        RIVALS.find((r) => r.name === belt.holder_name)?.style ??
+        null)
+      : null;
+  const defenses = belt
+    ? `${belt.defenses} defense${belt.defenses === 1 ? "" : "s"}`
+    : "";
+  // Bar fill tied to the real load: it eases toward 68% while
+  // getState is in flight and completes to 100% the moment the
+  // state lands — it never gates entry (App owns dismissal).
+  const [fill, setFill] = useState(6);
+  useEffect(() => {
+    const id = requestAnimationFrame(() => setFill(ready ? 100 : 68));
+    return () => cancelAnimationFrame(id);
+  }, [ready]);
+  return (
+    <button
+      type="button"
+      onClick={ready ? onSkip : undefined}
+      aria-label={
+        belt
+          ? `${ready ? "Enter the arena." : "Loading the arena."} ${
+              belt.holder_is_you
+                ? `You are the champion, ${defenses}.`
+                : `House champion ${belt.holder_name} (BOT)${holderStyle ? `, ${holderStyle}` : ""}, ${defenses}.`
+            } Paper Trading League. Earned. Never bought.`
+          : "Loading the arena. Paper Trading League. Earned. Never bought."
+      }
+      className={`splash-arena fixed inset-0 z-[90] block w-full text-[var(--text)] ${exiting ? "splash-exiting" : ""} ${ready ? "cursor-pointer" : "cursor-default"}`}
+    >
+      <span className="fullscreen-host mx-auto flex h-full w-full max-w-[430px] flex-col items-center px-5 text-center">
+        <span
+          className="mono inline-block rounded-full px-3.5 py-1.5 text-[11px] font-black tracking-[0.18em] whitespace-nowrap uppercase"
+          style={{
+            background: "rgba(0,0,0,0.55)",
+            color: "var(--gold)",
+            boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.45)",
+          }}
+        >
+          {belt ? (belt.holder_is_you ? "Champion" : "House Champion") : "Champion Belt"}
+        </span>
+        {belt ? (
+          <span key={belt.holder_name} className="splash-holder-in mt-5 flex flex-col items-center">
+            <AvatarFace
+              avatarId={belt.holder_is_you ? youAvatarId : botAvatarId(belt.holder_name)}
+              ring={belt.holder_is_you ? youRing : botRingHex(belt.holder_name)}
+              size={84}
+              gold
+            />
+            <span className="font-display mt-3 block max-w-full text-[22px] leading-tight font-black break-words">
+              {belt.holder_name}
+              {belt.holder_is_bot ? <BotTag /> : null}
+            </span>
+            <span className="mono mt-1 block text-xs font-semibold text-[var(--dim)]">
+              {belt.holder_is_you
+                ? `Champion · ${defenses}`
+                : `${holderStyle ? `${holderStyle} · ` : ""}${defenses}`}
+            </span>
+          </span>
+        ) : (
+          <span className="mt-5 flex flex-col items-center" aria-hidden>
+            <span
+              className="grid h-[84px] w-[84px] place-items-center rounded-full"
+              style={{
+                background:
+                  "conic-gradient(from 210deg, #ffc93c, rgba(255,201,60,0.53), #ffc93c)",
+                boxShadow: "0 0 18px rgba(255,201,60,0.45)",
+              }}
+            >
+              <span className="block h-[78px] w-[78px] rounded-full bg-[#0b0e16]" />
+            </span>
+            <span className="mt-3 block h-[28px]" />
+            <span className="mt-1 block h-[16px]" />
+          </span>
+        )}
+        <span className="mt-4 flex w-full justify-center" aria-hidden>
+          <Belt3D size={348} className="h-auto max-w-full" />
+        </span>
+        <span
+          className="font-display mt-3 block font-black tracking-tight uppercase"
+          style={{ fontSize: "clamp(38px, 12vw, 48px)", lineHeight: 0.95 }}
+          aria-hidden
+        >
+          <span className="block text-white">Paper</span>
+          <span className="block" style={{ color: "#c6f135" }}>
+            Trading
+          </span>
+          <span className="block text-white">League</span>
+        </span>
+        <span className="mt-3.5 block text-[17px] font-extrabold" aria-hidden>
+          Earned. Never bought.
+        </span>
+        <span className="mt-auto block w-full pt-6">
+          <span
+            className="block h-2.5 overflow-hidden rounded-full"
+            style={{ background: "#262e42" }}
+            role="progressbar"
+            aria-label="Loading the arena"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={fill}
+          >
+            <span
+              className="splash-bar-fill block h-full rounded-full"
+              style={{
+                width: `${fill}%`,
+                transitionDuration: ready ? "280ms" : "1800ms",
+                background: "linear-gradient(90deg, #a8d62e, #c6f135)",
+                boxShadow: "0 0 12px rgba(198,241,53,0.7)",
+              }}
+            />
+          </span>
+          <span className="mt-2.5 block text-xs font-semibold text-[var(--dim)]" role="status">
+            {ready ? "Arena ready · tap to enter" : "Loading arena…"}
+          </span>
+        </span>
+      </span>
+    </button>
+  );
+}
+// Plain-words next step toward a title shot — the one sentence every
+// surface repeats verbatim so the path never reads differently.
+function shotNextStep(titles: Titles): string {
+  const { belt, shot } = titles;
+  if (belt.holder_is_you)
+    return belt.challenger_name
+      ? `Defense vs ${belt.challenger_name} (BOT)${belt.defense_due_at ? ` · due ${fmtDate(belt.defense_due_at)}` : ""}${belt.defense_deadline_at ? ` · play by ${fmtDate(belt.defense_deadline_at)} or it returns to the house` : ""}`
+      : "Defense challenger to be named";
+  if (shot.qualified)
+    return shot.qualified_via === "power_ranking"
+      ? "Title shot earned — #1 Power Ranking"
+      : `Title shot earned — ${shot.streak} straight wins vs ${shot.rivals_beaten} rivals`;
+  if (shot.needs_different_rival)
+    return `${shot.streak} straight wins, all vs one rival — beat a different rival to qualify`;
+  const left = 3 - shot.progress;
+  return `Win ${left} more in a row, against 2+ rivals — or reach #1 Power Ranking`;
+}
+function ShotPips({ titles, center = false }: { titles: Titles; center?: boolean }) {
+  const on = titles.shot.qualified ? 3 : titles.shot.progress;
+  return (
+    <span
+      className={`flex gap-1.5 ${center ? "justify-center" : ""}`}
+      role="img"
+      aria-label={`Title shot progress ${on} of 3`}
+    >
+      {[0, 1, 2].map((i) => (
+        <span
+          key={i}
+          aria-hidden
+          className="h-2.5 w-9 rounded-full"
+          style={
+            i < on
+              ? { background: "var(--accent)", boxShadow: "0 0 10px rgba(198,241,53,0.6)" }
+              : { background: "var(--surface3)", boxShadow: "inset 0 0 0 1px var(--border)" }
+          }
+        />
+      ))}
+    </span>
+  );
+}
+function CrownChaseMeter({ titles }: { titles: Titles }) {
+  const { crown } = titles;
+  if (crown.holder_is_you)
+    return (
+      <p className="mono mt-2 text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+        Your stack {crown.player_stack.toLocaleString()} ({crown.player_free_coins.toLocaleString()} free +{" "}
+        {crown.player_position_cost.toLocaleString()} BTC at cost) — biggest real stack in the league
+      </p>
+    );
+  const target = crown.holder_stack + 1;
+  const pct = clamp((crown.player_stack / target) * 100, 0, 100);
+  return (
+    <>
+      <span
+        className="mt-2.5 block h-3 overflow-hidden rounded-full bg-[var(--surface3)]"
+        role="img"
+        aria-label={`Crown chase: your stack ${crown.player_stack.toLocaleString()} of ${target.toLocaleString()} — ${crown.coins_to_crown.toLocaleString()} coins to the crown`}
+      >
+        <span
+          className="bar-anim block h-full rounded-full"
+          style={{ width: `${pct}%`, background: "linear-gradient(90deg,#e0a800,#ffc93c,#fff3c4)" }}
+        />
+      </span>
+      <p className="mono mt-1.5 text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+        You: {crown.player_stack.toLocaleString()} of {target.toLocaleString()} ·{" "}
+        <span className="font-black text-[var(--text)]">{crown.coins_to_crown.toLocaleString()} to the crown</span>
+        {crown.check_pending ? " · crown check lands at your next duel settle or sale" : ""}
+      </p>
+    </>
+  );
+}
+function useTitleFight({
+  setFeedback,
+  showToast,
+  refresh,
+  onEnterDuel,
+}: {
+  setFeedback?: (s: string) => void;
+  showToast?: (s: string) => void;
+  refresh?: () => void;
+  onEnterDuel?: (duelId: number) => void;
+}) {
+  return useMutation({
+    mutationFn: () => api.createTitleFight({}),
+    onSuccess: (r) => {
+      if (r.ok || r.duelId != null) showToast?.(r.message);
+      else setFeedback?.(r.message);
+      if (r.duelId != null) onEnterDuel?.(r.duelId);
+      refresh?.();
+    },
+    onError: () =>
+      setFeedback?.("The title fight didn't open — no coins moved. Try again."),
+  });
+}
+
+// HOME (Board 2): belt strip + crown strip under the stack hero.
+// Whole strip is the tap target — belt goes to Battle (the title
+// path), crown goes to League (the showcase).
+function HomeTitles({
+  titles,
+  onBelt,
+  onCrown,
+}: {
+  titles: Titles;
+  onBelt: () => void;
+  onCrown: () => void;
+}) {
+  const { belt, shot, crown } = titles;
+  return (
+    <>
+      <button
+        type="button"
+        onClick={onBelt}
+        aria-label={`Champion Belt: ${belt.holder_is_you ? "you hold it" : `${belt.holder_name} (BOT) holds it`}, ${belt.defenses} defenses. ${shotNextStep(titles)}. Opens the Battle title path.`}
+        className="mt-4 block w-full rounded-[var(--radius)] p-4 text-left"
+        style={{
+          background: "linear-gradient(160deg, #241a05 0%, #11151f 55%)",
+          boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.45)",
+        }}
+      >
+        <span className="flex items-center gap-3">
+          <Belt3D size={80} />
+          <span className="min-w-0 flex-1">
+            <span className="flex items-center justify-between gap-2">
+              <span className="font-display font-extrabold" style={{ color: "var(--gold)" }}>
+                Champion Belt
+              </span>
+              {!belt.holder_is_you ? (
+                <span
+                  className="mono shrink-0 rounded-full px-2 py-1 text-[10px] font-black whitespace-nowrap"
+                  style={
+                    shot.qualified
+                      ? { background: "var(--gold)", color: "#171100" }
+                      : { background: "var(--surface2)", color: "var(--dim)", boxShadow: "inset 0 0 0 1px var(--border)" }
+                  }
+                >
+                  {shot.qualified ? "SHOT EARNED" : `${shot.progress}/3 TO A SHOT`}
+                </span>
+              ) : (
+                <span className="mono shrink-0 rounded-full px-2 py-1 text-[10px] font-black whitespace-nowrap" style={{ background: "var(--gold)", color: "#171100" }}>
+                  YOUR BELT
+                </span>
+              )}
+            </span>
+            <span className="mt-0.5 block break-words text-sm font-bold">
+              {belt.holder_is_you ? "You" : belt.holder_name}
+              {belt.holder_is_bot ? <BotTag /> : null}
+              <span className="mono ml-2 text-xs font-semibold text-[var(--dim)]">
+                {belt.defenses} defense{belt.defenses === 1 ? "" : "s"}
+              </span>
+            </span>
+          </span>
+        </span>
+        {!belt.holder_is_you ? (
+          <span className="mt-3 block">
+            <ShotPips titles={titles} />
+          </span>
+        ) : null}
+        <span className="mono mt-2 block text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+          {shotNextStep(titles)}
+        </span>
+      </button>
+      <button
+        type="button"
+        onClick={onCrown}
+        aria-label={`Richest Crown: ${crown.holder_is_you ? "you hold it" : `${crown.holder_name} (BOT) holds it at ${crown.holder_stack.toLocaleString()} coins, ${(crown.holder_stack + 1).toLocaleString()} takes it`}. Your stack ${crown.player_stack.toLocaleString()}${crown.holder_is_you ? "" : `, ${crown.coins_to_crown.toLocaleString()} to the crown`}. Opens the League showcase.`}
+        className="mt-3 block w-full rounded-[var(--radius)] p-4 text-left"
+        style={{
+          background: "linear-gradient(160deg, #241a05 0%, #11151f 55%)",
+          boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.45)",
+        }}
+      >
+        <span className="flex items-center gap-3">
+          <RichestCrown3D size={72} />
+          <span className="min-w-0 flex-1">
+            <span className="flex items-center justify-between gap-2">
+              <span className="font-display font-extrabold" style={{ color: "var(--gold)" }}>
+                Richest Crown
+              </span>
+              {!crown.holder_is_you ? (
+                <span className="mono shrink-0 rounded-full px-2 py-1 text-[10px] font-black whitespace-nowrap" style={{ background: "var(--surface2)", color: "var(--gold)", boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.5)" }}>
+                  {(crown.holder_stack + 1).toLocaleString()} TAKES IT
+                </span>
+              ) : (
+                <span className="mono shrink-0 rounded-full px-2 py-1 text-[10px] font-black whitespace-nowrap" style={{ background: "var(--gold)", color: "#171100" }}>
+                  YOUR CROWN
+                </span>
+              )}
+            </span>
+            <span className="mt-0.5 block break-words text-sm font-bold">
+              {crown.holder_is_you ? "You" : crown.holder_name}
+              {crown.holder_is_bot ? <BotTag /> : null}
+              <span className="mono ml-2 text-xs font-semibold" style={{ color: "var(--gold)" }}>
+                {crown.holder_stack.toLocaleString()} coins
+              </span>
+            </span>
+          </span>
+        </span>
+        <CrownChaseMeter titles={titles} />
+      </button>
+    </>
+  );
+}
+
+// BATTLE (Board 3): violet arena title-path hero. Champion avatar in
+// a gold ring, holder + BOT + style, defenses, shot pips, and the
+// one honest button state: locked (exact missing step), earned lime
+// "Fight for the belt", or defense due vs the named challenger.
+function BattleTitleHero({
+  titles,
+  meta,
+  youAvatarId,
+  youRing,
+  setFeedback,
+  showToast,
+  refresh,
+  onEnterDuel,
+  onScout,
+}: {
+  titles: Titles;
+  meta: DuelMeta;
+  youAvatarId: string;
+  youRing: string;
+  setFeedback: (s: string) => void;
+  showToast: (s: string) => void;
+  refresh: () => void;
+  onEnterDuel: (duelId: number) => void;
+  onScout: (name: string) => void;
+}) {
+  const { belt, shot } = titles;
+  const titleMut = useTitleFight({ setFeedback, showToast, refresh, onEnterDuel });
+  const holderStyle = belt.holder_is_you
+    ? null
+    : (rivalMeta(meta, belt.holder_name)?.style ??
+      RIVALS.find((r) => r.name === belt.holder_name)?.style ??
+      null);
+  const defenseDue =
+    belt.holder_is_you &&
+    belt.defense_due_at != null &&
+    Date.now() >= new Date(belt.defense_due_at).getTime();
+  const canFight = belt.holder_is_you || shot.qualified;
+  return (
+    <section
+      className="mt-4 rounded-[var(--radius)] px-4 py-5 text-center"
+      style={{
+        background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)",
+        boxShadow: "inset 0 0 0 1px rgba(124,58,237,0.6)",
+      }}
+      aria-label={`Title fight. ${belt.holder_is_you ? "You hold the Champion Belt" : `${belt.holder_name} (BOT) holds the Champion Belt`}, ${belt.defenses} defenses. ${shotNextStep(titles)}.`}
+    >
+      <p className="mono text-[11px] font-bold tracking-[0.18em] uppercase" style={{ color: "#cdbffa" }}>
+        {belt.holder_is_you ? "Champion Belt · your defense" : "Title fight · Champion Belt"}
+      </p>
+      {belt.holder_is_you ? (
+        <span className="mt-3 flex justify-center">
+          <AvatarFace avatarId={youAvatarId} ring={youRing} size={84} gold />
+        </span>
+      ) : (
+        <button
+          type="button"
+          onClick={() => onScout(belt.holder_name)}
+          aria-label={`Scout ${belt.holder_name} (BOT), the belt holder — head-to-head record and challenge`}
+          className="mx-auto mt-3 block rounded-full"
+        >
+          <AvatarFace avatarId={botAvatarId(belt.holder_name)} ring={botRingHex(belt.holder_name)} size={84} gold />
+        </button>
+      )}
+      <p className="font-display mt-2 text-[22px] leading-tight font-black break-words">
+        {belt.holder_is_you ? "You" : belt.holder_name}
+        {belt.holder_is_bot ? <BotTag /> : null}
+      </p>
+      <p className="mono mt-0.5 text-xs font-semibold text-[var(--dim)]">
+        {belt.holder_is_you
+          ? `Champion · ${belt.defenses} defense${belt.defenses === 1 ? "" : "s"}`
+          : `House Champion${holderStyle ? ` · ${holderStyle}` : ""} · ${belt.defenses} defense${belt.defenses === 1 ? "" : "s"}`}
+      </p>
+      {!belt.holder_is_you ? (
+        <>
+          <span className="mt-4 block">
+            <ShotPips titles={titles} center />
+          </span>
+          <p className="mt-2 text-sm font-semibold">
+            <span className="font-black">{shot.qualified ? 3 : shot.progress} of 3</span>
+            <span className="text-[var(--dim)]"> — {shotNextStep(titles)}</span>
+          </p>
+        </>
+      ) : (
+        <p className="mt-3 text-sm font-semibold">
+          {belt.challenger_name ? (
+            <>
+              Challenger: {belt.challenger_name}
+              <BotTag />
+              <span className="text-[var(--dim)]">
+                {belt.defense_due_at ? ` · defense due ${fmtDate(belt.defense_due_at)}` : ""}
+                {belt.defense_deadline_at ? ` · play by ${fmtDate(belt.defense_deadline_at)} or it returns to the house` : ""}
+              </span>
+            </>
+          ) : (
+            <span className="text-[var(--dim)]">Defense challenger to be named</span>
+          )}
+        </p>
+      )}
+      <button
+        type="button"
+        disabled={!canFight || titleMut.isPending}
+        onClick={() => titleMut.mutate()}
+        aria-label={
+          belt.holder_is_you
+            ? `Defend the Champion Belt vs ${belt.challenger_name ?? "the challenger"} (BOT) — free best-of-3${defenseDue ? ", defense due now" : ""}`
+            : shot.qualified
+              ? `Fight for the belt vs ${belt.holder_name} (BOT) — free best-of-3 title fight`
+              : `Fight for the belt — locked. ${shotNextStep(titles)}`
+        }
+        className="btn-lip mt-4 flex w-full items-center justify-center gap-2.5 px-3 disabled:opacity-50"
+        style={{ height: "auto", minHeight: 56, paddingTop: 8, paddingBottom: 8 }}
+      >
+        <Belt3D size={52} />
+        <span>
+          {titleMut.isPending
+            ? "Opening the title fight…"
+            : belt.holder_is_you
+              ? `Defend the belt vs ${belt.challenger_name ?? "challenger"} · free best-of-3`
+              : shot.qualified
+                ? `Fight for the belt vs ${belt.holder_name} · free best-of-3`
+                : "Fight for the belt — earn your shot first"}
+        </span>
+        {!canFight ? <Lock3D size={18} dim /> : null}
+      </button>
+      {!canFight ? (
+        <p className="mono mt-2 text-[11px] font-semibold text-[var(--dim)]">
+          Free best-of-3 once earned — the belt is the prize, no coins escrowed.
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
+// Run-it-back card (Board 3): only while a best-of-3 series is
+// genuinely live — last game finished, series undecided, no game of
+// it currently open/active. One tap starts the next game.
+function RunItBackCard({
+  duels,
+  setFeedback,
+  showToast,
+  refresh,
+  onEnterDuel,
+}: {
+  duels: State["duels"];
+  setFeedback: (s: string) => void;
+  showToast: (s: string) => void;
+  refresh: () => void;
+  onEnterDuel: (duelId: number) => void;
+}) {
+  const rematchMut = useMutation({
+    mutationFn: (duelId: number) => api.rematchDuel({ duelId }),
+    onSuccess: (r) => {
+      if (r.ok) showToast(r.message);
+      else setFeedback(r.message);
+      if (r.duelId != null) onEnterDuel(r.duelId);
+      refresh();
+    },
+    onError: () => setFeedback("Run it back didn't go through — no coins moved. Try again."),
+  });
+  const liveSeries = new Set(
+    duels
+      .filter((d) => (d.status === "open" || d.status === "active") && d.series_id)
+      .map((d) => d.series_id as string),
+  );
+  const last = duels.find(
+    (d) =>
+      (d.status === "completed" || d.status === "void") &&
+      d.series_id != null &&
+      !liveSeries.has(d.series_id),
+  );
+  if (!last) return null;
+  const info = seriesInfo(duels, last);
+  if (info.decided) return null;
+  const lead =
+    info.yourWins > info.oppWins
+      ? `you lead ${info.yourWins}–${info.oppWins}`
+      : info.oppWins > info.yourWins
+        ? `${last.opponent} leads ${info.oppWins}–${info.yourWins}`
+        : `tied ${info.yourWins}–${info.oppWins}`;
+  return (
+    <section
+      className={`${cardCls} mt-4 flex items-center gap-3 p-4`}
+      aria-label={`Run it back vs ${last.opponent} (BOT) — best of 3, ${lead}${info.deciderNext ? ", next game is the Decider" : ""}`}
+    >
+      <AvatarFace avatarId={botAvatarId(last.opponent)} ring={botRingHex(last.opponent)} size={48} />
+      <div className="min-w-0 flex-1">
+        <p className="font-display font-extrabold break-words">
+          Run it back
+          {info.deciderNext ? (
+            <span className="mono ml-2 rounded-full px-2 py-0.5 align-middle text-[10px] font-black uppercase" style={{ background: "var(--gold)", color: "#171100" }}>
+              Decider
+            </span>
+          ) : null}
+        </p>
+        <p className="mono mt-0.5 text-xs font-semibold text-[var(--dim)]">
+          {last.opponent}
+          <BotTag /> · best of 3 · {lead}
+          {last.kind === "title" ? " · title fight" : last.kind === "comeback" ? " · free Comeback" : ` · ${last.wager} coins`}
+        </p>
+      </div>
+      <button
+        type="button"
+        disabled={rematchMut.isPending}
+        onClick={() => rematchMut.mutate(last.id)}
+        aria-label={`Run it back against ${last.opponent} (BOT)${last.kind === "title" ? ` — title fight game ${info.nextGameNumber} of 3, free, the belt is the prize` : last.kind === "comeback" ? " — free" : ` — ${last.wager} coins`}${info.deciderNext ? ", the Decider" : ""}.${last.kind === "title" || last.kind === "comeback" ? "" : " Only the new stake is charged."}`}
+        className={`${primaryBtn} shrink-0 px-3.5 disabled:opacity-40`}
+      >
+        {rematchMut.isPending ? "Opening…" : "Rematch"}
+      </button>
+    </section>
+  );
+}
+
+// ---------- Weekend Tournament Gauntlet (Battle row + bracket sheet) ----------
+// Fri–Sun Detroit, one entry per weekend. The 8-slot bracket is you
+// + the six bot rivals seeded from the Power Rankings + one open
+// slot; ONLY your path is real (quarterfinal vs the weakest bot
+// seed, semifinal vs the middle, final vs the top seed — fixed
+// 25-coin Sprint duels, win takes the 50 pot, champion takes a
+// one-time +50 house bonus and the dated trophy). The other seeded
+// rivals sit in awaiting slots — no bot-vs-bot score or result is
+// ever shown, because none exists. All state is server-owned
+// (getGauntletState); this row and sheet only render it and fire
+// enterGauntlet / playGauntletRound.
+
+function fmtGauntletCountdown(msLeft: number): string {
+  const sec = Math.max(0, Math.floor(msLeft / 1000));
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m ${String(s).padStart(2, "0")}s`;
+  return `${m}m ${String(s).padStart(2, "0")}s`;
+}
+
+// Milliseconds until the gauntlet opens (countdown) or closes
+// (open), on the server's clock: server_now anchors the offset so a
+// skewed device clock never moves Friday.
+function gauntletMsLeft(state: GauntletState, localNowMs: number, offsetMs: number): number {
+  const serverNowMs = localNowMs + offsetMs;
+  const target = state.phase === "open" ? state.closes_at : state.opens_at;
+  return new Date(target).getTime() - serverNowMs;
+}
+
+function gauntletStatusLine(state: GauntletState): string {
+  const entry = state.entry;
+  if (state.phase === "countdown") {
+    return `Opens Fri 12:00 AM Detroit · ${state.weekend_label}`;
+  }
+  if (!entry) return `Live now · ${state.weekend_label} · enter before Sunday midnight`;
+  if (entry.status === "champion") return `Gauntlet Champion · ${state.weekend_label} · +${entry.bonus_coins} bonus paid`;
+  if (entry.status === "eliminated") return `Run ended · ${state.weekend_label} · next gauntlet Friday`;
+  if (entry.status === "expired") return `Expired at Sunday midnight · ${state.weekend_label}`;
+  const round = state.path[Math.min(entry.current_round, 2)];
+  return round
+    ? `${round.label} vs ${round.opponent} (BOT) · ${state.weekend_label}`
+    : `Live now · ${state.weekend_label}`;
+}
+
+function GauntletRow({ state, onOpen }: { state: GauntletState; onOpen: () => void }) {
+  const live = state.phase === "open" && state.entry?.status === "active";
+  const champion = state.entry?.status === "champion";
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={`Open the Weekend Tournament Gauntlet bracket — ${gauntletStatusLine(state)}. One entry per weekend, 25 coins a round, quarterfinal to final vs seeded bot rivals.`}
+      className="purple-card mt-4 flex w-full items-center gap-3 rounded-[var(--radius)] p-4 text-left"
+    >
+      <span className="shrink-0" aria-hidden>
+        <Trophy3D size={44} earned={champion} />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="font-display block text-[15px] leading-tight font-extrabold">
+          Weekend Tournament Gauntlet
+          {live ? <span className="live-dot ml-2 inline-block h-2 w-2 rounded-full bg-[var(--accent)] align-middle" aria-hidden /> : null}
+        </span>
+        <span className="mono mt-0.5 block text-xs font-semibold text-[#d8cff7]">
+          {gauntletStatusLine(state)}
+        </span>
+        <span className="mono mt-0.5 block text-[11px] font-semibold text-[var(--dim)]">
+          25 a round · pot 50 · +50 champion bonus
+        </span>
+      </span>
+      <span
+        className="mono shrink-0 rounded-full px-2.5 py-1 text-[11px] font-black"
+        style={
+          champion
+            ? { background: "var(--gold)", color: "#171100" }
+            : state.phase === "open"
+              ? { background: "var(--accent)", color: "var(--accent-ink)" }
+              : { background: "var(--surface3)", color: "var(--dim)" }
+        }
+      >
+        {champion ? "Champion" : state.phase === "open" ? (state.entry ? "Bracket" : "Enter") : "Fri"}
+      </span>
+      <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+    </button>
+  );
+}
+
+// One-line League strip — the gauntlet's only League footprint. It
+// opens the same bracket sheet; standings stay the League's one job.
+function GauntletLeagueStrip({ state, onOpen }: { state: GauntletState; onOpen: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={`Open the Weekend Tournament Gauntlet bracket — ${gauntletStatusLine(state)}`}
+      className={`${cardCls} mt-4 flex w-full items-center gap-2.5 px-4 py-3 text-left`}
+    >
+      <Icon name="trophy" size={18} className="shrink-0 text-[var(--gold)]" />
+      <span className="min-w-0 flex-1 text-[13px] leading-snug font-bold break-words">
+        Weekend Gauntlet
+        <span className="mono ml-2 text-[11px] font-semibold break-words text-[var(--dim)]">
+          {gauntletStatusLine(state)}
+        </span>
+      </span>
+      <Icon name="chevron" size={16} className="shrink-0 text-[var(--faint)]" />
+    </button>
+  );
+}
+
+const GAUNTLET_STATE_PILL: Record<GauntletPathRound["state"], { label: string; style: CSSProperties }> = {
+  won: { label: "Won", style: { background: "var(--accent)", color: "var(--accent-ink)" } },
+  lost: { label: "Lost — run ended", style: { background: "rgba(255,82,82,0.16)", color: "var(--red)" } },
+  live: { label: "Live now", style: { background: "var(--gold)", color: "#171100" } },
+  ready: { label: "Ready", style: { background: "rgba(198,241,53,0.16)", color: "var(--accent)" } },
+  locked: { label: "Locked", style: { background: "var(--surface3)", color: "var(--dim)" } },
+  void: { label: "Void — replay", style: { background: "var(--surface3)", color: "var(--dim)" } },
+  expired: { label: "Expired", style: { background: "var(--surface3)", color: "var(--dim)" } },
+};
+
+function GauntletSheet({
+  state,
+  youAvatarId,
+  youRing,
+  onClose,
+  onEnterDuel,
+  refresh,
+  showToast,
+}: {
+  state: GauntletState;
+  youAvatarId: string;
+  youRing: string;
+  onClose: () => void;
+  onEnterDuel: (duelId: number) => void;
+  refresh: () => void;
+  showToast: (s: string) => void;
+}) {
+  const [notice, setNotice] = useState<string | null>(null);
+  const now = useNowTick(true, 1000);
+  // Server-clock offset, re-anchored whenever a fresh state lands.
+  const offsetRef = useRef(0);
+  const anchoredForRef = useRef<string | null>(null);
+  if (anchoredForRef.current !== state.server_now) {
+    anchoredForRef.current = state.server_now;
+    offsetRef.current = new Date(state.server_now).getTime() - Date.now();
+  }
+  const msLeft = gauntletMsLeft(state, now, offsetRef.current);
+  const entry = state.entry;
+  const currentRound = entry ? state.path[Math.min(entry.current_round, 2)] : undefined;
+  const youSeed = state.seeds.find((s) => s.you);
+
+  const enterMut = useMutation({
+    mutationFn: () => api.enterGauntlet({}),
+    onSuccess: (r) => {
+      if (r.ok) showToast(r.message);
+      setNotice(r.message);
+      refresh();
+    },
+    onError: () => setNotice("Entry didn't go through — no coins moved. Try again."),
+  });
+  const playMut = useMutation({
+    mutationFn: () => api.playGauntletRound({}),
+    onSuccess: (r) => {
+      refresh();
+      if (r.ok && r.duelId != null) {
+        showToast(r.message);
+        onEnterDuel(r.duelId);
+      } else {
+        setNotice(r.message);
+      }
+    },
+    onError: () => setNotice("The round didn't start — no coins moved. Try again."),
+  });
+
+  return (
+    <BottomSheet
+      label="Weekend Tournament Gauntlet bracket"
+      title="Weekend Gauntlet"
+      subtitle={`${state.weekend_label} · Fri 12:00 AM – Sun 11:59 PM Detroit`}
+      onClose={onClose}
+    >
+      <div className="purple-card rounded-[var(--radius)] p-4 text-center">
+        <span className="flex justify-center" aria-hidden>
+          <Trophy3D size={52} earned={entry?.status === "champion"} />
+        </span>
+        {state.phase === "countdown" ? (
+          <>
+            <p className="font-display mt-2 text-[22px] leading-tight font-black">
+              Opens in {fmtGauntletCountdown(msLeft)}
+            </p>
+            <p className="mono mt-1 text-xs font-semibold text-[#d8cff7]">
+              Friday 12:00 AM Detroit · one entry · 25 coins a round
+            </p>
+          </>
+        ) : entry?.status === "champion" ? (
+          <>
+            <p className="font-display mt-2 text-[22px] leading-tight font-black" style={{ color: "var(--gold)" }}>
+              Gauntlet Champion
+            </p>
+            <p className="mono mt-1 text-xs font-semibold text-[#d8cff7]">
+              {state.weekend_label} · +{entry.bonus_coins} house bonus paid once · trophy on your shelf
+            </p>
+          </>
+        ) : entry?.status === "eliminated" || entry?.status === "expired" ? (
+          <>
+            <p className="font-display mt-2 text-[22px] leading-tight font-black">
+              {entry.status === "eliminated" ? "Run ended" : "Run expired"}
+            </p>
+            <p className="mono mt-1 text-xs font-semibold text-[#d8cff7]">
+              One entry per weekend — the next gauntlet opens Friday
+            </p>
+          </>
+        ) : (
+          <>
+            <p className="font-display mt-2 text-[22px] leading-tight font-black">
+              {entry ? `${currentRound?.label ?? "Gauntlet"} is yours to play` : "The bracket is live"}
+            </p>
+            <p className="mono mt-1 text-xs font-semibold text-[#d8cff7]">
+              Closes in {fmtGauntletCountdown(msLeft)} · Sunday midnight Detroit
+            </p>
+          </>
+        )}
+        <p className="mx-auto mt-2.5 max-w-[330px] text-sm leading-relaxed text-[var(--dim)]">
+          Three Sprint duels up the seeds — weakest first, top seed in the final.
+          Win a round, take the 50 pot. Win the final, take the +50 house bonus
+          and the dated Gauntlet Champion trophy. Lose once and the run ends.
+        </p>
+      </div>
+
+      <p className={`${labelCls} mt-5`}>
+        Your path {state.seeds_projected ? "· projected seeds from today's Power Rankings — locked when you enter" : "· seeds locked at entry"}
+      </p>
+      <div className="relative">
+        {state.path.map((round, i) => {
+          const pill = GAUNTLET_STATE_PILL[round.state];
+          return (
+            <div key={round.round} className="relative">
+              {i > 0 ? (
+                <span className="mx-auto block h-4 w-px bg-[var(--border-strong)]" aria-hidden />
+              ) : null}
+              <div
+                className={`${cardCls} p-3.5`}
+                style={
+                  round.state === "ready" || round.state === "live"
+                    ? { borderColor: "var(--accent)" }
+                    : round.state === "won"
+                      ? { borderColor: "var(--gold-deep)" }
+                      : undefined
+                }
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-display text-[13px] font-black tracking-wide uppercase">
+                    {round.label}
+                    {round.round === 2 ? <span className="ml-1.5" style={{ color: "var(--gold)" }}>· top seed</span> : null}
+                  </p>
+                  <span className="mono shrink-0 rounded-full px-2 py-0.5 text-[10px] font-black uppercase" style={pill.style}>
+                    {pill.label}
+                  </span>
+                </div>
+                <div className="mt-2.5 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <AvatarFace avatarId={youAvatarId} ring={youRing} size={36} />
+                    <div className="min-w-0">
+                      <p className="font-display text-[13px] leading-tight font-extrabold break-words">
+                        {youSeed?.name ?? "You"}
+                      </p>
+                      <p className="mono text-[10px] leading-snug font-semibold break-words text-[var(--dim)]">
+                        Seed #{youSeed?.seed ?? "—"}{youSeed ? ` · ${youSeed.basis}` : ""}
+                      </p>
+                    </div>
+                  </div>
+                  <p className="font-display text-sm font-black text-[var(--dim)]" aria-hidden>VS</p>
+                  <div className="flex min-w-0 items-center justify-end gap-2 text-right">
+                    <div className="min-w-0">
+                      <p className="font-display text-[13px] leading-tight font-extrabold break-words">
+                        {round.opponent}
+                        <BotTag />
+                      </p>
+                      <p className="mono text-[10px] leading-snug font-semibold break-words text-[var(--dim)]">
+                        Seed #{round.opponent_seed} · {round.opponent_basis}
+                      </p>
+                    </div>
+                    <AvatarFace avatarId={botAvatarId(round.opponent)} ring={botRingHex(round.opponent)} size={36} />
+                  </div>
+                </div>
+                {round.your_points != null && round.opp_points != null ? (
+                  <p className="mono mt-2 text-center text-[11px] font-bold text-[var(--dim)]">
+                    Final points {fmtPoints(round.your_points)} – {fmtPoints(round.opp_points)} pts
+                  </p>
+                ) : round.state === "void" ? (
+                  <p className="mono mt-2 text-center text-[11px] font-bold text-[var(--dim)]">
+                    Voided and refunded — replay this round before Sunday midnight
+                  </p>
+                ) : null}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <p className={`${labelCls} mt-5`}>Seeded &amp; awaiting</p>
+      <div className={`${cardCls} divide-y divide-[var(--border)] px-3.5`}>
+        {state.awaiting.map((s) => (
+          <div key={s.seed} className="flex items-center gap-2.5 py-2.5">
+            <AvatarFace avatarId={botAvatarId(s.name)} ring={botRingHex(s.name)} size={32} />
+            <div className="min-w-0 flex-1">
+              <p className="font-display text-[13px] leading-tight font-extrabold break-words">
+                {s.name}
+                <BotTag />
+              </p>
+              <p className="mono text-[10px] leading-snug font-semibold break-words text-[var(--dim)]">
+                Seed #{s.seed} · {s.basis}
+              </p>
+            </div>
+            <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2 py-0.5 text-[10px] font-black text-[var(--dim)] uppercase">
+              Awaiting
+            </span>
+          </div>
+        ))}
+        <div className="flex items-center gap-2.5 py-2.5">
+          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[var(--surface2)] text-[var(--faint)]" aria-hidden>
+            <Icon name="lock" size={15} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="font-display text-[13px] leading-tight font-extrabold break-words text-[var(--dim)]">Open slot</p>
+            <p className="mono text-[10px] leading-snug font-semibold break-words text-[var(--dim)]">
+              Seed #8 · awaiting a rival
+            </p>
+          </div>
+          <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2 py-0.5 text-[10px] font-black text-[var(--dim)] uppercase">
+            Awaiting
+          </span>
+        </div>
+      </div>
+      <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+        Only your path is played. The awaiting rivals hold their seeds — no
+        bot-vs-bot scores or results are invented to fill the bracket.
+      </p>
+
+      {notice ? (
+        <p className="mt-4 rounded-2xl bg-[var(--surface2)] px-3.5 py-3 text-sm leading-relaxed font-semibold" role="status">
+          {notice}
+        </p>
+      ) : null}
+      {state.eligibility_note && state.phase === "open" && entry?.status !== "champion" ? (
+        <p className="mono mt-3 text-[11px] leading-relaxed font-semibold" style={{ color: "var(--gold)" }} role="status">
+          {state.eligibility_note}
+        </p>
+      ) : null}
+      {state.eligibility_note && state.phase === "countdown" ? (
+        <p className="mono mt-3 text-[11px] leading-relaxed font-semibold" style={{ color: "var(--gold)" }} role="status">
+          Heads-up for Friday: {state.eligibility_note}
+        </p>
+      ) : null}
+
+      {state.phase === "open" && !entry ? (
+        <button
+          type="button"
+          className="btn-lip mt-4 w-full disabled:opacity-40"
+          disabled={enterMut.isPending}
+          onClick={() => enterMut.mutate()}
+          aria-label={`Enter the Weekend Gauntlet — one entry this weekend, free to enter, 25 coins escrow when each round starts, quarter rule applies`}
+        >
+          {enterMut.isPending ? "Entering…" : "Enter the gauntlet"}
+        </button>
+      ) : null}
+      {state.phase === "open" && entry?.status === "active" && currentRound ? (
+        <button
+          type="button"
+          className="btn-lip mt-4 w-full disabled:opacity-40"
+          disabled={playMut.isPending}
+          onClick={() => playMut.mutate()}
+          aria-label={
+            currentRound.state === "live"
+              ? `Back into your live gauntlet ${currentRound.label.toLowerCase()} duel vs ${currentRound.opponent} (BOT)`
+              : `Play the gauntlet ${currentRound.label.toLowerCase()} vs ${currentRound.opponent} (BOT) — 25-coin stake, pot 50, secret pick first`
+          }
+        >
+          {playMut.isPending
+            ? "Opening the room…"
+            : currentRound.state === "live"
+              ? `Back into the ${currentRound.label.toLowerCase()}`
+              : `Play the ${currentRound.label.toLowerCase()} · 25 coins`}
+        </button>
+      ) : null}
+
+      {state.last_weekend ? (
+        <div className={`${cardCls} mt-4 p-3.5`}>
+          <p className="font-display text-[13px] font-extrabold">
+            Last weekend · {state.last_weekend.weekend_label}
+          </p>
+          <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">
+            {state.last_weekend.detail}
+          </p>
+        </div>
+      ) : null}
+      {state.trophies.length > 0 ? (
+        <>
+          <p className={`${labelCls} mt-5`}>Gauntlet Champion trophies</p>
+          <div className="flex flex-wrap gap-1.5">
+            {state.trophies.map((t) => (
+              <span
+                key={t.weekend_key}
+                className="mono inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-black"
+                style={{ background: "var(--gold)", color: "#171100" }}
+              >
+                <Trophy3D size={16} /> {t.weekend_label}
+              </span>
+            ))}
+          </div>
+        </>
+      ) : null}
+
+      <p className="mono mt-5 text-[11px] leading-relaxed text-[var(--dim)]">
+        House rules: one entry per weekend, rounds in order, any time Fri
+        12:00 AM – Sun 11:59 PM Detroit. Each round stakes exactly 25 coins
+        (quarter rule: 100 free to stake) against the bot's real stack — win
+        takes the 50 pot, lose and the run ends. A void round refunds and
+        replays. Unfinished at Sunday midnight, the run expires: a live duel
+        still settles for its pot, but no champion bonus — the final's bell
+        has to beat midnight.
+      </p>
+    </BottomSheet>
+  );
+}
+
+// ---------- Today in the League — Morning Briefing ----------
+// One Home row (directly under the bankroll hero — Home already
+// carries its doorway rows, so the briefing takes the top slot
+// instead of pushing the page longer) opening a sheet of swipeable
+// cards. Every figure is derived read-only from state the game
+// already loaded (getState / Daily Pick / quests / season /
+// gauntlet / Power Rankings / orders / alerts) plus real Coinbase
+// hourly candles + spot for the market and book marks. The
+// briefing itself calls NO settling action: it reuses the Daily
+// Pick state Home already fetched, so opening it can never settle
+// a pick, move a coin, or place anything. A card (or line) whose
+// fact is not true right now is absent, never zero-filled: no
+// title-defense line when no defense is due, no rival line when
+// you sit #1 (or unranked) in the Power Rankings. Each line taps
+// through to its existing sheet or tab — no duplicate UI.
+
+function fmtDetroitClockMs(ms: number): string {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Detroit",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(new Date(ms));
+}
+
+function fmtDetroitDayClockMs(ms: number): string {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Detroit",
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(new Date(ms));
+}
+
+// UTC epoch seconds of a Detroit wall-clock hour on a day key
+// (noon lock, closing midnight) — same iterative solve as
+// detroitMidnightSec, generalized to any hour so DST days land on
+// the real instant.
+function detroitWallSecClient(dayKey: string, hour: number): number {
+  const [y = 1970, m = 1, d = 1] = dayKey.split("-").map(Number);
+  const targetLocalAsUtc = Date.UTC(y, m - 1, d, hour, 0, 0);
+  let utc = targetLocalAsUtc;
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Detroit",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+  for (let i = 0; i < 3; i++) {
+    const parts = fmt.formatToParts(new Date(utc));
+    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? "0");
+    const localAsUtc = Date.UTC(
+      get("year"),
+      get("month") - 1,
+      get("day"),
+      get("hour") % 24,
+      get("minute"),
+      get("second"),
+    );
+    const next = targetLocalAsUtc - (localAsUtc - utc);
+    if (next === utc) break;
+    utc = next;
+  }
+  return Math.floor(utc / 1000);
+}
+
+type BriefingInputs = {
+  dailyPick: DailyPickState | null;
+  questState: QuestState | null;
+  seasonState: SeasonState | null;
+  gauntletState: GauntletState | null;
+  titles: Titles;
+};
+
+// The Home row headline: the nearest real deadline, then the
+// season day. Deadlines come only from loaded record state —
+// pick lock/settle, quest board end, gauntlet open/close, a belt
+// defense actually due, season end.
+function briefingHeadline(inputs: BriefingInputs, nowMs: number): string {
+  const { dailyPick, questState, seasonState, gauntletState, titles } = inputs;
+  const todayKey =
+    dailyPick?.today_key ?? seasonState?.today_key ?? detroitDayKeyClient(new Date(nowMs));
+  const candidates: Array<{ atMs: number; label: string; priority: number }> = [];
+  const belt = titles.belt;
+  if (belt.holder_is_you && belt.defense_due_at) {
+    const dueMs = new Date(belt.defense_due_at).getTime();
+    const deadlineMs = belt.defense_deadline_at
+      ? new Date(belt.defense_deadline_at).getTime()
+      : null;
+    candidates.push({
+      atMs: dueMs > nowMs ? dueMs : (deadlineMs ?? dueMs),
+      label:
+        dueMs > nowMs
+          ? `Belt defense due ${fmtDetroitDayClockMs(dueMs)}`
+          : `Belt defense due now${deadlineMs ? ` · play by ${fmtDetroitDayClockMs(deadlineMs)}` : ""}`,
+      priority: 0,
+    });
+  }
+  if (dailyPick?.can_pick) {
+    candidates.push({
+      atMs: detroitWallSecClient(todayKey, 12) * 1000,
+      label: "Daily Pick locks 12:00 PM",
+      priority: 1,
+    });
+  } else if (dailyPick?.today && !dailyPick.today.settled) {
+    candidates.push({
+      atMs: detroitWallSecClient(addDaysKeyClient(todayKey, 1), 0) * 1000,
+      label: "Daily Pick settles 12:00 AM",
+      priority: 1,
+    });
+  }
+  if (
+    questState &&
+    questState.quests.some((q) => !q.complete || (q.complete && !q.claimed))
+  ) {
+    candidates.push({
+      atMs: detroitWallSecClient(addDaysKeyClient(todayKey, 1), 0) * 1000,
+      label: "Quests end 12:00 AM",
+      priority: 2,
+    });
+  }
+  if (gauntletState) {
+    candidates.push({
+      atMs: new Date(
+        gauntletState.phase === "open" ? gauntletState.closes_at : gauntletState.opens_at,
+      ).getTime(),
+      label:
+        gauntletState.phase === "open"
+          ? `Gauntlet closes ${fmtDetroitDayClockMs(new Date(gauntletState.closes_at).getTime())}`
+          : `Gauntlet opens ${fmtDetroitDayClockMs(new Date(gauntletState.opens_at).getTime())}`,
+      priority: 3,
+    });
+  }
+  if (seasonState) {
+    candidates.push({
+      atMs:
+        detroitWallSecClient(addDaysKeyClient(seasonState.current.end_day, 1), 0) * 1000,
+      label: `Season ${seasonState.current.season} ends ${fmtDate(`${seasonState.current.end_day}T12:00:00`)}`,
+      priority: 4,
+    });
+  }
+  candidates.sort((a, b) => a.atMs - b.atMs || a.priority - b.priority);
+  const nearest = candidates[0]?.label ?? "Your day at a glance";
+  return seasonState
+    ? `${nearest} · Season day ${seasonState.current.day_number}/14`
+    : nearest;
+}
+
+type BriefingLine = {
+  label: string;
+  value: string;
+  detail?: string;
+  valueColor?: string;
+  onTap?: () => void;
+  tapLabel?: string;
+};
+
+type BriefingCard = {
+  key: string;
+  kicker: string;
+  title: string;
+  icon: IconName;
+  accent: string;
+  big?: string;
+  bigColor?: string;
+  bigSub?: string;
+  lines: BriefingLine[];
+  footerLabel: string;
+  onFooter: () => void;
+};
+
+function BriefingSheet({
+  data,
+  dailyPick,
+  questState,
+  seasonState,
+  gauntletState,
+  powerData,
+  ordersCount,
+  priceAlertsCount,
+  indicatorAlertsCount,
+  hasBracket,
+  onClose,
+  onOpenTrade,
+  onOpenDailyPick,
+  onOpenQuests,
+  onOpenStreak,
+  onOpenSeason,
+  onOpenGauntlet,
+  onOpenPower,
+  onOpenBattle,
+}: {
+  data: State;
+  dailyPick: DailyPickState | null;
+  questState: QuestState | null;
+  seasonState: SeasonState | null;
+  gauntletState: GauntletState | null;
+  powerData: PowerRankings | null;
+  ordersCount: number;
+  priceAlertsCount: number;
+  indicatorAlertsCount: number;
+  hasBracket: boolean;
+  onClose: () => void;
+  onOpenTrade: () => void;
+  onOpenDailyPick: () => void;
+  onOpenQuests: () => void;
+  onOpenStreak: () => void;
+  onOpenSeason: () => void;
+  onOpenGauntlet: () => void;
+  onOpenPower: () => void;
+  onOpenBattle: () => void;
+}) {
+  const reduced = usePrefersReducedMotion();
+  // 1s tick, same as the gauntlet bracket: the countdown carries
+  // seconds, so it must never sit stale between renders.
+  const nowMs = useNowTick(true, 1000);
+  // Real Coinbase hourly candles (300h so EMA/VWAP/POC warm up on
+  // the same engines the Trade chart runs) + live spot for the
+  // "now" price and the book mark. Both reads are read-only.
+  const candlesQ = useCandles("24H", 300);
+  const spotQ = useQuery({
+    queryKey: ["btcSpot"],
+    queryFn: () => api.getBtcSpot({}),
+    refetchInterval: 10000,
+    retry: 2,
+  });
+  const spot = spotQ.data?.ok ? spotQ.data.price : null;
+
+  const todayKey =
+    dailyPick?.today_key ?? seasonState?.today_key ?? detroitDayKeyClient(new Date(nowMs));
+  const cards: BriefingCard[] = [];
+
+  // (1) BTC overnight — Detroit midnight to now, real candles.
+  {
+    const candles: Candle[] = candlesQ.data?.ok
+      ? [...candlesQ.data.candles].sort((a, b) => a.t - b.t)
+      : [];
+    const midnightSec = detroitMidnightSec(todayKey);
+    const midnightCandle = candles.find((c) => c.t === midnightSec);
+    const latest = candles[candles.length - 1];
+    const nowPrice = spot ?? latest?.close ?? null;
+    const lines: BriefingLine[] = [];
+    let big: string | undefined;
+    let bigColor: string | undefined;
+    let bigSub: string | undefined;
+    if (candlesQ.isPending) {
+      bigSub = "Loading real Coinbase hourly candles…";
+    } else if (!midnightCandle || nowPrice == null) {
+      bigSub =
+        "Coinbase candles unavailable right now — no overnight number is shown rather than a guessed one.";
+    } else {
+      const open = midnightCandle.open;
+      const move = nowPrice - open;
+      const pct = open > 0 ? (move / open) * 100 : 0;
+      big = `${move >= 0 ? "+" : "−"}$${fmtPrice(Math.abs(move))} (${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(2)}%)`;
+      bigColor = move >= 0 ? "var(--gain)" : "var(--loss)";
+      bigSub = `Midnight Detroit $${fmtPrice(open)} → now $${fmtPrice(nowPrice)}${spot != null ? " (Coinbase spot)" : " (latest hourly close)"} · ${fmtDetroitClockMs(nowMs)} ET. That move can still reverse before midnight.`;
+      const settings = data.profile?.indicator_settings ?? DEFAULT_INDICATOR_SETTINGS;
+      const levels: Array<{ label: string; price: number }> = [];
+      const vwap = computeVwap(candles, "day", new Date(nowMs));
+      if (vwap) levels.push({ label: "VWAP·Day (midnight Detroit anchor)", price: vwap.current });
+      const profile = computeVolumeProfile(candles, 24, nowMs);
+      if (profile) levels.push({ label: "POC · 24h volume profile", price: profile.poc.mid });
+      const ema = lastNum(emaSeries(candles.map((c) => c.close), settings.emaPeriod));
+      if (ema != null) levels.push({ label: `EMA(${settings.emaPeriod}) · hourly`, price: ema });
+      const nearest = levels
+        .map((l) => ({ ...l, diff: nowPrice - l.price }))
+        .sort((a, b) => Math.abs(a.diff) - Math.abs(b.diff))[0];
+      if (nearest) {
+        lines.push({
+          label: "Nearest key level",
+          value: `${nearest.label} · $${fmtPrice(nearest.price)}`,
+          detail: `Price sits ${nearest.diff >= 0 ? "above" : "below"} it by $${fmtPrice(Math.abs(nearest.diff))} (${Math.abs((nearest.diff / nearest.price) * 100).toFixed(2)}%).`,
+          onTap: onOpenTrade,
+          tapLabel: "Open the Trade chart",
+        });
+        for (const l of levels) {
+          if (l.label === nearest.label) continue;
+          lines.push({ label: l.label, value: `$${fmtPrice(l.price)}` });
+        }
+      }
+    }
+    cards.push({
+      key: "market",
+      kicker: "BTC overnight",
+      title: "Since midnight Detroit",
+      icon: "bitcoin",
+      accent: "var(--accent)",
+      big,
+      bigColor,
+      bigSub,
+      lines,
+      footerLabel: "Open Trade chart",
+      onFooter: onOpenTrade,
+    });
+  }
+
+  // (2) Due today — pick lock, quests, streak (real Detroit times).
+  if (dailyPick || questState) {
+    const lines: BriefingLine[] = [];
+    if (dailyPick) {
+      const t = dailyPick.today;
+      lines.push({
+        label: "Daily Pick",
+        value: t?.settled
+          ? t.correct
+            ? `Called ${t.pick.toUpperCase()} — won ${t.reward} coins`
+            : `Called ${t.pick.toUpperCase()} — missed, nothing lost`
+          : t
+            ? dailyPick.detroit_hour < 12
+              ? `${t.pick.toUpperCase()} picked · locks 12:00 PM Detroit`
+              : `${t.pick.toUpperCase()} locked · settles 12:00 AM Detroit`
+            : dailyPick.can_pick
+              ? "Not picked yet · locks 12:00 PM Detroit today"
+              : "Window closed at 12:00 PM · next pick opens 12:00 AM Detroit",
+        detail:
+          t && !t.settled
+            ? "Settles against the midnight-to-midnight Detroit close."
+            : dailyPick.can_pick
+              ? "Free call, up or down by midnight — 10 coins if right."
+              : undefined,
+        valueColor: dailyPick.can_pick ? "var(--gold)" : undefined,
+        onTap: onOpenDailyPick,
+        tapLabel: "Open the Daily Pick",
+      });
+    }
+    if (questState) {
+      const done = questState.quests.filter((q) => q.complete).length;
+      const claimable = questState.quests.filter((q) => q.complete && !q.claimed);
+      const remaining = questState.quests.filter((q) => !q.complete);
+      lines.push({
+        label: "Daily quests",
+        value: `${done} of ${questState.quests.length} done · ${remaining.length} left today`,
+        detail:
+          claimable.length > 0
+            ? `${claimable.reduce((s, q) => s + q.reward, 0)} coins ready to claim. Today's board ends 12:00 AM Detroit.`
+            : remaining.length > 0
+              ? `${remaining.map((q) => `${q.title} (${Math.min(q.progress, q.target)}/${q.target})`).join(" · ")}. Board ends 12:00 AM Detroit.`
+              : "All of today's quests are done and claimed.",
+        valueColor: claimable.length > 0 ? "var(--gold)" : undefined,
+        onTap: onOpenQuests,
+        tapLabel: "Open daily quests",
+      });
+      const streak = questState.streak;
+      lines.push({
+        label: "Play streak",
+        value: streak.at_risk
+          ? `${streak.days}-day streak at risk`
+          : streak.days > 0
+            ? `${streak.days}-day streak${streak.played_today ? " · played today" : " · not played yet today"}`
+            : "No streak yet",
+        detail: streak.at_risk
+          ? "A trade or duel today, before 12:00 AM Detroit, keeps it alive."
+          : streak.days === 0
+            ? "A trade or duel today starts one."
+            : streak.played_today
+              ? "Today already counts toward the streak."
+              : "A trade or duel today keeps it going.",
+        valueColor: streak.at_risk ? "var(--red)" : undefined,
+        onTap: onOpenStreak,
+        tapLabel: "Open the streak calendar",
+      });
+    }
+    cards.push({
+      key: "due",
+      kicker: "Due today",
+      title: "Before the day ends",
+      icon: "clock",
+      accent: "var(--gold)",
+      lines,
+      footerLabel: dailyPick?.can_pick ? "Open the Daily Pick" : "Open daily quests",
+      onFooter: dailyPick?.can_pick ? onOpenDailyPick : onOpenQuests,
+    });
+  }
+
+  // (3) Season — day, points, next milestone gap.
+  if (seasonState) {
+    const cur = seasonState.current;
+    const claimable = cur.milestones.filter((m) => m.state === "claimable");
+    const next = cur.milestones.find((m) => m.state === "locked");
+    const lines: BriefingLine[] = [
+      {
+        label: "Time left",
+        value: `${cur.days_left} day${cur.days_left === 1 ? "" : "s"} left`,
+        detail: `Season ends at midnight Detroit after ${fmtDate(`${cur.end_day}T12:00:00`)}.`,
+        onTap: onOpenSeason,
+        tapLabel: "Open the season track",
+      },
+    ];
+    if (claimable.length > 0) {
+      lines.push({
+        label: "Ready to claim",
+        value: claimable.map((m) => m.name).join(" · "),
+        detail: "Claim in the season sheet — nothing pays itself.",
+        valueColor: "var(--gold)",
+        onTap: onOpenSeason,
+        tapLabel: "Open the season track to claim",
+      });
+    }
+    lines.push(
+      next
+        ? {
+            label: "Next milestone",
+            value: `${next.name} · ${next.points_to_go} pts to go`,
+            detail: `${next.threshold} Season Points${next.flair_label ? ` earns the ${next.flair_label} flair` : ` pays ${next.coins} coins`}. You have ${cur.points}.`,
+            onTap: onOpenSeason,
+            tapLabel: "Open the season track",
+          }
+        : {
+            label: "Next milestone",
+            value: "Track complete",
+            detail: "Every milestone on this season's track is reached.",
+            onTap: onOpenSeason,
+            tapLabel: "Open the season track",
+          },
+    );
+    cards.push({
+      key: "season",
+      kicker: "Season",
+      title: `Day ${cur.day_number} of 14`,
+      icon: "trophy",
+      accent: "var(--gold)",
+      big: `${cur.points} pts`,
+      bigSub: `Season ${cur.season} free track`,
+      lines,
+      footerLabel: "Open season track",
+      onFooter: onOpenSeason,
+    });
+  }
+
+  // (4) Battle — gauntlet, title defense if due, rival to beat.
+  {
+    const lines: BriefingLine[] = [];
+    if (gauntletState) {
+      const g = gauntletState;
+      let value: string;
+      let detail: string;
+      if (g.phase === "countdown") {
+        value = `Opens Fri 12:00 AM Detroit · in ${fmtGauntletCountdown(new Date(g.opens_at).getTime() - nowMs)}`;
+        detail = `${g.weekend_label} · one entry, 25 coins a round, quarterfinal to final.`;
+      } else if (!g.entry) {
+        value = `Live now · enter before Sunday midnight · closes in ${fmtGauntletCountdown(new Date(g.closes_at).getTime() - nowMs)}`;
+        detail = `${g.weekend_label} · 25 coins a round, pot 50, +50 champion bonus.`;
+      } else if (g.entry.status === "champion") {
+        value = `Gauntlet Champion · ${g.weekend_label}`;
+        detail = `+${g.entry.bonus_coins} bonus paid. The next gauntlet opens Friday.`;
+      } else if (g.entry.status === "eliminated" || g.entry.status === "expired") {
+        value = `Run ${g.entry.status} · ${g.weekend_label}`;
+        detail = "One entry per weekend — the next gauntlet opens Friday.";
+      } else {
+        const round = g.path[Math.min(g.entry.current_round, 2)];
+        const roundsLeft = 3 - Math.min(g.entry.current_round, 3);
+        value = round
+          ? `${round.label} vs ${round.opponent} (BOT) · ${roundsLeft} round${roundsLeft === 1 ? "" : "s"} left`
+          : `Live now · ${roundsLeft} rounds left`;
+        detail = `Closes in ${fmtGauntletCountdown(new Date(g.closes_at).getTime() - nowMs)} · Sunday midnight Detroit.`;
+      }
+      lines.push({
+        label: "Weekend Gauntlet",
+        value,
+        detail,
+        onTap: onOpenGauntlet,
+        tapLabel: "Open the Weekend Gauntlet bracket",
+      });
+    }
+    const belt = data.titles.belt;
+    if (belt.holder_is_you && belt.defense_due_at) {
+      const dueMs = new Date(belt.defense_due_at).getTime();
+      lines.push({
+        label: "Champion Belt defense",
+        value:
+          dueMs > nowMs
+            ? `Due ${fmtDetroitDayClockMs(dueMs)}${belt.challenger_name ? ` vs ${belt.challenger_name} (BOT)` : ""}`
+            : `Due now${belt.challenger_name ? ` vs ${belt.challenger_name} (BOT)` : ""}`,
+        detail: belt.defense_deadline_at
+          ? `Play by ${fmtDetroitDayClockMs(new Date(belt.defense_deadline_at).getTime())} Detroit or the belt returns to the house.`
+          : "The defense fight lives on the Battle tab.",
+        valueColor: "var(--gold)",
+        onTap: onOpenBattle,
+        tapLabel: "Open Battle for the title defense",
+      });
+    }
+    const youRow = powerData?.rows.find((r) => r.you);
+    const rival =
+      youRow?.power_rank != null && youRow.power_rank > 1
+        ? powerData?.rows.find((r) => r.power_rank === youRow.power_rank! - 1)
+        : undefined;
+    if (rival && youRow?.power_rank != null) {
+      const gap = (rival.power_points ?? 0) - (youRow.power_points ?? 0);
+      lines.push({
+        label: "Rival to beat",
+        value: `#${rival.power_rank} ${rival.name} (BOT) · ${rival.power_points ?? "—"} power pts`,
+        detail:
+          gap > 0
+            ? `You sit #${youRow.power_rank} at ${youRow.power_points ?? "—"} pts — ${gap} pt${gap === 1 ? "" : "s"} behind.`
+            : `You sit #${youRow.power_rank} at ${youRow.power_points ?? "—"} pts — level on points, behind on the tiebreak.`,
+        onTap: onOpenPower,
+        tapLabel: "Open Power Rankings",
+      });
+    }
+    if (lines.length > 0) {
+      cards.push({
+        key: "battle",
+        kicker: "Battle",
+        title: "In the arena",
+        icon: "swords",
+        accent: "#b79cff",
+        lines,
+        footerLabel: gauntletState ? "Open gauntlet bracket" : "Open Power Rankings",
+        onFooter: gauntletState ? onOpenGauntlet : onOpenPower,
+      });
+    }
+  }
+
+  // (5) Your book — free coins, BTC marked at live spot, open
+  // orders/alerts. Coin-only: the mark is qty × live BTC price,
+  // counted in coins like the bankroll hero.
+  {
+    const position = data.positions.find((p) => p.symbol.toUpperCase() === "BTC");
+    const qty = position?.qty ?? 0;
+    const lines: BriefingLine[] = [];
+    if (position && qty > 0) {
+      lines.push({
+        label: "Open BTC position",
+        value: `${qty.toFixed(8)} BTC`,
+        detail:
+          spot != null
+            ? `Marked ≈ ${Math.round(qty * spot).toLocaleString()} coins at live $${fmtPrice(spot)} · ${Math.round(qty * position.avg_cost).toLocaleString()} coins in.`
+            : "Live mark unavailable right now — quantity is from your record.",
+        onTap: onOpenTrade,
+        tapLabel: "Open Trade to see your position",
+      });
+    } else {
+      lines.push({
+        label: "Open BTC position",
+        value: "No BTC position",
+        detail: "Spend coins in Trade to open one.",
+        onTap: onOpenTrade,
+        tapLabel: "Open Trade",
+      });
+    }
+    const alertsTotal = priceAlertsCount + indicatorAlertsCount;
+    lines.push({
+      label: "Open orders & alerts",
+      value: `${ordersCount} limit order${ordersCount === 1 ? "" : "s"} · ${alertsTotal} alert${alertsTotal === 1 ? "" : "s"}`,
+      detail:
+        alertsTotal > 0
+          ? `${priceAlertsCount} price · ${indicatorAlertsCount} indicator. They watch the live Coinbase price.`
+          : ordersCount > 0
+            ? "Limit orders watch the live Coinbase price."
+            : "Nothing resting on the chart right now.",
+      onTap: onOpenTrade,
+      tapLabel: "Open Trade to see orders and alerts",
+    });
+    if (hasBracket) {
+      lines.push({
+        label: "Bracket",
+        value: "Take-profit / stop-loss active",
+        detail: "Guarding your open BTC position on the Trade chart.",
+        onTap: onOpenTrade,
+        tapLabel: "Open Trade to see the bracket",
+      });
+    }
+    cards.push({
+      key: "book",
+      kicker: "Your book",
+      title: "Coins & position",
+      icon: "wallet",
+      accent: "var(--accent)",
+      big: `${data.wallet.balance.toLocaleString()} coins`,
+      bigSub: "Free coins in your wallet",
+      lines,
+      footerLabel: "Open Trade",
+      onFooter: onOpenTrade,
+    });
+  }
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [index, setIndex] = useState(0);
+  const goToCard = (i: number) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const card = el.children[0] as HTMLElement | undefined;
+    const step = card ? card.offsetWidth + 12 : el.clientWidth;
+    el.scrollTo({ left: i * step, behavior: reduced ? "auto" : "smooth" });
+    setIndex(i);
+  };
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const card = el.children[0] as HTMLElement | undefined;
+    const step = card ? card.offsetWidth + 12 : el.clientWidth;
+    if (step > 0) setIndex(clamp(Math.round(el.scrollLeft / step), 0, cards.length - 1));
+  };
+
+  return (
+    <BottomSheet
+      label="Today in the League briefing"
+      title="Today in the League"
+      subtitle={`${fmtDetroitDayClockMs(nowMs)} Detroit · swipe through your day — every card taps into its own sheet or tab.`}
+      onClose={onClose}
+    >
+      <div
+        ref={scrollRef}
+        onScroll={onScroll}
+        className="briefing-scroll -mx-5 mt-4 flex snap-x snap-mandatory gap-3 overflow-x-auto px-5 pb-1"
+        aria-label={`Briefing cards, ${cards.length} cards. Swipe sideways or use the previous and next buttons.`}
+      >
+        {cards.map((card, i) => (
+          <article
+            key={card.key}
+            aria-label={`Briefing card ${i + 1} of ${cards.length}: ${card.kicker} — ${card.title}`}
+            className="purple-card flex w-[84%] shrink-0 snap-center flex-col rounded-[var(--radius)] p-4"
+          >
+            <div className="flex items-center gap-2">
+              <span
+                className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-[var(--surface2)]"
+                aria-hidden
+              >
+                <Icon name={card.icon} size={19} className="text-[var(--gold)]" />
+              </span>
+              <div className="min-w-0">
+                <p
+                  className="mono text-[10px] font-black tracking-[0.18em] uppercase"
+                  style={{ color: card.accent }}
+                >
+                  {card.kicker}
+                </p>
+                <h3 className="font-display text-[17px] leading-tight font-black break-words">
+                  {card.title}
+                </h3>
+              </div>
+              <span className="mono ml-auto shrink-0 rounded-full bg-[var(--surface3)] px-2 py-0.5 text-[10px] font-bold text-[var(--dim)]">
+                {i + 1}/{cards.length}
+              </span>
+            </div>
+            {card.big ? (
+              <p
+                className="score-number font-display mt-3 text-[30px] leading-none break-words"
+                style={{ color: card.bigColor ?? "#ffffff" }}
+              >
+                {card.big}
+              </p>
+            ) : null}
+            {card.bigSub ? (
+              <p className="mono mt-1.5 text-[12px] leading-relaxed font-semibold text-[#d8cff7]">
+                {card.bigSub}
+              </p>
+            ) : null}
+            <div className="mt-2 mb-3">
+              {card.lines.map((line) => {
+                const inner = (
+                  <>
+                    <span className="mono block text-[10px] font-black tracking-[0.14em] text-[var(--dim)] uppercase">
+                      {line.label}
+                    </span>
+                    <span
+                      className="mt-0.5 block text-[14px] leading-snug font-extrabold break-words"
+                      style={line.valueColor ? { color: line.valueColor } : undefined}
+                    >
+                      {line.value}
+                    </span>
+                    {line.detail ? (
+                      <span className="mono mt-0.5 block text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+                        {line.detail}
+                      </span>
+                    ) : null}
+                  </>
+                );
+                return line.onTap ? (
+                  <button
+                    key={line.label}
+                    type="button"
+                    onClick={line.onTap}
+                    aria-label={`${line.label}: ${line.value}. ${line.tapLabel ?? "Open"}.`}
+                    className="block w-full border-t border-[var(--border)] py-2.5 text-left"
+                  >
+                    {inner}
+                  </button>
+                ) : (
+                  <div key={line.label} className="border-t border-[var(--border)] py-2.5">
+                    {inner}
+                  </div>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={card.onFooter}
+              aria-label={`${card.footerLabel} — from the ${card.kicker} briefing card`}
+              className="mono mt-auto flex w-full items-center justify-center gap-1 rounded-full bg-[var(--accent)] px-4 py-2.5 text-[13px] font-black text-[var(--accent-ink)]"
+            >
+              {card.footerLabel}
+              <Icon name="chevron" size={15} strokeWidth={2.6} />
+            </button>
+          </article>
+        ))}
+      </div>
+      <div className="mt-3 flex items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={() => goToCard(Math.max(0, index - 1))}
+          disabled={index === 0}
+          aria-label="Previous briefing card"
+          className="mono rounded-full bg-[var(--surface3)] px-3.5 py-2 text-[12px] font-black text-[var(--text)] disabled:opacity-35"
+        >
+          ← Prev
+        </button>
+        <div className="flex items-center gap-1.5">
+          {cards.map((card, i) => (
+            <button
+              key={card.key}
+              type="button"
+              onClick={() => goToCard(i)}
+              aria-label={`Go to briefing card ${i + 1}: ${card.kicker}`}
+              aria-current={i === index ? "true" : undefined}
+              className="grid h-6 w-6 place-items-center rounded-full"
+            >
+              <span
+                aria-hidden
+                className="block h-2 rounded-full transition-all"
+                style={{
+                  width: i === index ? 18 : 8,
+                  background: i === index ? "var(--accent)" : "var(--surface3)",
+                }}
+              />
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          onClick={() => goToCard(Math.min(cards.length - 1, index + 1))}
+          disabled={index >= cards.length - 1}
+          aria-label="Next briefing card"
+          className="mono rounded-full bg-[var(--surface3)] px-3.5 py-2 text-[12px] font-black text-[var(--text)] disabled:opacity-35"
+        >
+          Next →
+        </button>
+      </div>
+      <p className="mono mt-3 text-[11px] leading-relaxed text-[var(--dim)]">
+        Facts only, from your real record and live Coinbase BTC/USD — nothing
+        here moves coins or places anything. A card with nothing true to say
+        today simply isn't dealt.
+      </p>
+    </BottomSheet>
+  );
+}
+
+// LEAGUE (Board 7): Richest Crown showcase on top, Champion Belt
+// strip second. Standings below sort by the same real stacks.
+function LeagueTitles({
+  titles,
+  youAvatarId,
+  youRing,
+  onBelt,
+  onCrownHolder,
+}: {
+  titles: Titles;
+  youAvatarId: string;
+  youRing: string;
+  onBelt: () => void;
+  onCrownHolder: () => void;
+}) {
+  const { belt, crown } = titles;
+  return (
+    <>
+      <button
+        type="button"
+        onClick={onCrownHolder}
+        aria-label={`Richest Crown: ${crown.holder_is_you ? "you hold it" : `${crown.holder_name} (BOT) holds it`} at ${crown.holder_stack.toLocaleString()} coins — biggest real stack, ${(crown.holder_stack + 1).toLocaleString()} takes it.${crown.holder_is_you ? "" : ` Your stack ${crown.player_stack.toLocaleString()}, ${crown.coins_to_crown.toLocaleString()} to the crown.`} ${crown.holder_is_you ? "Opens your player card." : `Opens the scouting report for ${crown.holder_name}.`}`}
+        className="mt-4 block w-full rounded-[var(--radius)] p-5 text-center"
+        style={{
+          background: "linear-gradient(180deg, rgba(255,201,60,0.14), #11151f)",
+          boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.55)",
+        }}
+      >
+        <span className="flex justify-center">
+          <RichestCrown3D size={96} />
+        </span>
+        <span className="mono mt-1 block text-[11px] font-bold tracking-[0.18em] uppercase" style={{ color: "var(--gold)" }}>
+          Richest Crown
+        </span>
+        <span className="mt-3 flex justify-center">
+          {crown.holder_is_you ? (
+            <AvatarFace avatarId={youAvatarId} ring={youRing} size={72} gold />
+          ) : (
+            <AvatarFace avatarId={botAvatarId(crown.holder_name)} ring={botRingHex(crown.holder_name)} size={72} gold />
+          )}
+        </span>
+        <span className="font-display mt-2 block text-[22px] leading-tight font-black break-words">
+          {crown.holder_is_you ? "You" : crown.holder_name}
+          {crown.holder_is_bot ? <BotTag /> : null}
+        </span>
+        <span className="mono font-display mt-1 flex items-baseline justify-center gap-1.5 text-[30px] leading-none font-black" style={{ color: "var(--gold)" }}>
+          <Coin size={24} />
+          {crown.holder_stack.toLocaleString()}
+          <Unit>coins</Unit>
+        </span>
+        <span className="mono mt-1.5 block text-xs font-semibold text-[var(--dim)]">
+          Biggest real stack · {(crown.holder_stack + 1).toLocaleString()} takes it
+          {crown.holder_is_you ? "" : ` · you ${crown.player_stack.toLocaleString()} · ${crown.coins_to_crown.toLocaleString()} to go`}
+        </span>
+      </button>
+      <button
+        type="button"
+        onClick={onBelt}
+        aria-label={`Champion Belt: ${belt.holder_is_you ? "you hold it" : `${belt.holder_name} (BOT) holds it`}, ${belt.defenses} defenses. ${shotNextStep(titles)}. Opens the Battle title path.`}
+        className="mt-3 flex w-full items-center gap-3 rounded-[var(--radius)] p-4 text-left"
+        style={{
+          background: "linear-gradient(160deg, #241a05 0%, #11151f 55%)",
+          boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.4)",
+        }}
+      >
+        <Belt3D size={64} />
+        <span className="min-w-0 flex-1">
+          <span className="font-display block font-extrabold break-words">
+            Champion Belt — {belt.holder_is_you ? "You" : belt.holder_name}
+            {belt.holder_is_bot ? <BotTag /> : null}
+          </span>
+          <span className="mono mt-0.5 block text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+            {belt.holder_is_you ? "Champion" : "House Champion"} · {belt.defenses} defense{belt.defenses === 1 ? "" : "s"}
+            {belt.holder_is_you ? ` · ${shotNextStep(titles)}` : ` · shot ${titles.shot.qualified ? "earned" : `${titles.shot.progress}/3`}`}
+          </span>
+        </span>
+        <span className="mono shrink-0 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-[11px] font-bold" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
+          Challenge path
+        </span>
+      </button>
+    </>
+  );
+}
+
+// PROFILE (Board 8): Titles section under the fighter card — both
+// holders with BOT tags, player's exact distance / shot. Rows land
+// on Battle (belt) and League (crown).
+function ProfileTitles({
+  titles,
+  onBelt,
+  onCrown,
+  onHistory,
+}: {
+  titles: Titles;
+  onBelt: () => void;
+  onCrown: () => void;
+  onHistory: () => void;
+}) {
+  const { belt, crown } = titles;
+  return (
+    <section className="mt-5">
+      <SectionTitle right="earned, never bought · tap a title for its path">Titles</SectionTitle>
+      <div className="space-y-2.5">
+        <button
+          type="button"
+          onClick={onBelt}
+          aria-label={`Champion Belt: ${belt.holder_is_you ? `you hold it, ${belt.defenses} defenses` : `held by ${belt.holder_name} (BOT), your shot ${titles.shot.qualified ? "earned" : `${titles.shot.progress} of 3`}`}. Opens the Battle title path.`}
+          className={`${cardCls} flex w-full items-center gap-3 p-4 text-left`}
+        >
+          <Belt3D size={64} />
+          <span className="min-w-0 flex-1">
+            <span className="font-display block font-extrabold">Champion Belt</span>
+            <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+              {belt.holder_is_you
+                ? `You hold it · ${belt.defenses} defense${belt.defenses === 1 ? "" : "s"} · ${shotNextStep(titles)}`
+                : `Held by ${belt.holder_name} (BOT) · ${belt.defenses} defenses · your shot ${titles.shot.qualified ? "earned" : `${titles.shot.progress}/3`}`}
+            </span>
+          </span>
+          <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+        </button>
+        <button
+          type="button"
+          onClick={onCrown}
+          aria-label={`Richest Crown: ${crown.holder_is_you ? `you hold it at ${crown.holder_stack.toLocaleString()} coins` : `held by ${crown.holder_name} (BOT) at ${crown.holder_stack.toLocaleString()} coins, you need ${crown.coins_to_crown.toLocaleString()} more`}. Opens the League showcase.`}
+          className={`${cardCls} flex w-full items-center gap-3 p-4 text-left`}
+        >
+          <RichestCrown3D size={56} />
+          <span className="min-w-0 flex-1">
+            <span className="font-display block font-extrabold">Richest Crown</span>
+            <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+              {crown.holder_is_you
+                ? `You hold it · stack ${crown.player_stack.toLocaleString()} coins · biggest real stack`
+                : `Held by ${crown.holder_name} (BOT) · ${crown.holder_stack.toLocaleString()} coins · you need ${crown.coins_to_crown.toLocaleString()} more`}
+            </span>
+          </span>
+          <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+        </button>
+        <button
+          type="button"
+          onClick={onHistory}
+          aria-label={`Title history — ${titles.history.filter((h) => h.event !== "opened").length} title events on the permanent record. Opens the full belt and crown history.`}
+          className={`${cardCls} flex w-full items-center gap-3 p-4 text-left`}
+        >
+          <span className="flex shrink-0 items-center" aria-hidden>
+            <Belt3D size={52} />
+            <span className="-ml-2"><RichestCrown3D size={40} /></span>
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="font-display block font-extrabold">Title history</span>
+            <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+              {titles.history.some((h) => h.event !== "opened")
+                ? `${titles.history.filter((h) => h.event !== "opened").length} title event${titles.history.filter((h) => h.event !== "opened").length === 1 ? "" : "s"} · won, defended, lost — permanent`
+                : "No title has changed hands yet · opening record inside"}
+            </span>
+          </span>
+          <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+        </button>
+      </div>
+    </section>
+  );
+}
+
+
+// ---------- title ceremonies + history (Massive Upgrade Phase 4) ----------
+// Ceremonies fire exactly once per real title event, derived from
+// the permanent title_history ledger (getState.titles.history).
+// The App owns the queue + the seen-marker; this block owns the
+// derivation and the overlay. Motion specs are in theme.css
+// (.ceremony-*): NEW CHAMPION 2.6s, STILL CHAMPION 1.4s, belt lost
+// 900ms fade, crown 32px spring drop (300/22, below). Tap skips to
+// the resting frame; reduced motion = fades. Copy is plain words
+// with the belt/crown objects — no trophy/crown emoji anywhere.
+type TitleHistoryRow = Titles["history"][number];
+type CeremonyKind =
+  | "new_champion"
+  | "still_champion"
+  | "belt_lost"
+  | "shot_lost"
+  | "belt_returned"
+  | "crown_won"
+  | "crown_lost";
+type TitleCeremony = {
+  historyId: number;
+  kind: CeremonyKind;
+  opponent: string | null;
+  score: string | null;
+  amountFrom: number | null;
+  amountTo: number | null;
+  defenses: number;
+  challenger: string | null;
+  defenseDueAt: string | null;
+  defenseDeadlineAt: string | null;
+  xp: number;
+  detail: string;
+};
+
+// Which ledger rows earn a ceremony. Opening rows and bot-to-bot
+// crown moves never do; a bot defending against the player is the
+// respectful shot-lost variant, the player defending is STILL
+// CHAMPION.
+function ceremonyKindOf(h: TitleHistoryRow): CeremonyKind | null {
+  if (h.title === "belt") {
+    if (h.event === "won" && h.to_kind === "you") return "new_champion";
+    if (h.event === "defended" && h.to_kind === "you") return "still_champion";
+    if (h.event === "lost" && h.from_kind === "you") return "belt_lost";
+    if (h.event === "defended" && h.to_kind === "bot") return "shot_lost";
+    if (h.event === "returned_to_house" && h.from_kind === "you") return "belt_returned";
+    return null;
+  }
+  if (h.title === "crown" && h.event === "transferred") {
+    if (h.to_kind === "you") return "crown_won";
+    if (h.from_kind === "you") return "crown_lost";
+  }
+  return null;
+}
+
+// XP the title series actually paid: 25 per game won (the server's
+// derived-XP rule) plus any Nemesis bonus stamped on those games.
+// Read from the duel record at detection time; 0 when the series
+// has aged out of the loaded record (the chip then simply omits).
+function titleSeriesXp(duels: State["duels"], opponent: string | null): number {
+  if (!opponent) return 0;
+  const games = duels
+    .filter((d) => d.kind === "title" && d.opponent === opponent && d.series_id != null)
+    .sort((a, b) => b.id - a.id);
+  const latest = games[0];
+  if (!latest) return 0;
+  const series = games.filter((g) => g.series_id === latest.series_id && g.status === "completed");
+  const wins = series.filter((g) => g.winner === "you").length;
+  return wins * 25 + series.reduce((s, g) => s + (g.xp_bonus ?? 0), 0);
+}
+
+function ceremonyFromHistory(
+  h: TitleHistoryRow,
+  titles: Titles,
+  duels: State["duels"],
+): TitleCeremony | null {
+  const kind = ceremonyKindOf(h);
+  if (!kind) return null;
+  // Defense count for STILL CHAMPION: the ledger detail stamps
+  // "defense #N"; fall back to the current count.
+  const stamped = /defense #(\d+)/.exec(h.detail);
+  return {
+    historyId: h.id,
+    kind,
+    opponent: h.opponent,
+    score: h.score,
+    amountFrom: h.amount_from,
+    amountTo: h.amount_to,
+    defenses:
+      kind === "new_champion"
+        ? 0
+        : stamped
+          ? Number(stamped[1])
+          : titles.belt.defenses,
+    challenger: titles.belt.challenger_name,
+    defenseDueAt: titles.belt.defense_due_at,
+    defenseDeadlineAt: titles.belt.defense_deadline_at,
+    xp: kind === "new_champion" || kind === "still_champion" ? titleSeriesXp(duels, h.opponent) : 0,
+    detail: h.detail,
+  };
+}
+
+// Defense count rolls from the previous number to the new one
+// (STILL CHAMPION). Reduced motion shows the final number at once.
+function DefenseRoll({ defenses }: { defenses: number }) {
+  const reduced = usePrefersReducedMotion();
+  const [shown, setShown] = useState(reduced ? defenses : Math.max(0, defenses - 1));
+  useEffect(() => {
+    if (reduced || defenses <= 0) {
+      setShown(defenses);
+      return;
+    }
+    let raf = 0;
+    let start: number | null = null;
+    const from = defenses - 1;
+    const tick = (now: number) => {
+      if (start == null) start = now;
+      const t = Math.min(1, Math.max(0, (now - start - 350) / 650));
+      const eased = 1 - Math.pow(1 - t, 3);
+      setShown(Math.round(from + (defenses - from) * eased));
+      if (t < 1) raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [defenses, reduced]);
+  return <>{shown}</>;
+}
+
+function CeremonyChip({ children, gold = false }: { children: ReactNode; gold?: boolean }) {
+  return (
+    <span
+      className="mono rounded-full px-3 py-1.5 text-[12px] font-black whitespace-nowrap"
+      style={
+        gold
+          ? { background: "var(--gold)", color: "#171100" }
+          : { background: "var(--surface2)", color: "var(--text)", boxShadow: "inset 0 0 0 1px var(--border-strong)" }
+      }
+    >
+      {children}
+    </span>
+  );
+}
+
+// The ceremony overlay. One at a time from the App's queue; the
+// seen-marker already advanced when it mounted, so a reload can
+// never replay it. Tap anywhere (outside the buttons) skips the
+// choreography to the resting frame.
+function TitleCeremonyOverlay({
+  ceremony,
+  playerName,
+  onDone,
+  onDefend,
+  onBackToBattle,
+  onViewLeague,
+  onShare,
+  defendPending,
+}: {
+  ceremony: TitleCeremony;
+  playerName: string;
+  onDone: () => void;
+  onDefend: () => void;
+  onBackToBattle: () => void;
+  onViewLeague: () => void;
+  onShare: (text: string) => void;
+  defendPending: boolean;
+}) {
+  const reduced = usePrefersReducedMotion();
+  const [skipped, setSkipped] = useState(false);
+  const crownRef = useRef<HTMLDivElement | null>(null);
+  const isCrown = ceremony.kind === "crown_won" || ceremony.kind === "crown_lost";
+  const respectful =
+    ceremony.kind === "belt_lost" ||
+    ceremony.kind === "shot_lost" ||
+    ceremony.kind === "belt_returned" ||
+    ceremony.kind === "crown_lost";
+
+  // Crown spring drop: 32px, stiffness 300, damping 22.
+  useEffect(() => {
+    if (!isCrown || reduced || skipped) return;
+    const el = crownRef.current;
+    if (!el) return;
+    const cancel = animateSpring({
+      from: -32,
+      to: 0,
+      stiffness: 300,
+      damping: 22,
+      onUpdate: (y) => {
+        el.style.transform = `translateY(${y}px)`;
+      },
+      onDone: () => {
+        el.style.transform = "";
+      },
+    });
+    return () => {
+      cancel();
+      el.style.transform = "";
+    };
+  }, [isCrown, reduced, skipped, ceremony.historyId]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onDone();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onDone]);
+
+  const opp = ceremony.opponent ?? "the holder";
+  const score = ceremony.score ? `, ${ceremony.score}` : "";
+  const headline =
+    ceremony.kind === "new_champion"
+      ? "NEW CHAMPION"
+      : ceremony.kind === "still_champion"
+        ? "STILL CHAMPION"
+        : ceremony.kind === "belt_lost"
+          ? "The belt changes hands"
+          : ceremony.kind === "shot_lost"
+            ? "The belt stays"
+            : ceremony.kind === "belt_returned"
+              ? "The belt returns to the house"
+              : ceremony.kind === "crown_won"
+                ? "You hold the Richest Crown"
+                : "The Richest Crown moves";
+  const line =
+    ceremony.kind === "new_champion"
+      ? `You took the belt from ${opp} (BOT)${score}`
+      : ceremony.kind === "still_champion"
+        ? `You defended the belt vs ${opp} (BOT)${score} — defense #${ceremony.defenses}`
+        : ceremony.kind === "belt_lost"
+          ? `${opp} (BOT) takes it back${score}. Respect — the shot resets; win 3 straight vs 2+ rivals to earn another.`
+          : ceremony.kind === "shot_lost"
+            ? `${opp} (BOT) defended the belt${score}. Your shot streak resets — 3 straight wins vs 2+ rivals, or #1 Power Ranking, earns another.`
+            : ceremony.kind === "belt_returned"
+              ? "The defense window closed, so the Champion Belt returns to Nova (BOT), the House Champion. Earn another shot: 3 straight wins vs 2+ rivals, or #1 Power Ranking."
+              : ceremony.kind === "crown_won"
+                ? `You hold the Richest Crown — ${(ceremony.amountTo ?? 0).toLocaleString()} coins, you passed ${opp} (BOT)'s ${(ceremony.amountFrom ?? 0).toLocaleString()}`
+                : `${opp} (BOT) now holds the Richest Crown at ${(ceremony.amountTo ?? 0).toLocaleString()} coins, past your ${(ceremony.amountFrom ?? 0).toLocaleString()}. Grow the stack and take it back — biggest real stack wins it.`;
+  const shareText =
+    ceremony.kind === "new_champion"
+      ? `${playerName} is the new Champion Belt holder in Paper Trading League — took the belt from ${opp} (BOT)${score}. Earned. Never bought.`
+      : ceremony.kind === "still_champion"
+        ? `${playerName} defended the Champion Belt in Paper Trading League — defense #${ceremony.defenses} vs ${opp} (BOT)${score}. Earned. Never bought.`
+        : `${playerName} holds the Richest Crown in Paper Trading League — ${(ceremony.amountTo ?? 0).toLocaleString()} coins, past ${opp} (BOT)'s ${(ceremony.amountFrom ?? 0).toLocaleString()}. Earned. Never bought.`;
+  const buttonsCls =
+    ceremony.kind === "new_champion" ? "ceremony-buttons-in" : "ceremony-buttons-fast";
+
+  return (
+    <div
+      className={`ceremony-dim fixed inset-0 z-[90] ${skipped ? "ceremony-skipped" : ""}`}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`${headline}. ${line}`}
+      onClick={() => setSkipped(true)}
+      style={{ background: "rgba(3,3,6,0.88)" }}
+    >
+      <div className="mx-auto flex h-full w-full max-w-[430px] flex-col items-center justify-center overflow-y-auto px-6 py-8 text-center">
+        <div className={respectful ? "ceremony-fade-900" : ceremony.kind === "still_champion" ? "ceremony-fade-1400" : undefined}>
+          {isCrown ? (
+            <div ref={crownRef} className="ceremony-sheen ceremony-sheen-early mx-auto w-fit rounded-full px-3 py-1">
+              <RichestCrown3D size={130} />
+            </div>
+          ) : (
+            <div
+              className={`mx-auto w-fit ${ceremony.kind === "new_champion" ? "ceremony-belt-rise" : ""}`}
+            >
+              <div className={`ceremony-sheen rounded-full px-3 py-1 ${ceremony.kind === "still_champion" ? "ceremony-sheen-early" : ""}`}>
+                <Belt3D size={140} />
+              </div>
+            </div>
+          )}
+          <h2
+            className={`font-display mt-4 text-[34px] leading-none font-black tracking-tight ${ceremony.kind === "new_champion" ? "ceremony-name-in" : ""}`}
+            style={{ color: respectful ? "var(--text)" : "var(--gold)" }}
+          >
+            {headline}
+          </h2>
+          <p className={`mt-3 text-[16px] leading-relaxed font-semibold ${ceremony.kind === "new_champion" ? "ceremony-line-in" : ""}`}>
+            {line}
+          </p>
+
+          {ceremony.kind === "new_champion" || ceremony.kind === "still_champion" ? (
+            <div className={`mt-4 flex flex-wrap items-center justify-center gap-2 ${ceremony.kind === "new_champion" ? "ceremony-line-in" : ""}`}>
+              {ceremony.xp > 0 ? <CeremonyChip gold>+{ceremony.xp} XP</CeremonyChip> : null}
+              <CeremonyChip>
+                {ceremony.kind === "still_champion" ? (
+                  <>
+                    <DefenseRoll defenses={ceremony.defenses} /> defense{ceremony.defenses === 1 ? "" : "s"}
+                  </>
+                ) : (
+                  "0 defenses"
+                )}
+              </CeremonyChip>
+              <CeremonyChip>Free fight · no coins escrowed</CeremonyChip>
+            </div>
+          ) : null}
+          {ceremony.kind === "crown_won" ? (
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <CeremonyChip gold>{(ceremony.amountTo ?? 0).toLocaleString()} coins</CeremonyChip>
+              <CeremonyChip>Biggest real stack</CeremonyChip>
+              <CeremonyChip>Checked at duel settle / sale close</CeremonyChip>
+            </div>
+          ) : null}
+
+          {(ceremony.kind === "new_champion" || ceremony.kind === "still_champion") &&
+          ceremony.challenger ? (
+            <div
+              className={`mt-5 rounded-[var(--radius)] px-4 py-3.5 text-left ${ceremony.kind === "new_champion" ? "ceremony-line-in-late" : ""}`}
+              style={{
+                background: "linear-gradient(160deg, #241a05 0%, #11151f 55%)",
+                boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.45)",
+              }}
+            >
+              <p className="mono text-[11px] font-black tracking-[0.16em] uppercase" style={{ color: "var(--gold)" }}>
+                {ceremony.kind === "new_champion" ? "First defense" : "Next defense"}
+                {ceremony.defenseDueAt ? ` due ${fmtDate(ceremony.defenseDueAt)}` : ""}
+              </p>
+              <p className="mt-1 text-sm font-bold">
+                Challenger: {ceremony.challenger}
+                <BotTag />
+                <span className="mono block text-[11px] font-semibold text-[var(--dim)]">
+                  Free best-of-3
+                  {ceremony.defenseDeadlineAt
+                    ? ` · play by ${fmtDate(ceremony.defenseDeadlineAt)} or the belt returns to the house`
+                    : ""}
+                </span>
+              </p>
+            </div>
+          ) : null}
+
+          <div
+            className={`mt-6 flex w-full flex-col gap-2.5 ${buttonsCls}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {ceremony.kind === "new_champion" ? (
+              <>
+                <button
+                  type="button"
+                  className="btn-lip w-full disabled:opacity-40"
+                  disabled={defendPending}
+                  onClick={onDefend}
+                  aria-label={`Defend the belt vs ${ceremony.challenger ?? "the challenger"} (BOT) — free best-of-3`}
+                >
+                  {defendPending ? "Opening the defense…" : "Defend the belt"}
+                </button>
+                <div className="flex gap-2.5">
+                  <button
+                    type="button"
+                    className={`${ghostBtn} flex-1`}
+                    onClick={() => onShare(shareText)}
+                    aria-label="Share the moment — copies a short line about the title win"
+                  >
+                    Share the moment
+                  </button>
+                  <button type="button" className={`${ghostBtn} flex-1`} onClick={onDone} aria-label="Done — close the ceremony">
+                    Done
+                  </button>
+                </div>
+              </>
+            ) : ceremony.kind === "still_champion" || ceremony.kind === "crown_won" ? (
+              <div className="flex gap-2.5">
+                <button
+                  type="button"
+                  className={`${ghostBtn} flex-1`}
+                  onClick={() => onShare(shareText)}
+                  aria-label="Share the moment — copies a short line about the title"
+                >
+                  Share the moment
+                </button>
+                {ceremony.kind === "crown_won" ? (
+                  <button type="button" className="btn-lip flex-1" onClick={onViewLeague} aria-label="View the League showcase">
+                    View League
+                  </button>
+                ) : (
+                  <button type="button" className="btn-lip flex-1" onClick={onDone} aria-label="Done — close the ceremony">
+                    Done
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn-lip w-full"
+                  onClick={ceremony.kind === "crown_lost" ? onViewLeague : onBackToBattle}
+                  aria-label={ceremony.kind === "crown_lost" ? "View the League showcase" : "Back to Battle"}
+                >
+                  {ceremony.kind === "crown_lost" ? "View League" : "Back to Battle"}
+                </button>
+                <button type="button" className={`${ghostBtn} w-full`} onClick={onDone} aria-label="Done — close this notice">
+                  Done
+                </button>
+              </>
+            )}
+          </div>
+          {!skipped && !reduced ? (
+            <p className="mono mt-4 text-[10px] font-semibold tracking-wider text-[var(--faint)] uppercase" aria-hidden>
+              Tap to skip
+            </p>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// PROFILE title history: the permanent ledger, newest first. The
+// two opening rows are the seeding record — before any real title
+// event the sheet says so plainly instead of dressing the seed up
+// as history the player made.
+function titleHistoryHeadline(h: TitleHistoryRow): string {
+  if (h.title === "season") {
+    return h.event === "track_completed"
+      ? `Season track completed — ${h.amount_to ?? 0} Season Points`
+      : `Season flair earned — ${h.detail.split(" flair earned")[0] ?? "Season Veteran"}`;
+  }
+  if (h.title === "belt") {
+    if (h.event === "opened") return `Champion Belt opened — ${h.to_name} (BOT), House Champion`;
+    if (h.event === "won") return `Won the Champion Belt vs ${h.opponent ?? h.from_name ?? ""} (BOT)${h.score ? `, ${h.score}` : ""}`;
+    if (h.event === "defended" && h.to_kind === "you") return `Defended the Champion Belt vs ${h.opponent ?? ""} (BOT)${h.score ? `, ${h.score}` : ""}`;
+    if (h.event === "defended") return `${h.to_name} (BOT) defended the Champion Belt${h.score ? `, ${h.score}` : ""}`;
+    if (h.event === "lost") return `Lost the Champion Belt to ${h.to_name} (BOT)${h.score ? `, ${h.score}` : ""}`;
+    if (h.event === "returned_to_house") return `Champion Belt returned to the house — ${h.to_name} (BOT)`;
+  }
+  if (h.event === "opened") return `Richest Crown opened — ${h.to_name} (BOT) at ${(h.amount_to ?? 0).toLocaleString()} coins`;
+  if (h.to_kind === "you") return `Took the Richest Crown at ${(h.amount_to ?? 0).toLocaleString()} coins, past ${h.from_name ?? ""} (BOT) at ${(h.amount_from ?? 0).toLocaleString()}`;
+  if (h.from_kind === "you") return `Richest Crown moved to ${h.to_name} (BOT) at ${(h.amount_to ?? 0).toLocaleString()} coins, past your ${(h.amount_from ?? 0).toLocaleString()}`;
+  return `Richest Crown moved to ${h.to_name} (BOT) at ${(h.amount_to ?? 0).toLocaleString()} coins`;
+}
+
+function TitleHistorySheet({
+  titles,
+  identity,
+  onClose,
+}: {
+  titles: Titles;
+  identity: ShareIdentity;
+  onClose: () => void;
+}) {
+  const [shareRow, setShareRow] = useState<TitleHistoryRow | null>(null);
+  const shareCard = shareRow
+    ? titleHistoryShareCard(shareRow, identity.name)
+    : null;
+  const rows = titles.history;
+  const realEvents = rows.filter((h) => h.event !== "opened");
+  return (
+    <BottomSheet
+      label="Title history"
+      title="Title history"
+      subtitle="Champion Belt, Richest Crown + season flair — the permanent record, newest first"
+      onClose={onClose}
+    >
+      {realEvents.length === 0 ? (
+        <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
+          No title has changed hands yet. Win the belt in a title fight or
+          pass the crown holder's stack and the moment lands here forever —
+          the opening record below is where both titles started.
+        </p>
+      ) : null}
+      <div className="mt-3 space-y-2.5">
+        {rows.map((h) => (
+          <div key={h.id} className="flex items-start gap-3 rounded-2xl bg-[var(--surface2)] px-3.5 py-3" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
+            <span className="mt-0.5 shrink-0" aria-hidden>
+              {h.title === "belt" ? (
+                <Belt3D size={52} />
+              ) : h.title === "season" ? (
+                <Trophy3D size={44} />
+              ) : (
+                <RichestCrown3D size={44} />
+              )}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="font-display block text-sm leading-snug font-extrabold break-words">
+                {titleHistoryHeadline(h)}
+              </span>
+              <span className="mono mt-0.5 block text-[11px] font-semibold text-[var(--dim)]">
+                {fmtDetroitTime(Math.floor(new Date(h.created_at).getTime() / 1000))} Detroit
+                {h.title === "belt"
+                  ? " · Champion Belt"
+                  : h.title === "season"
+                    ? " · Season track"
+                    : " · Richest Crown"}
+              </span>
+              <span className="mt-1 block text-[12px] leading-relaxed break-words text-[var(--dim)]">{h.detail}</span>
+              {h.event !== "opened" ? (
+                <ShareResultButton
+                  className="mt-2.5 w-full"
+                  ariaLabel={`Share this title result — opens your result card for: ${titleHistoryHeadline(h)}. Nothing posts itself.`}
+                  onClick={() => setShareRow(h)}
+                />
+              ) : null}
+            </span>
+          </div>
+        ))}
+      </div>
+      <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
+        Belt: earned shot, free best-of-3, defenses due 3 days after a title
+        fight with 7 days to play. Crown: biggest real stack (coins + BTC at
+        cost), checked when a duel settles or a sale closes, ties stay with
+        the holder. Neither title can be bought.
+      </p>
+      {shareCard ? (
+        <ResultCardSheet
+          card={shareCard}
+          identity={identity}
+          onClose={() => setShareRow(null)}
+        />
+      ) : null}
+    </BottomSheet>
+  );
+}
+
+// ---------- shareable result card (nightly upgrade, 2026-12-13 research) ----------
+// A finished duel, a settled Daily Pick, and a title-history moment
+// can each open one result card in a sheet: the player's avatar in
+// its equipped ring, the equipped card frame on the card edge, the
+// handle in its nameplate style, the result in big type, and every
+// figure read straight off the stored record (the duel row, the
+// pick row, the title ledger row) — bots labeled BOT exactly as
+// in-game. Under the card sits a one/two-line copy-text version in
+// the Wordle spirit for pasting into a chat, plus the device share
+// sheet where the shell offers one. The game posts nothing
+// anywhere — no feed, no follower counts, no coins move — and a
+// loss card reads just as clean as a win: sharing is the player's
+// choice either way.
+
+type ShareIdentity = {
+  name: string;
+  avatarId: string;
+  ring: string;
+  frame: string;
+  plate: string;
+};
+
+type ShareCardData = {
+  kicker: string;
+  headline: string;
+  tone: "win" | "loss" | "void" | "title";
+  object: "coin" | "belt" | "crown";
+  bigLine: string;
+  rows: Array<{ label: string; value: string }>;
+  copyText: string;
+  ariaLabel: string;
+};
+
+type ShareSeries = {
+  yourWins: number;
+  oppWins: number;
+  decided: boolean;
+  seriesWinner: string | null;
+};
+
+function fmtShareDate(iso: string): string {
+  return new Date(iso).toLocaleDateString("en-US", {
+    timeZone: "America/Detroit",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+}
+
+function fmtShareDayKey(dayKey: string): string {
+  return new Date(`${dayKey}T12:00:00Z`).toLocaleDateString("en-US", {
+    timeZone: "UTC",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+}
+
+function shareAriaLabel(card: Omit<ShareCardData, "ariaLabel">): string {
+  const rows = card.rows.map((r) => `${r.label}: ${r.value}`).join(". ");
+  return `Result card: ${card.headline} — ${card.bigLine}. ${rows}.`;
+}
+
+function duelShareCard(
+  d: Duel,
+  name: string,
+  series: ShareSeries | null,
+): ShareCardData {
+  const won = d.status === "completed" && d.winner === "you";
+  const voided = d.status === "void";
+  const pot = d.wager + d.opponent_escrow;
+  const payout = duelPayoutCoins(d);
+  const date = fmtShareDate(d.completed_at ?? d.created_at);
+  const score =
+    d.your_points != null && d.opp_points != null
+      ? {
+          label: "Points",
+          text: `${fmtPoints(d.your_points)} – ${fmtPoints(d.opp_points)} pts`,
+        }
+      : d.your_score != null && d.opp_score != null
+        ? {
+            label: "Score",
+            text: `${d.your_score.toFixed(1)} – ${d.opp_score.toFixed(1)}`,
+          }
+        : null;
+  const titleDecided = d.kind === "title" && series?.decided === true && !voided;
+  const headline = voided
+    ? "VOID"
+    : titleDecided
+      ? won
+        ? d.title_kind === "defense"
+          ? "STILL CHAMPION"
+          : "NEW CHAMPION"
+        : d.title_kind === "defense"
+          ? "BELT LOST"
+          : "BELT STAYS"
+      : won
+        ? "VICTORY"
+        : "DEFEAT";
+  const kicker =
+    d.kind === "title"
+      ? `Champion Belt · title fight · game ${d.game_number} of 3`
+      : d.kind === "comeback"
+        ? "Comeback room · free entry"
+        : `BTC/USD duel · ${d.duration_label}`;
+  const bigLine = voided
+    ? d.wager > 0
+      ? `${d.wager} coins refunded`
+      : "Nothing lost"
+    : d.kind === "title"
+      ? titleDecided
+        ? won
+          ? "The belt is yours"
+          : `${d.opponent} holds the belt`
+        : "Free fight — the belt is the prize"
+      : d.kind === "comeback"
+        ? won
+          ? payout > 0
+            ? `+${payout} coins`
+            : "Paid-win cap already banked"
+          : "Nothing lost — free entry"
+        : won
+          ? `${pot}-coin pot`
+          : `${pot}-coin pot to ${d.opponent}`;
+  const rows: ShareCardData["rows"] = [
+    { label: "Rival", value: `${d.opponent} · BOT` },
+  ];
+  if (score) rows.push({ label: score.label, value: score.text });
+  if (d.series_id && series) {
+    rows.push({
+      label: "Series",
+      value: `You ${series.yourWins}–${series.oppWins} ${d.opponent}${
+        series.decided
+          ? series.seriesWinner === "you"
+            ? " · you win the series"
+            : ` · ${d.opponent} wins the series`
+          : ""
+      }`,
+    });
+  }
+  rows.push(
+    d.kind === "title"
+      ? { label: "Entry", value: "Free · no wager, no pot" }
+      : d.kind === "comeback"
+        ? { label: "Entry", value: "Free · win pays 25 coins" }
+        : { label: "Pot", value: `${pot} coins · ${d.wager} each` },
+  );
+  if (won && d.kind === "standard" && payout !== pot) {
+    rows.push({ label: "You took", value: `${payout} coins (pot + bounty)` });
+  }
+  if (d.result_reason === "forfeit_opponent") {
+    rows.push({ label: "Finish", value: "Rival forfeited — never tapped" });
+  } else if (d.result_reason === "forfeit_you") {
+    rows.push({ label: "Finish", value: "You forfeited — never tapped" });
+  }
+  if (d.bank_broken) {
+    rows.push({
+      label: "Bonus",
+      value: `Bank broken — ${d.opponent} rests until tomorrow`,
+    });
+  }
+  rows.push({ label: "Date", value: date });
+  const scoreBit = score ? ` ${score.text}` : "";
+  const seriesBit =
+    titleDecided && series
+      ? ` · series ${series.yourWins}–${series.oppWins}`
+      : "";
+  const moneyBit = voided
+    ? ""
+    : won
+      ? duelWinPhrase(d)
+      : duelLossPhrase(d);
+  const copyText = voided
+    ? `${name} — ${voidReasonText(d)} vs ${d.opponent} (BOT)${scoreBit}\n${date} · Paper Trading League — Earned. Never bought.`
+    : `${name} — ${headline} vs ${d.opponent} (BOT)${scoreBit}${seriesBit} · ${moneyBit}\n${date} · Paper Trading League — Earned. Never bought.`;
+  const card: Omit<ShareCardData, "ariaLabel"> = {
+    kicker,
+    headline,
+    tone: voided ? "void" : titleDecided ? "title" : won ? "win" : "loss",
+    object: d.kind === "title" ? "belt" : "coin",
+    bigLine,
+    rows,
+    copyText,
+  };
+  return { ...card, ariaLabel: shareAriaLabel(card) };
+}
+
+function dailyPickShareCard(
+  r: NonNullable<DailyPickRow>,
+  name: string,
+): ShareCardData {
+  const correct = r.correct === true;
+  const date = fmtShareDayKey(r.day_key);
+  const pct =
+    r.reference_price != null &&
+    r.settlement_price != null &&
+    r.reference_price > 0
+      ? ((r.settlement_price - r.reference_price) / r.reference_price) * 100
+      : null;
+  const rows: ShareCardData["rows"] = [
+    {
+      label: "Your call",
+      value: r.pick === "up" ? "UP ▲ by midnight" : "DOWN ▼ by midnight",
+    },
+  ];
+  if (r.reference_price != null) {
+    rows.push({
+      label: "BTC open",
+      value: `$${fmtPrice(r.reference_price)} · midnight Detroit`,
+    });
+  }
+  if (r.settlement_price != null) {
+    rows.push({
+      label: "BTC close",
+      value: `$${fmtPrice(r.settlement_price)} · midnight Detroit`,
+    });
+  }
+  if (pct != null) {
+    rows.push({
+      label: "Move",
+      value: `${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(2)}% on the day`,
+    });
+  }
+  if (r.outcome === "flat") {
+    rows.push({ label: "Outcome", value: "Closed flat — counts as a miss" });
+  }
+  rows.push({ label: "Date", value: date });
+  const priceBit =
+    r.reference_price != null && r.settlement_price != null
+      ? `BTC $${fmtPrice(r.reference_price)} → $${fmtPrice(r.settlement_price)} · `
+      : "";
+  const card: Omit<ShareCardData, "ariaLabel"> = {
+    kicker: "Daily Direction Pick · BTC/USD",
+    headline: correct ? "CALLED IT" : "MISSED",
+    tone: correct ? "win" : "loss",
+    object: "coin",
+    bigLine: correct
+      ? `+${r.reward} coins`
+      : "+0 · nothing lost — the pick is free",
+    rows,
+    copyText: `${name} called ${r.pick.toUpperCase()} on the Daily Pick ${correct ? "✓" : "✕"} ${correct ? `+${r.reward} coins` : "missed, +0 (free pick)"}\n${priceBit}${date} · Paper Trading League — Earned. Never bought.`,
+  };
+  return { ...card, ariaLabel: shareAriaLabel(card) };
+}
+
+// Title-ledger moments share too (belt won/defended/lost, crown
+// taken/moved). The two opening seed rows return null — they are
+// the house's starting record, not a result the player made.
+function titleHistoryShareCard(
+  h: TitleHistoryRow,
+  name: string,
+): ShareCardData | null {
+  if (h.event === "opened") return null;
+  const date = fmtShareDate(h.created_at);
+  const opp = h.opponent ?? (h.to_kind === "you" ? h.from_name : h.to_name);
+  let card: Omit<ShareCardData, "ariaLabel">;
+  if (h.title === "season") {
+    const completed = h.event === "track_completed";
+    card = {
+      kicker: "Free Season Track",
+      headline: completed ? "SEASON COMPLETE" : "SEASON FLAIR",
+      tone: "title",
+      object: "coin",
+      bigLine: completed
+        ? `${h.amount_to ?? 0} Season Points`
+        : (h.detail.split(" flair earned")[0] ?? "Season Veteran"),
+      rows: [
+        { label: "Track", value: "Free — no premium tier" },
+        { label: "Date", value: date },
+      ],
+      copyText: `${name} — ${completed ? `completed the free season track at ${h.amount_to ?? 0} Season Points` : `earned the ${h.detail.split(" flair earned")[0] ?? "Season Veteran"} flair`}\n${date} · Paper Trading League — Earned. Never bought.`,
+    };
+  } else if (h.title === "belt") {
+    const headline =
+      h.event === "won" && h.to_kind === "you"
+        ? "NEW CHAMPION"
+        : h.event === "defended" && h.to_kind === "you"
+          ? "STILL CHAMPION"
+          : h.event === "lost"
+            ? "BELT LOST"
+            : h.event === "returned_to_house"
+              ? "BELT RETURNED"
+              : "BELT STAYS";
+    const rows: ShareCardData["rows"] = [];
+    if (opp) rows.push({ label: "Rival", value: `${opp} · BOT` });
+    if (h.score) rows.push({ label: "Series", value: h.score });
+    rows.push({ label: "Entry", value: "Free fight · no coins escrowed" });
+    rows.push({ label: "Date", value: date });
+    card = {
+      kicker: "Champion Belt · title fight",
+      headline,
+      tone:
+        headline === "NEW CHAMPION" || headline === "STILL CHAMPION"
+          ? "title"
+          : "loss",
+      object: "belt",
+      bigLine:
+        headline === "NEW CHAMPION" || headline === "STILL CHAMPION"
+          ? "The belt is yours"
+          : `${h.to_name} holds the belt`,
+      rows,
+      copyText: `${name} — ${headline}${opp ? ` vs ${opp} (BOT)` : ""}${h.score ? `, ${h.score}` : ""} · Champion Belt\n${date} · Paper Trading League — Earned. Never bought.`,
+    };
+  } else {
+    const yours = h.to_kind === "you";
+    const rows: ShareCardData["rows"] = [
+      {
+        label: yours ? "Your stack" : `${h.to_name}'s stack`,
+        value: `${(h.amount_to ?? 0).toLocaleString()} coins`,
+      },
+    ];
+    if (h.from_name && h.amount_from != null) {
+      rows.push({
+        label: yours ? "Passed" : "Past your stack",
+        value: yours
+          ? `${h.from_name} · BOT · ${h.amount_from.toLocaleString()} coins`
+          : `${h.amount_from.toLocaleString()} coins`,
+      });
+    }
+    rows.push({ label: "Date", value: date });
+    card = {
+      kicker: "Richest Crown · biggest real stack",
+      headline: yours ? "RICHEST CROWN" : "CROWN MOVES",
+      tone: yours ? "title" : "loss",
+      object: "crown",
+      bigLine: `${(h.amount_to ?? 0).toLocaleString()} coins`,
+      rows,
+      copyText: yours
+        ? `${name} holds the Richest Crown — ${(h.amount_to ?? 0).toLocaleString()} coins, past ${h.from_name ?? "the holder"} (BOT)'s ${(h.amount_from ?? 0).toLocaleString()}\n${date} · Paper Trading League — Earned. Never bought.`
+        : `The Richest Crown moves to ${h.to_name} (BOT) — ${(h.amount_to ?? 0).toLocaleString()} coins, past ${name}'s ${(h.amount_from ?? 0).toLocaleString()}\n${date} · Paper Trading League — Earned. Never bought.`,
+    };
+  }
+  return { ...card, ariaLabel: shareAriaLabel(card) };
+}
+
+function ShareResultButton({
+  ariaLabel,
+  onClick,
+  className,
+}: {
+  ariaLabel: string;
+  onClick: () => void;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={ariaLabel}
+      className={`${ghostBtn} inline-flex items-center justify-center gap-1.5 ${className ?? ""}`}
+    >
+      <Icon name="share" size={15} /> Share result
+    </button>
+  );
+}
+
+function ResultCardSheet({
+  card,
+  identity,
+  onClose,
+}: {
+  card: ShareCardData;
+  identity: ShareIdentity;
+  onClose: () => void;
+}) {
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
+    "idle",
+  );
+  const [canDeviceShare] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      typeof (window.navigator as Navigator & { share?: unknown }).share ===
+        "function",
+  );
+  const headlineColor =
+    card.tone === "win"
+      ? "var(--accent)"
+      : card.tone === "title"
+        ? "var(--gold)"
+        : card.tone === "loss"
+          ? "var(--red)"
+          : "var(--dim)";
+
+  const copyText = async (): Promise<boolean> => {
+    try {
+      await window.navigator.clipboard.writeText(card.copyText);
+      return true;
+    } catch {
+      // Clipboard API refused (permissions / older shell): fall back
+      // to a temporary selectable field, the pre-clipboard path.
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = card.copyText;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return ok;
+      } catch {
+        return false;
+      }
+    }
+  };
+  const onCopy = () => {
+    void copyText().then((ok) => setCopyState(ok ? "copied" : "failed"));
+  };
+  const onDeviceShare = () => {
+    const nav = window.navigator as Navigator & {
+      share?: (data: { title?: string; text: string }) => Promise<void>;
+    };
+    if (!nav.share) {
+      onCopy();
+      return;
+    }
+    nav
+      .share({ title: "Paper Trading League", text: card.copyText })
+      .catch((e: unknown) => {
+        // Dismissing the device sheet is the player's choice, not a
+        // failure; anything else falls back to the clipboard.
+        if (e instanceof DOMException && e.name === "AbortError") return;
+        onCopy();
+      });
+  };
+
+  return (
+    <BottomSheet
+      label="Share result card"
+      title="Share result"
+      subtitle="Your call — the game posts nothing. Copy the line or use your device share sheet."
+      onClose={onClose}
+    >
+      <div
+        className={`${cardFrameClass(identity.frame)} relative mt-4 overflow-hidden rounded-[var(--radius)] px-5 pt-5 pb-4`}
+        style={{
+          background:
+            "linear-gradient(160deg, rgba(255,255,255,0.06), transparent 45%), linear-gradient(165deg, #2a1a5e 0%, #12082e 52%, #050507 100%)",
+        }}
+        aria-label={card.ariaLabel}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <span className="shrink-0">
+              <AvatarFace
+                avatarId={identity.avatarId}
+                ring={identity.ring}
+                size={54}
+              />
+            </span>
+            <span className="min-w-0">
+              <span
+                className="font-display block text-[17px] leading-tight font-black break-words"
+                style={nameplateStyle(identity.plate)}
+              >
+                {identity.name}
+              </span>
+              <span className="mono block text-[10px] font-bold tracking-[0.16em] text-[var(--dim)] uppercase">
+                Paper Trading League
+              </span>
+            </span>
+          </div>
+          <span className="shrink-0" aria-hidden>
+            {card.object === "belt" ? (
+              <Belt3D size={86} />
+            ) : card.object === "crown" ? (
+              <RichestCrown3D size={62} />
+            ) : (
+              <Coin size={44} />
+            )}
+          </span>
+        </div>
+        <p
+          className="mono mt-4 text-[11px] font-black tracking-[0.18em] uppercase"
+          style={{ color: "var(--gold)" }}
+        >
+          {card.kicker}
+        </p>
+        <p
+          className="font-display mt-1 text-[40px] leading-none font-black tracking-tight break-words"
+          style={{ color: headlineColor }}
+        >
+          {card.headline}
+        </p>
+        <p className="font-display mt-2 flex items-center gap-2 text-[19px] leading-snug font-black break-words">
+          {card.object === "coin" ? <Coin size={22} /> : null}
+          <span>{card.bigLine}</span>
+        </p>
+        <div className="mt-4">
+          {card.rows.map((r) => (
+            <div
+              key={r.label}
+              className="flex items-baseline justify-between gap-3 border-t border-white/10 py-2"
+            >
+              <span className="mono shrink-0 text-[10px] font-bold tracking-[0.14em] text-[var(--dim)] uppercase">
+                {r.label}
+              </span>
+              <span className="mono min-w-0 text-right text-[13px] font-bold break-words">
+                {r.value}
+              </span>
+            </div>
+          ))}
+        </div>
+        <div className="mono mt-3 flex items-center justify-between gap-3 text-[10px] font-bold tracking-[0.14em] text-[var(--dim)] uppercase">
+          <span>BTC/USD · Season 1</span>
+          <span style={{ color: "var(--gold)" }}>Earned. Never bought.</span>
+        </div>
+      </div>
+
+      <p className={`${labelCls} mt-5`}>Copy-text version</p>
+      <p className="mono rounded-2xl bg-[var(--surface2)] px-4 py-3 text-[13px] leading-relaxed font-semibold break-words whitespace-pre-wrap select-text" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
+        {card.copyText}
+      </p>
+      <div className="mt-4 flex gap-2.5">
+        <button
+          type="button"
+          className="btn-lip flex-1"
+          onClick={onCopy}
+          aria-label="Copy the result text to your clipboard"
+        >
+          {copyState === "copied" ? "Copied ✓" : "Copy text"}
+        </button>
+        {canDeviceShare ? (
+          <button
+            type="button"
+            className={`${ghostBtn} inline-flex flex-1 items-center justify-center gap-1.5`}
+            onClick={onDeviceShare}
+            aria-label="Share the result text with your device share sheet"
+          >
+            <Icon name="share" size={15} /> Share…
+          </button>
+        ) : null}
+      </div>
+      <p className="mono mt-2.5 text-center text-[11px] leading-relaxed text-[var(--dim)]" role="status" aria-live="polite">
+        {copyState === "copied"
+          ? "Copied — paste it anywhere. Nothing was posted for you."
+          : copyState === "failed"
+            ? "Copy didn't work here — long-press the text above to copy it yourself."
+            : "Win or lose, sharing is your choice. No coins move."}
+      </p>
+    </BottomSheet>
+  );
+}
+
+// ---------- Receipts Wall (Profile row → sheet) ----------
+// The curated trophy case: one card per real moment on the record,
+// and only when that moment exists — a quiet category is absent,
+// never zero-filled. Biggest duel win, best closed trade, and
+// title moments derive here from getState; the Daily Pick streak,
+// best Pattern Hunter day, and highest season milestone come from
+// getReceipts (read-only server derivation over already-settled
+// picks and stored season rows — opening this sheet settles
+// nothing and stores nothing). Tapping a receipt opens the same
+// Shareable Result Card surface as everywhere else (the trade
+// opens its Coach's Review instead). Prestige order: title
+// moments newest first, then duel, trade, pick streak, Pattern
+// Hunter, season. Bots carry the BOT tag exactly as in-game.
+
+type ReceiptsState = ApiResponse<typeof api, "getReceipts">;
+
+// The Coach's Review grade for one closed slice, recomputed with
+// the review sheet's exact inputs (same 300 hourly candles, same
+// entry-RSI and capture rules, same coachGrade rubric) so the
+// grade on the receipt is the grade the review shows.
+function receiptTradeGrade(
+  slice: CoachSlice,
+  candles: Candle[],
+  settings: IndicatorSettings,
+): { letter: string; score: number } {
+  const pnlCoins = slice.coinsOut - slice.coinsIn;
+  const pnlPct = slice.coinsIn > 0 ? (pnlCoins / slice.coinsIn) * 100 : 0;
+  let rsiAtEntry: number | null = null;
+  if (candles.length > 0) {
+    const entrySec = slice.entryAtMs / 1000;
+    let idx = -1;
+    for (let i = 0; i < candles.length; i++) {
+      if (candles[i]!.t <= entrySec) idx = i;
+      else break;
+    }
+    if (idx >= 0) {
+      rsiAtEntry =
+        rsiSeries(
+          candles.map((c) => c.close),
+          settings.rsiPeriod,
+        )[idx] ?? null;
+    }
+  }
+  let capture: number | null = null;
+  const highs = candles
+    .filter(
+      (c) =>
+        c.t * 1000 >= slice.entryAtMs - 3600_000 &&
+        c.t * 1000 <= slice.exitAtMs,
+    )
+    .map((c) => c.high);
+  if (highs.length > 0 && slice.entryPrice > 0) {
+    const peak = Math.max(...highs, slice.exitPrice);
+    const peakGainPct = (peak / slice.entryPrice - 1) * 100;
+    if (peakGainPct > 0.5 && slice.exitPrice >= slice.entryPrice) {
+      capture = clamp(
+        (slice.exitPrice - slice.entryPrice) / (peak - slice.entryPrice),
+        0,
+        1,
+      );
+    }
+  }
+  return coachGrade(pnlPct, rsiAtEntry, capture);
+}
+
+function pickStreakShareCard(
+  streak: NonNullable<ReceiptsState["pick_streak"]>,
+  name: string,
+): ShareCardData {
+  const r = streak.final_pick;
+  const span =
+    streak.length > 1
+      ? `${fmtShareDayKey(streak.start_day_key)} – ${fmtShareDayKey(streak.end_day_key)}`
+      : fmtShareDayKey(streak.end_day_key);
+  const pct =
+    r.reference_price != null &&
+    r.settlement_price != null &&
+    r.reference_price > 0
+      ? ((r.settlement_price - r.reference_price) / r.reference_price) * 100
+      : null;
+  const rows: ShareCardData["rows"] = [
+    {
+      label: "Streak",
+      value: `${streak.length} correct in a row · ${span}`,
+    },
+    {
+      label: "Final call",
+      value: `${r.pick === "up" ? "UP ▲" : "DOWN ▼"} · ${fmtShareDayKey(r.day_key)}`,
+    },
+  ];
+  if (r.reference_price != null && r.settlement_price != null) {
+    rows.push({
+      label: "BTC that day",
+      value: `$${fmtPrice(r.reference_price)} → $${fmtPrice(r.settlement_price)}${pct != null ? ` (${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(2)}%)` : ""}`,
+    });
+  }
+  const card: Omit<ShareCardData, "ariaLabel"> = {
+    kicker: "Daily Direction Pick · BTC/USD",
+    headline: streak.length > 1 ? `${streak.length} STRAIGHT` : "CALLED IT",
+    tone: "win",
+    object: "coin",
+    bigLine: `+${streak.coins_earned} coins`,
+    rows,
+    copyText: `${name} — ${streak.length} correct Daily Pick${streak.length === 1 ? "" : "s"} in a row, +${streak.coins_earned} coins · ${span}\nPaper Trading League — Earned. Never bought.`,
+  };
+  return { ...card, ariaLabel: shareAriaLabel(card) };
+}
+
+function patternDayShareCard(
+  day: NonNullable<ReceiptsState["pattern_best_day"]>,
+  name: string,
+): ShareCardData {
+  const date = fmtShareDayKey(day.day_key);
+  const card: Omit<ShareCardData, "ariaLabel"> = {
+    kicker: "Pattern Hunter · BTC/USD",
+    headline: `${day.correct_count}/${day.answered_count} CORRECT`,
+    tone: "win",
+    object: "coin",
+    bigLine: `+${day.coins_earned} coins`,
+    rows: [
+      { label: "Best day", value: date },
+      {
+        label: "Rounds",
+        value: `${day.correct_count} correct of ${day.answered_count} answered`,
+      },
+    ],
+    copyText: `${name} — best Pattern Hunter day ${day.correct_count}/${day.answered_count} correct, +${day.coins_earned} coins · ${date}\nPaper Trading League — Earned. Never bought.`,
+  };
+  return { ...card, ariaLabel: shareAriaLabel(card) };
+}
+
+function seasonMilestoneShareCard(
+  m: NonNullable<ReceiptsState["season_milestone"]>,
+  name: string,
+): ShareCardData {
+  const rows: ShareCardData["rows"] = [
+    { label: "Season", value: `Season ${m.season} · free track` },
+    { label: "Your points", value: `${m.points} Season Points` },
+    {
+      label: "Reward",
+      value: m.flair_label
+        ? `${m.flair_label} flair`
+        : `${m.coins} coins`,
+    },
+    {
+      label: "Status",
+      value: m.claimed
+        ? `Claimed${m.claimed_at ? ` · ${fmtShareDate(m.claimed_at)}` : ""}`
+        : "Reached — claim it in the season sheet",
+    },
+  ];
+  const card: Omit<ShareCardData, "ariaLabel"> = {
+    kicker: "Free Season Track",
+    headline: (m.flair_label ?? m.name).toUpperCase(),
+    tone: "title",
+    object: "coin",
+    bigLine: `${m.threshold} Season Points`,
+    rows,
+    copyText: `${name} — reached "${m.name}" on the free Season ${m.season} track at ${m.threshold} Season Points (${m.points} earned)\nPaper Trading League — Earned. Never bought.`,
+  };
+  return { ...card, ariaLabel: shareAriaLabel(card) };
+}
+
+function ReceiptsSheet({
+  data,
+  identity,
+  onClose,
+}: {
+  data: State;
+  identity: ShareIdentity;
+  onClose: () => void;
+}) {
+  const [shareCard, setShareCard] = useState<ShareCardData | null>(null);
+  const [coachSellId, setCoachSellId] = useState<number | null>(null);
+  const receiptsQ = useQuery({
+    queryKey: ["receipts"],
+    queryFn: () => api.getReceipts({}),
+    retry: 2,
+  });
+  const server: ReceiptsState | null = receiptsQ.data?.ok
+    ? receiptsQ.data
+    : null;
+  const settings =
+    data.profile?.indicator_settings ?? DEFAULT_INDICATOR_SETTINGS;
+
+  // Biggest duel win: biggest pot, then most coins actually taken
+  // (payout, so a bounty breaks a pot tie), then newest.
+  const biggestWin =
+    data.duels
+      .filter((d) => d.status === "completed" && d.winner === "you")
+      .slice()
+      .sort(
+        (a, b) =>
+          b.wager + b.opponent_escrow - (a.wager + a.opponent_escrow) ||
+          duelPayoutCoins(b) - duelPayoutCoins(a) ||
+          new Date(b.completed_at ?? b.created_at).getTime() -
+            new Date(a.completed_at ?? a.created_at).getTime(),
+      )[0] ?? null;
+
+  // Best closed trade: the FIFO-matched close that booked the most
+  // coins (the Coach's Review walk over the loaded record).
+  const walk = buildCoachWalk(data.trades);
+  const bestSlice =
+    [...walk.slices.values()]
+      .filter((s) => s.matchedQty > 0)
+      .sort(
+        (a, b) =>
+          b.coinsOut - b.coinsIn - (a.coinsOut - a.coinsIn) ||
+          b.exitAtMs - a.exitAtMs,
+      )[0] ?? null;
+  const candlesQ = useCandles("24H", 300, bestSlice != null);
+  const candles: Candle[] = candlesQ.data?.ok ? candlesQ.data.candles : [];
+  const bestGrade = bestSlice
+    ? receiptTradeGrade(bestSlice, candles, settings)
+    : null;
+
+  // Title moments: belt/crown ledger rows you were part of. The
+  // opening house rows are not your moments, and season-flair rows
+  // belong to the season receipt below, not duplicated here.
+  const titleMoments = data.titles.history
+    .filter(
+      (h) =>
+        h.title !== "season" &&
+        h.event !== "opened" &&
+        (h.to_kind === "you" || h.from_kind === "you"),
+    )
+    .slice()
+    .sort(
+      (a, b) =>
+        new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
+    );
+
+  type Receipt = {
+    key: string;
+    kicker: string;
+    headline: ReactNode;
+    detail: string;
+    ariaLabel: string;
+    icon: ReactNode;
+    gold?: boolean;
+    onTap: () => void;
+  };
+  const receipts: Receipt[] = [];
+
+  for (const h of titleMoments) {
+    const headline = titleHistoryHeadline(h);
+    receipts.push({
+      key: `title-${h.id}`,
+      kicker: h.title === "belt" ? "Title moment · Champion Belt" : "Title moment · Richest Crown",
+      headline,
+      detail: `${fmtShareDate(h.created_at)} · tap for the result card`,
+      ariaLabel: `Receipt: ${headline}, ${fmtShareDate(h.created_at)}. Opens its shareable result card.`,
+      icon:
+        h.title === "belt" ? (
+          <Belt3D size={52} />
+        ) : (
+          <RichestCrown3D size={44} />
+        ),
+      gold: true,
+      onTap: () => {
+        const card = titleHistoryShareCard(h, identity.name);
+        if (card) setShareCard(card);
+      },
+    });
+  }
+
+  if (biggestWin) {
+    const d = biggestWin;
+    const pot = d.wager + d.opponent_escrow;
+    const payout = duelPayoutCoins(d);
+    const score =
+      d.your_points != null && d.opp_points != null
+        ? `${fmtPoints(d.your_points)} – ${fmtPoints(d.opp_points)} pts`
+        : d.your_score != null && d.opp_score != null
+          ? `${d.your_score.toFixed(1)} – ${d.opp_score.toFixed(1)}`
+          : null;
+    const date = fmtShareDate(d.completed_at ?? d.created_at);
+    const money =
+      d.kind === "title"
+        ? `${pot}-coin pot · free title fight — the belt was the prize`
+        : d.kind === "comeback"
+          ? payout > 0
+            ? `${pot}-coin pot · +${payout} coins · Comeback room`
+            : `${pot}-coin pot · Comeback room win`
+          : payout !== pot
+            ? `${pot}-coin pot · you took ${payout} coins`
+            : `${pot}-coin pot`;
+    receipts.push({
+      key: `duel-${d.id}`,
+      kicker: "Biggest duel win",
+      headline: (
+        <>
+          Beat {d.opponent}
+          <BotTag />
+        </>
+      ),
+      detail: `${money}${score ? ` · ${score}` : ""} · ${date}`,
+      ariaLabel: `Receipt: biggest duel win, beat ${d.opponent} (BOT), ${money}${score ? `, score ${score}` : ""}, ${date}. Opens its shareable result card.`,
+      icon: <Icon name="swords" size={24} className="text-[var(--accent)]" />,
+      onTap: () =>
+        setShareCard(duelShareCard(d, identity.name, seriesInfo(data.duels, d))),
+    });
+  }
+
+  if (bestSlice && bestGrade) {
+    const pnl = bestSlice.coinsOut - bestSlice.coinsIn;
+    const pnlPct =
+      bestSlice.coinsIn > 0 ? (pnl / bestSlice.coinsIn) * 100 : 0;
+    const date = fmtShareDate(new Date(bestSlice.exitAtMs).toISOString());
+    receipts.push({
+      key: `trade-${bestSlice.sellId}`,
+      kicker: "Best closed trade · BTC/USD",
+      headline: `${fmtSignedCoins(pnl)} booked`,
+      detail: `Coach grade ${bestGrade.letter} (${bestGrade.score}/100) · ${fmtSignedPct(pnlPct)} · sold ${date}`,
+      ariaLabel: `Receipt: best closed trade, ${fmtSignedCoins(pnl)} booked, Coach grade ${bestGrade.letter}, sold ${date}. Opens its Coach's Review.`,
+      icon: <Icon name="chart" size={24} className="text-[var(--teal)]" />,
+      onTap: () => setCoachSellId(bestSlice.sellId),
+    });
+  }
+
+  if (server?.pick_streak) {
+    const s = server.pick_streak;
+    const span =
+      s.length > 1
+        ? `${fmtShareDayKey(s.start_day_key)} – ${fmtShareDayKey(s.end_day_key)}`
+        : fmtShareDayKey(s.end_day_key);
+    receipts.push({
+      key: "pick-streak",
+      kicker: "Longest Daily Pick streak",
+      headline:
+        s.length > 1
+          ? `${s.length} correct in a row`
+          : "Called it — correct pick",
+      detail: `+${s.coins_earned} coins · final call ${s.final_pick.pick.toUpperCase()} · ${span}`,
+      ariaLabel: `Receipt: longest Daily Pick streak, ${s.length} correct in a row, plus ${s.coins_earned} coins, ${span}. Opens its shareable result card.`,
+      icon: <Icon name="target" size={24} className="text-[var(--accent)]" />,
+      onTap: () => setShareCard(pickStreakShareCard(s, identity.name)),
+    });
+  }
+
+  if (server?.pattern_best_day) {
+    const p = server.pattern_best_day;
+    receipts.push({
+      key: "pattern-day",
+      kicker: "Best Pattern Hunter day",
+      headline: `${p.correct_count} of ${p.answered_count} correct`,
+      detail: `+${p.coins_earned} coins · ${fmtShareDayKey(p.day_key)}`,
+      ariaLabel: `Receipt: best Pattern Hunter day, ${p.correct_count} of ${p.answered_count} correct, plus ${p.coins_earned} coins, ${fmtShareDayKey(p.day_key)}. Opens its shareable result card.`,
+      icon: <Icon name="candles" size={24} className="text-[var(--gold)]" />,
+      onTap: () => setShareCard(patternDayShareCard(p, identity.name)),
+    });
+  }
+
+  if (server?.season_milestone) {
+    const m = server.season_milestone;
+    receipts.push({
+      key: `season-${m.season}-${m.milestone_id}`,
+      kicker: `Season milestone reached · Season ${m.season}`,
+      headline: m.flair_label ?? m.name,
+      detail: `${m.threshold} Season Points · you have ${m.points} · ${m.claimed ? "claimed" : "reached — claim in the season sheet"}`,
+      ariaLabel: `Receipt: season milestone reached, ${m.flair_label ?? m.name}, ${m.threshold} Season Points in Season ${m.season}, you have ${m.points}, ${m.claimed ? "claimed" : "not claimed yet"}. Opens its shareable result card.`,
+      icon: <Icon name="medal" size={24} className="text-[var(--gold)]" />,
+      gold: true,
+      onTap: () => setShareCard(seasonMilestoneShareCard(m, identity.name)),
+    });
+  }
+
+  return (
+    <BottomSheet
+      label="Receipts"
+      title="Receipts"
+      subtitle="Your trophy case — every card is a moment on your real record. Tap one for its result card."
+      onClose={onClose}
+    >
+      {receipts.length > 0 ? (
+        <div className="mt-4 space-y-2.5">
+          {receipts.map((r) => (
+            <button
+              key={r.key}
+              type="button"
+              onClick={r.onTap}
+              aria-label={r.ariaLabel}
+              className={`${cardCls} flex w-full items-center gap-3 p-4 text-left`}
+              style={
+                r.gold
+                  ? { boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.45)" }
+                  : undefined
+              }
+            >
+              <span
+                className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl"
+                style={{
+                  background:
+                    "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)",
+                }}
+                aria-hidden
+              >
+                {r.icon}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span
+                  className="mono block text-[10px] font-black tracking-[0.16em] uppercase"
+                  style={{ color: r.gold ? "var(--gold)" : "var(--dim)" }}
+                >
+                  {r.kicker}
+                </span>
+                <span className="font-display mt-0.5 block text-[16px] leading-tight font-extrabold break-words">
+                  {r.headline}
+                </span>
+                <span className="mono mt-0.5 block text-xs font-semibold break-words text-[var(--dim)]">
+                  {r.detail}
+                </span>
+              </span>
+              <Icon
+                name="chevron"
+                size={18}
+                className="shrink-0 text-[var(--faint)]"
+              />
+            </button>
+          ))}
+        </div>
+      ) : receiptsQ.isPending ? null : (
+        <p className="mt-4 text-sm leading-relaxed text-[var(--dim)]">
+          No receipts yet. Win a duel, close a trade, call a Daily Pick,
+          or take a title — the moment lands here on its own. Nothing is
+          padded out to fill the wall.
+        </p>
+      )}
+      {receiptsQ.isPending ? (
+        <p
+          className="mono mt-4 text-[11px] font-semibold text-[var(--dim)]"
+          role="status"
+        >
+          Checking your pick streak, Pattern Hunter, and season record…
+        </p>
+      ) : receiptsQ.isError ? (
+        <div className="mt-4 flex items-center gap-3">
+          <p className="min-w-0 flex-1 text-sm text-[var(--dim)]">
+            Your pick, Pattern Hunter, and season receipts couldn't load —
+            the cards above are still your real record.
+          </p>
+          <button
+            type="button"
+            className={`${ghostBtn} shrink-0`}
+            onClick={() => receiptsQ.refetch()}
+            aria-label="Retry loading pick, Pattern Hunter, and season receipts"
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
+      <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
+        Prestige order: title moments (newest first), biggest duel win
+        (biggest pot), best closed trade, longest Daily Pick streak, best Pattern
+        Hunter day, highest season milestone reached. A card appears
+        only when that moment is on your record — quiet categories stay
+        off the wall.
+      </p>
+      {shareCard ? (
+        <ResultCardSheet
+          card={shareCard}
+          identity={identity}
+          onClose={() => setShareCard(null)}
+        />
+      ) : null}
+      {coachSellId != null ? (
+        <CoachReviewSheet
+          target={{ sellId: coachSellId }}
+          trades={data.trades}
+          settings={settings}
+          onClose={() => setCoachSellId(null)}
+        />
+      ) : null}
+    </BottomSheet>
+  );
+}
+
+// ---------- Personal Records + Tiered Medals (Profile row → sheet) ----------
+// Eight personal records from the real record, each with its
+// gold/silver/bronze thresholds printed and the exact gap to the
+// next tier. The server derives every value read-only with the
+// game's own rules (see derivePersonalRecords); this sheet only
+// formats. A best below bronze reads "Not yet — bronze at X" with
+// the real current best shown; a record with no underlying event
+// reads "None yet" — never zero-filled. Tapping a record opens
+// the underlying duel sheet / Coach's Review / share card nested
+// above this sheet, so closing returns here. Medals are the
+// rendered Medal3D object; no coins are paid for records.
+
+type PersonalRecordsState = ApiResponse<typeof api, "getPersonalRecords">;
+type PersonalRecordRow = PersonalRecordsState["records"][number];
+type RecordMomentRow = PersonalRecordsState["pending_moments"][number];
+type RecordTierName = PersonalRecordRow["tier"];
+
+const RECORD_TIER_LABEL: Record<RecordTierName, string> = {
+  none: "No medal",
+  bronze: "Bronze",
+  silver: "Silver",
+  gold: "Gold",
+};
+const RECORD_TIER_COLOR: Record<RecordTierName, string> = {
+  none: "var(--faint)",
+  bronze: "#cd7f32",
+  silver: "#c3cad6",
+  gold: "var(--gold)",
+};
+
+function formatRecordValue(key: string, value: number): string {
+  switch (key) {
+    case "best_duel_score":
+      return value.toFixed(1);
+    case "biggest_pot":
+      return `${value.toLocaleString()} coins`;
+    case "duel_win_streak":
+      return `${value} straight win${value === 1 ? "" : "s"}`;
+    case "best_closed_trade":
+      return fmtSignedCoins(value);
+    case "daily_pick_streak":
+      return `${value} correct in a row`;
+    case "pattern_best_day":
+      return `${value} correct`;
+    case "season_points":
+      return `${value} pts`;
+    case "play_streak":
+      return `${value} day${value === 1 ? "" : "s"}`;
+    default:
+      return `${value}`;
+  }
+}
+
+function recordThresholdText(key: string, threshold: number): string {
+  switch (key) {
+    case "biggest_pot":
+      return `${threshold.toLocaleString()} coins`;
+    case "best_closed_trade":
+      return `+${threshold.toFixed(2)} coins`;
+    case "season_points":
+      return `${threshold} pts`;
+    default:
+      return `${threshold}`;
+  }
+}
+
+function recordThresholdChip(key: string, threshold: number): string {
+  return key === "best_closed_trade" ? `+${threshold}` : `${threshold}`;
+}
+
+// The exact gap to the next tier, in the record's own unit. The
+// server computes gap = next threshold − value; formatting here
+// rounds to the same decimals the value shows, so the printed
+// arithmetic hand-checks (5.00 − (−0.13) = 5.13).
+function recordGapPhrase(
+  record: PersonalRecordRow,
+  withTarget = true,
+): string | null {
+  if (record.gap == null || record.next_tier == null) return null;
+  const gap = record.gap;
+  let amount: string;
+  switch (record.key) {
+    case "best_duel_score":
+      amount = `${gap.toFixed(1)} pts`;
+      break;
+    case "biggest_pot":
+      amount = `${gap.toLocaleString()} coins`;
+      break;
+    case "duel_win_streak":
+      amount = `${gap} more straight win${gap === 1 ? "" : "s"}`;
+      break;
+    case "best_closed_trade":
+      amount = `${gap.toFixed(2)} coins`;
+      break;
+    case "daily_pick_streak":
+      amount = `${gap} more correct in a row`;
+      break;
+    case "pattern_best_day":
+      amount = `${gap} more correct`;
+      break;
+    case "season_points":
+      amount = `${gap} pts`;
+      break;
+    case "play_streak":
+      amount = `${gap} more day${gap === 1 ? "" : "s"}`;
+      break;
+    default:
+      amount = `${gap}`;
+  }
+  if (withTarget) return `${amount} to ${record.next_tier}`;
+  // Count-style gaps already say what remains ("1 more day");
+  // amount-style gaps need the words so "5.13 coins" cannot be
+  // mistaken for a balance instead of the distance to bronze.
+  return record.key === "best_duel_score" ||
+    record.key === "biggest_pot" ||
+    record.key === "best_closed_trade" ||
+    record.key === "season_points"
+    ? `${amount} to go`
+    : amount;
+}
+
+function recordStatusLine(record: PersonalRecordRow): string {
+  if (record.tier === "gold") return "Gold medal — top tier";
+  if (record.tier === "bronze" || record.tier === "silver") {
+    const gap = recordGapPhrase(record);
+    return `${RECORD_TIER_LABEL[record.tier]} medal${gap ? ` · ${gap}` : ""}`;
+  }
+  const bronzeAt = `Not yet — bronze at ${recordThresholdText(record.key, record.thresholds.bronze)}`;
+  if (record.value == null) return bronzeAt;
+  const gap = recordGapPhrase(record, false);
+  return gap ? `${bronzeAt} · ${gap}` : bronzeAt;
+}
+
+function seasonPointsShareCard(
+  record: PersonalRecordRow,
+  name: string,
+): ShareCardData | null {
+  const s = record.source.season;
+  if (!s || record.value == null) return null;
+  const span = `${fmtShareDayKey(s.start_day)} – ${fmtShareDayKey(s.end_day)}`;
+  const card: Omit<ShareCardData, "ariaLabel"> = {
+    kicker: "Free Season Track · Personal Record",
+    headline: `${record.value} SEASON POINTS`,
+    tone: "title",
+    object: "coin",
+    bigLine: `Season ${s.season}${s.running ? " · still running" : ""}`,
+    rows: [
+      { label: "Season", value: `Season ${s.season} · free track` },
+      { label: "Window", value: span },
+      {
+        label: "Medal tier",
+        value:
+          record.tier === "none"
+            ? `Not yet — bronze at ${record.thresholds.bronze} pts`
+            : `${RECORD_TIER_LABEL[record.tier]} medal`,
+      },
+    ],
+    copyText: `${name} — ${record.value} Season Points in Season ${s.season} (${span})${s.running ? ", season still running" : ""}\nPaper Trading League — Earned. Never bought.`,
+  };
+  return { ...card, ariaLabel: shareAriaLabel(card) };
+}
+
+function playStreakShareCard(
+  record: PersonalRecordRow,
+  name: string,
+): ShareCardData | null {
+  const span = record.source.play_span;
+  if (!span || record.value == null) return null;
+  const spanText =
+    span.start_day === span.end_day
+      ? fmtShareDayKey(span.start_day)
+      : `${fmtShareDayKey(span.start_day)} – ${fmtShareDayKey(span.end_day)}`;
+  const card: Omit<ShareCardData, "ariaLabel"> = {
+    kicker: "Play Streak · Personal Record",
+    headline: `${record.value}-DAY STREAK`,
+    tone: "win",
+    object: "coin",
+    bigLine: spanText,
+    rows: [
+      { label: "Run", value: spanText },
+      { label: "Rule", value: "A trade or duel entered each day" },
+      {
+        label: "Medal tier",
+        value:
+          record.tier === "none"
+            ? `Not yet — bronze at ${record.thresholds.bronze} days`
+            : `${RECORD_TIER_LABEL[record.tier]} medal`,
+      },
+    ],
+    copyText: `${name} — longest play streak ${record.value} day${record.value === 1 ? "" : "s"} (${spanText})\nPaper Trading League — Earned. Never bought.`,
+  };
+  return { ...card, ariaLabel: shareAriaLabel(card) };
+}
+
+function PersonalRecordsSheet({
+  data,
+  identity,
+  onClose,
+  setFeedback,
+  showToast,
+  refresh,
+  onEnterDuel,
+}: {
+  data: State;
+  identity: ShareIdentity;
+  onClose: () => void;
+  setFeedback: (s: string) => void;
+  showToast: (s: string) => void;
+  refresh: () => void;
+  onEnterDuel: (duelId: number) => void;
+}) {
+  const [shareCard, setShareCard] = useState<ShareCardData | null>(null);
+  const [coachSellId, setCoachSellId] = useState<number | null>(null);
+  const [duelId, setDuelId] = useState<number | null>(null);
+  const recordsQ = useQuery({
+    queryKey: ["personalRecords"],
+    queryFn: () => api.getPersonalRecords({}),
+    retry: 2,
+  });
+  const records = recordsQ.data?.ok ? recordsQ.data.records : [];
+  const settings =
+    data.profile?.indicator_settings ?? DEFAULT_INDICATOR_SETTINGS;
+  const duel =
+    duelId != null ? data.duels.find((d) => d.id === duelId) : undefined;
+
+  const tapTarget = (
+    record: PersonalRecordRow,
+  ): { label: string; open: () => void } | null => {
+    const src = record.source;
+    if (src.duel_id != null && data.duels.some((d) => d.id === src.duel_id)) {
+      const id = src.duel_id;
+      return { label: "Opens that duel", open: () => setDuelId(id) };
+    }
+    if (src.sell_id != null) {
+      const id = src.sell_id;
+      return {
+        label: "Opens its Coach's Review",
+        open: () => setCoachSellId(id),
+      };
+    }
+    if (src.pick_streak) {
+      const streak = src.pick_streak;
+      return {
+        label: "Opens its shareable result card",
+        open: () => setShareCard(pickStreakShareCard(streak, identity.name)),
+      };
+    }
+    if (src.pattern_day) {
+      const day = src.pattern_day;
+      return {
+        label: "Opens its shareable result card",
+        open: () => setShareCard(patternDayShareCard(day, identity.name)),
+      };
+    }
+    if (src.season) {
+      return {
+        label: "Opens its shareable result card",
+        open: () => setShareCard(seasonPointsShareCard(record, identity.name)),
+      };
+    }
+    if (src.play_span) {
+      return {
+        label: "Opens its shareable result card",
+        open: () => setShareCard(playStreakShareCard(record, identity.name)),
+      };
+    }
+    return null;
+  };
+
+  return (
+    <BottomSheet
+      label="Personal Records"
+      title="Personal Records"
+      subtitle="Your bests from the real record — every medal tier printed, every gap exact. Medals pay no coins: merit only."
+      onClose={onClose}
+    >
+      {recordsQ.isPending ? (
+        <p
+          className="mono mt-4 text-[11px] font-semibold text-[var(--dim)]"
+          role="status"
+        >
+          Reading your duels, trades, picks, quiz days, seasons, and play
+          streak…
+        </p>
+      ) : recordsQ.isError ? (
+        <div className="mt-4 flex items-center gap-3">
+          <p className="min-w-0 flex-1 text-sm text-[var(--dim)]">
+            Your records couldn't load — nothing was changed. Try again.
+          </p>
+          <button
+            type="button"
+            className={`${ghostBtn} shrink-0`}
+            onClick={() => recordsQ.refetch()}
+            aria-label="Retry loading Personal Records"
+          >
+            Retry
+          </button>
+        </div>
+      ) : (
+        <div className="mt-4 space-y-2.5">
+          {records.map((record) => {
+            const target = tapTarget(record);
+            const valueText =
+              record.value == null
+                ? "None yet"
+                : formatRecordValue(record.key, record.value);
+            const status = recordStatusLine(record);
+            const ariaLabel =
+              `${record.label}: ${valueText}. ${status}. ` +
+              `Bronze ${recordThresholdText(record.key, record.thresholds.bronze)}, ` +
+              `silver ${recordThresholdText(record.key, record.thresholds.silver)}, ` +
+              `gold ${recordThresholdText(record.key, record.thresholds.gold)}.` +
+              (record.source.label ? ` ${record.source.label}.` : "") +
+              (record.source.detail ? ` ${record.source.detail}.` : "") +
+              (target ? ` ${target.label}.` : "");
+            const inner = (
+              <>
+                <span className="shrink-0 pt-0.5" aria-hidden>
+                  <Medal3D tier={record.tier} size={52} />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-start justify-between gap-2">
+                    <span
+                      className="mono block text-[10px] font-black tracking-[0.16em] uppercase"
+                      style={{ color: RECORD_TIER_COLOR[record.tier] }}
+                    >
+                      {record.label}
+                    </span>
+                    {target ? (
+                      <Icon
+                        name="chevron"
+                        size={18}
+                        className="shrink-0 text-[var(--faint)]"
+                      />
+                    ) : null}
+                  </span>
+                  <span className="font-display mt-0.5 block text-[20px] leading-tight font-extrabold break-words">
+                    {valueText}
+                  </span>
+                  {record.source.label ? (
+                    <span className="mono mt-0.5 block text-xs font-semibold break-words text-[var(--dim)]">
+                      {record.source.label}
+                    </span>
+                  ) : null}
+                  {record.source.detail ? (
+                    <span className="mono mt-0.5 block text-[11px] leading-relaxed font-semibold break-words text-[var(--faint)]">
+                      {record.source.detail}
+                    </span>
+                  ) : null}
+                  <span className="mt-2 flex gap-1.5" aria-hidden>
+                    {(["bronze", "silver", "gold"] as const).map((tier) => {
+                      const earned =
+                        (tier === "bronze" && record.tier !== "none") ||
+                        (tier === "silver" &&
+                          (record.tier === "silver" ||
+                            record.tier === "gold")) ||
+                        (tier === "gold" && record.tier === "gold");
+                      const isNext = record.next_tier === tier;
+                      return (
+                        <span
+                          key={tier}
+                          className="mono flex-1 rounded-full px-2 py-1 text-center text-[11px] font-bold whitespace-nowrap"
+                          style={
+                            earned
+                              ? {
+                                  background: RECORD_TIER_COLOR[tier],
+                                  color: "#14100a",
+                                }
+                              : isNext
+                                ? {
+                                    background: "rgba(198,241,53,0.12)",
+                                    color: "var(--accent)",
+                                    boxShadow:
+                                      "inset 0 0 0 1px rgba(198,241,53,0.55)",
+                                  }
+                                : {
+                                    background: "var(--surface2)",
+                                    color: "var(--faint)",
+                                    boxShadow:
+                                      "inset 0 0 0 1px var(--border)",
+                                  }
+                          }
+                        >
+                          {RECORD_TIER_LABEL[tier]}{" "}
+                          {recordThresholdChip(
+                            record.key,
+                            record.thresholds[tier],
+                          )}
+                        </span>
+                      );
+                    })}
+                  </span>
+                  <span
+                    className="mono mt-1.5 block text-[11px] font-bold break-words"
+                    style={{
+                      color:
+                        record.tier === "none"
+                          ? "var(--dim)"
+                          : RECORD_TIER_COLOR[record.tier],
+                    }}
+                  >
+                    {status}
+                  </span>
+                </span>
+              </>
+            );
+            const cardStyle =
+              record.tier === "gold"
+                ? { boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.45)" }
+                : undefined;
+            return target ? (
+              <button
+                key={record.key}
+                type="button"
+                onClick={target.open}
+                aria-label={ariaLabel}
+                className={`${cardCls} flex w-full items-start gap-3 p-4 text-left`}
+                style={cardStyle}
+              >
+                {inner}
+              </button>
+            ) : (
+              <div
+                key={record.key}
+                aria-label={ariaLabel}
+                className={`${cardCls} flex w-full items-start gap-3 p-4 text-left`}
+                style={cardStyle}
+              >
+                {inner}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
+        How each record reads: duel score is the stamped 0–100 badge
+        score; duel streaks count finished duels in record order, same
+        as your fighter card; best closed trade is FIFO-matched booked
+        coins from the ledger; Daily Pick streaks count settled picks
+        on consecutive Detroit days; Season Points use the season
+        track's own points table; play streak counts Detroit days with
+        a trade or duel entered, freeze-saved days included. A medal
+        tier-up — or a new best on a medal record — gets its moment
+        next time you open Profile; Season Points celebrate at
+        tier-ups while a season runs.
+      </p>
+      {shareCard ? (
+        <ResultCardSheet
+          card={shareCard}
+          identity={identity}
+          onClose={() => setShareCard(null)}
+        />
+      ) : null}
+      {coachSellId != null ? (
+        <CoachReviewSheet
+          target={{ sellId: coachSellId }}
+          trades={data.trades}
+          settings={settings}
+          onClose={() => setCoachSellId(null)}
+        />
+      ) : null}
+      {duel ? (
+        <DuelSheet
+          duel={duel}
+          duels={data.duels}
+          identity={identity}
+          onClose={() => setDuelId(null)}
+          setFeedback={setFeedback}
+          showToast={showToast}
+          refresh={refresh}
+          onEnterDuel={onEnterDuel}
+        />
+      ) : null}
+    </BottomSheet>
+  );
+}
+
+// The one-time moment: a new PR or medal tier-up claimed on
+// Profile open, shown exactly once (the server claim advances
+// the snapshot under a version guard — a reload or a second
+// device claims nothing). Reduced motion collapses the entrance
+// and sheen through the shared ceremony/moment CSS.
+function RecordMomentOverlay({
+  moments,
+  onDone,
+  onSeeRecords,
+}: {
+  moments: RecordMomentRow[];
+  onDone: () => void;
+  onSeeRecords: () => void;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onDone();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onDone]);
+  const single = moments.length === 1 ? moments[0] : undefined;
+  const headline =
+    moments.every((m) => m.kind === "board")
+      ? "Your records are on the board"
+      : single?.kind === "tier_up"
+        ? `${RECORD_TIER_LABEL[single.tier]} medal`
+        : single?.kind === "new_pr"
+          ? "New personal record"
+          : "New personal records";
+  const subline = moments.every((m) => m.kind === "board")
+    ? "Medals you've already earned, posted once — every tier and gap lives in Personal Records."
+    : "Earned on the real record. Medals pay no coins — merit only.";
+  // Same overlay shape as the title ceremony: fixed dim, an
+  // inner full-height scroller centering the card, no portal and
+  // no sheet scroll lock — the buttons stay plainly tappable and
+  // a short screen can scroll the card instead of clipping it.
+  return (
+    <div
+      className="ceremony-dim fixed inset-0 z-[90]"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Personal Records moment: ${headline}`}
+      onClick={onDone}
+      style={{ background: "rgba(3,3,6,0.88)" }}
+    >
+      <div className="mx-auto flex h-full w-full max-w-[430px] flex-col items-center justify-center overflow-y-auto px-4 py-6">
+        <div
+          className="moment-in relative w-full max-w-[360px] rounded-[var(--radius)] px-5 pt-5 pb-4"
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            background:
+              "linear-gradient(160deg, rgba(255,255,255,0.06), transparent 45%), linear-gradient(165deg, #2a1a5e 0%, #12082e 52%, #050507 100%)",
+            boxShadow:
+              "inset 0 0 0 1px rgba(255,201,60,0.4), var(--shadow-pop)",
+          }}
+        >
+        <div className="ceremony-sheen mx-auto w-fit rounded-full px-3 py-1">
+          <div className="flex items-end justify-center gap-2" aria-hidden>
+            {moments.map((m) => (
+              <Medal3D
+                key={m.key}
+                tier={m.tier}
+                size={moments.length > 1 ? 46 : 72}
+              />
+            ))}
+          </div>
+        </div>
+        <p
+          className="mono mt-3 text-center text-[10px] font-black tracking-[0.18em] uppercase"
+          style={{ color: "var(--gold)" }}
+        >
+          Personal Records
+        </p>
+        <p className="font-display mt-1 text-center text-[26px] leading-tight font-black break-words">
+          {headline}
+        </p>
+        <p className="mt-1.5 text-center text-sm leading-relaxed text-[var(--dim)]">
+          {subline}
+        </p>
+        <div className="mt-4 space-y-2">
+          {moments.map((m) => (
+            <div
+              key={m.key}
+              className="flex items-center gap-2.5 rounded-2xl bg-black/35 px-3 py-2"
+              style={{ boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.1)" }}
+            >
+              <span className="shrink-0" aria-hidden>
+                <Medal3D tier={m.tier} size={28} />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="font-display block text-[14px] leading-tight font-extrabold break-words">
+                  {m.label}
+                </span>
+                <span className="mono block text-[11px] font-semibold break-words text-[var(--dim)]">
+                  {formatRecordValue(m.key, m.value)} ·{" "}
+                  {m.kind === "board"
+                    ? `${RECORD_TIER_LABEL[m.tier]} medal`
+                    : m.kind === "tier_up"
+                      ? `up to ${RECORD_TIER_LABEL[m.tier]}`
+                      : `new best · ${RECORD_TIER_LABEL[m.tier]} medal`}
+                </span>
+              </span>
+            </div>
+          ))}
+        </div>
+        <div className="mt-4 flex gap-2.5">
+          <button
+            type="button"
+            className="btn-lip flex-1"
+            onClick={onSeeRecords}
+            aria-label="See your Personal Records — every best, medal tier, and gap"
+          >
+            See your records
+          </button>
+          <button
+            type="button"
+            className={`${ghostBtn} flex-1`}
+            onClick={onDone}
+            aria-label="Done — close the Personal Records moment"
+          >
+            Done
+          </button>
+        </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// The ONE Profile row into Personal Records, beside Receipts.
+// Mounting on Profile is the "next Profile open" the moment
+// waits for: pending moments are claimed once here and shown;
+// the row itself carries only the medal count, no record figure
+// duplicated from the player card above it.
+function PersonalRecordsRow({ onOpen }: { onOpen: () => void }) {
+  const queryClient = useQueryClient();
+  const [moments, setMoments] = useState<RecordMomentRow[] | null>(null);
+  const claimAttemptedRef = useRef(false);
+  const recordsQ = useQuery({
+    queryKey: ["personalRecords"],
+    queryFn: () => api.getPersonalRecords({}),
+    retry: 2,
+  });
+  const claimMut = useMutation({
+    mutationFn: () => api.claimPersonalRecordMoments({}),
+    onSuccess: (r) => {
+      if (r.ok && r.moments.length > 0) setMoments(r.moments);
+      void queryClient.invalidateQueries({ queryKey: ["personalRecords"] });
+    },
+    // A failed claim shows nothing and retries on the next
+    // Profile open — the moment is never shown unclaimed, so it
+    // can never fire twice.
+    onError: () => {},
+  });
+  const pendingCount = recordsQ.data?.ok
+    ? recordsQ.data.pending_moments.length
+    : 0;
+  useEffect(() => {
+    if (pendingCount > 0 && !claimAttemptedRef.current) {
+      claimAttemptedRef.current = true;
+      claimMut.mutate();
+    }
+    // claimMut identity changes per render; the attempt ref is
+    // the guard that matters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingCount]);
+  const medalCount = recordsQ.data?.ok ? recordsQ.data.medal_count : null;
+  return (
+    <>
+      <button
+        type="button"
+        onClick={onOpen}
+        aria-label={
+          medalCount != null
+            ? `Open Personal Records — your bests and medal tiers, ${medalCount} medal${medalCount === 1 ? "" : "s"} earned, gaps to the next tier exact`
+            : "Open Personal Records — your bests and medal tiers, gaps to the next tier exact"
+        }
+        className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+      >
+        <span
+          className="grid h-11 w-11 shrink-0 place-items-center overflow-hidden rounded-2xl"
+          style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+          aria-hidden
+        >
+          <Medal3D tier="gold" size={30} />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="font-display block text-[15px] leading-tight font-extrabold">
+            Personal Records
+          </span>
+          <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+            Your bests &amp; medal tiers — gaps to the next one, exact
+          </span>
+        </span>
+        {medalCount != null ? (
+          <span
+            className="mono shrink-0 rounded-full px-2.5 py-1 text-[11px] font-bold"
+            style={
+              medalCount > 0
+                ? { background: "rgba(255,201,60,0.16)", color: "var(--gold)" }
+                : { background: "var(--surface3)", color: "var(--dim)" }
+            }
+          >
+            {medalCount} medal{medalCount === 1 ? "" : "s"}
+          </span>
+        ) : null}
+        <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+      </button>
+      {moments && moments.length > 0 ? (
+        <RecordMomentOverlay
+          moments={moments}
+          onDone={() => setMoments(null)}
+          onSeeRecords={() => {
+            setMoments(null);
+            onOpen();
+          }}
+        />
+      ) : null}
+    </>
+  );
+}
+
+// ---------- bottom tab bar objects (full color) ----------
+// Kass's preferred tab look, drawn as crisp multi-color rendered
+// objects (not emoji, not monochrome line icons): red-roof house,
+// white chart card with a red rising line, crossed silver swords
+// in the raised center Battle circle, gold trophy, blue player
+// card. The objects stay in full color on BOTH active and inactive
+// tabs (Kass rule); only the lime pill/label marks the active tab.
 
 type TabIconName = "home" | "battle" | "trade" | "league" | "profile";
 
@@ -722,13 +5101,21 @@ const TAB_ICON_ART: Record<TabIconName, ReactNode> = {
   profile: (
     <>
       <defs>
-        <linearGradient id="tabBlue" x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id="tabBlue" x1="0" y1="0" x2="1" y2="1">
           <stop offset="0" stopColor="#6db3f2" />
-          <stop offset="1" stopColor="#2f6fd0" />
+          <stop offset="0.55" stopColor="#2f6fd0" />
+          <stop offset="1" stopColor="#1d4e9e" />
         </linearGradient>
       </defs>
-      <circle cx="24" cy="16" r="8.2" fill="url(#tabBlue)" />
-      <path d="M8.5 43c0-9.6 7-15.2 15.5-15.2S39.5 33.4 39.5 43z" fill="url(#tabBlue)" />
+      {/* blue player card: lit top-left, avatar disc, record lines */}
+      <ellipse cx="24" cy="44.5" rx="13" ry="2.2" fill="#000000" opacity="0.4" />
+      <rect x="9" y="5" width="30" height="38" rx="5" fill="url(#tabBlue)" stroke="#173d78" strokeWidth="1.4" />
+      <rect x="9" y="5" width="30" height="9" rx="4.5" fill="#ffffff" opacity="0.22" />
+      <circle cx="24" cy="20" r="7" fill="#eaf4ff" />
+      <circle cx="24" cy="17.8" r="3.1" fill="#2f6fd0" />
+      <path d="M18.6 25.6c.8-2.7 2.9-4 5.4-4s4.6 1.3 5.4 4z" fill="#2f6fd0" />
+      <rect x="15" y="30.5" width="18" height="3" rx="1.5" fill="#ffffff" opacity="0.9" />
+      <rect x="18.5" y="36" width="11" height="3" rx="1.5" fill="#c6f135" />
     </>
   ),
 };
@@ -808,12 +5195,12 @@ function AvatarDisc({
 // The player's own numbers always come from stored state, never here.
 
 const RIVALS: Array<{ name: string; initials: string; style: string; mmr: number; winRate: number; tagline: string }> = [
-  { name: "Nova", initials: "NV", style: "Momentum chaser", mmr: 1240, winRate: 58, tagline: "Buys BTC breakouts, never looks back." },
-  { name: "BearTrap", initials: "BT", style: "Contrarian", mmr: 1185, winRate: 54, tagline: "Fades the crowd on every pump." },
-  { name: "KasKing", initials: "KK", style: "BTC range trader", mmr: 1090, winRate: 51, tagline: "Farms the BTC range, session after session." },
-  { name: "SteadyEddie", initials: "SE", style: "Low-risk grinder", mmr: 1035, winRate: 49, tagline: "Small wins, tiny drawdowns." },
-  { name: "PixelPete", initials: "PP", style: "Chart-pattern sniper", mmr: 960, winRate: 44, tagline: "Sees triangles in his sleep." },
-  { name: "HodlQueen", initials: "HQ", style: "Diamond hands", mmr: 905, winRate: 42, tagline: "Never sold. Ever. That's the strategy." },
+  { name: "Nova", initials: "NV", style: "Breakout Chaser", mmr: 1240, winRate: 58, tagline: "Buys strength and new highs; cuts fast when the move fails." },
+  { name: "BearTrap", initials: "BT", style: "Dip Buyer", mmr: 1185, winRate: 54, tagline: "Buys pullbacks, trims into pumps." },
+  { name: "KasKing", initials: "KK", style: "Dip Buyer", mmr: 1090, winRate: 51, tagline: "Adds on weakness, sells strength back into the range." },
+  { name: "SteadyEddie", initials: "SE", style: "Closer", mmr: 1035, winRate: 49, tagline: "Quiet early, acts late — most of his trading lands in the final minute." },
+  { name: "PixelPete", initials: "PP", style: "Breakout Chaser", mmr: 960, winRate: 44, tagline: "Probes first, then chases a confirmed break." },
+  { name: "HodlQueen", initials: "HQ", style: "Holder", mmr: 905, winRate: 42, tagline: "Sealed pick, then mostly holds — small trims, re-added." },
 ];
 
 // The trophy shelf's tiers, in order — each trophy is earned at a
@@ -828,11 +5215,14 @@ const TROPHIES: Trophy[] = [
   { label: "Perfect Ten", need: 10, desc: "Ten duel wins. The top of the shelf, and the mark of a league regular." },
 ];
 
-function TrophyShelf({ wins, badges, onOpenBadge, onOpenTrophy }: {
+function TrophyShelf({ wins, badges, titles, gauntletTrophies, onOpenBadge, onOpenTrophy, onOpenGauntlet }: {
   wins: number;
   badges: Badge[];
+  titles: string[];
+  gauntletTrophies: GauntletState["trophies"];
   onOpenBadge: (b: Badge) => void;
   onOpenTrophy: (t: Trophy) => void;
+  onOpenGauntlet: () => void;
 }) {
   return (
     <section className="mt-5">
@@ -849,8 +5239,8 @@ function TrophyShelf({ wins, badges, onOpenBadge, onOpenTrophy }: {
               style={earned ? { borderColor: "var(--gold-deep)" } : undefined}
               aria-label={`${earned ? `Trophy earned: ${t.label}` : `Trophy locked: ${t.label} — win ${t.need} duel${t.need > 1 ? "s" : ""}`}. Opens the trophy details.`}
             >
-              <span className="flex justify-center" style={{ color: earned ? "var(--gold)" : "var(--faint)" }}>
-                <Icon name="trophy" size={26} strokeWidth={earned ? 2 : 1.5} />
+              <span className="flex justify-center">
+                <Trophy3D size={34} earned={earned} />
               </span>
               <p className="font-display mt-1.5 text-[11px] leading-tight font-extrabold">{t.label}</p>
               <p className="mono mt-0.5 text-[10px] text-[var(--dim)]">
@@ -860,6 +5250,39 @@ function TrophyShelf({ wins, badges, onOpenBadge, onOpenTrophy }: {
           );
         })}
       </div>
+      {/* Gauntlet Champion trophy — earned only by winning a Weekend
+          Gauntlet final; dated by its weekend, one per title. Locked
+          until the first title, then each weekend's trophy lands
+          here. Taps open the bracket. */}
+      <button
+        type="button"
+        onClick={onOpenGauntlet}
+        className={`${cardCls} mt-2 flex w-full items-center gap-3 px-3.5 py-3 text-left`}
+        style={gauntletTrophies.length > 0 ? { borderColor: "var(--gold-deep)" } : undefined}
+        aria-label={
+          gauntletTrophies.length > 0
+            ? `Gauntlet Champion trophy earned ${gauntletTrophies.length} time${gauntletTrophies.length === 1 ? "" : "s"} — latest ${gauntletTrophies[0]?.weekend_label}. Opens the Weekend Gauntlet bracket.`
+            : "Gauntlet Champion trophy locked — win a Weekend Gauntlet final (Fri–Sun Detroit) to earn it. Opens the Weekend Gauntlet bracket."
+        }
+      >
+        <Trophy3D size={36} earned={gauntletTrophies.length > 0} />
+        <span className="min-w-0 flex-1">
+          <span className="font-display block text-[13px] leading-tight font-extrabold">
+            Gauntlet Champion
+            {gauntletTrophies.length > 1 ? (
+              <span className="mono ml-1.5 rounded-full bg-[var(--gold)] px-1.5 py-0.5 align-middle text-[10px] font-black text-[#171100]">
+                ×{gauntletTrophies.length}
+              </span>
+            ) : null}
+          </span>
+          <span className="mono mt-0.5 block text-[11px] font-semibold text-[var(--dim)]">
+            {gauntletTrophies.length > 0
+              ? gauntletTrophies.map((t) => t.weekend_label).join(" · ")
+              : "Win the Weekend Gauntlet final · Fri–Sun Detroit"}
+          </span>
+        </span>
+        <Icon name="chevron" size={16} className="shrink-0 text-[var(--faint)]" />
+      </button>
       <div className="mt-2 grid grid-cols-2 gap-2">
         {badges.map((b) => (
           <button
@@ -870,7 +5293,7 @@ function TrophyShelf({ wins, badges, onOpenBadge, onOpenTrophy }: {
             aria-label={`${b.earned ? `Badge earned: ${b.name}` : `Badge locked: ${b.name} — ${b.req}`}. Opens the badge details.`}
           >
             <span style={{ color: b.earned ? "var(--gold)" : "var(--faint)" }}>
-              <Icon name={b.earned ? "medal" : "lock"} size={20} />
+              {b.earned ? <Icon name="medal" size={20} /> : <Lock3D size={20} dim />}
             </span>
             <div className="min-w-0">
               <p className="font-display break-words text-[13px] font-extrabold">{b.name}</p>
@@ -881,8 +5304,29 @@ function TrophyShelf({ wins, badges, onOpenBadge, onOpenTrophy }: {
           </button>
         ))}
       </div>
+      <p className={`${labelCls} mt-4`}>Titles</p>
+      <div className="flex flex-wrap gap-1.5">
+        {["revenge", "comeback", "bank_breaker", "solved"].map((t) => {
+          const earned = titles.includes(t);
+          return (
+            <span
+              key={t}
+              className="mono rounded-full px-3 py-1.5 text-xs font-black uppercase"
+              style={earned
+                ? { background: "var(--gold)", color: "#171100" }
+                : { background: "var(--surface2)", color: "var(--faint)", boxShadow: "inset 0 0 0 1px var(--border)" }}
+              aria-label={`Title ${TITLE_LABELS[t]} — ${earned ? "earned" : "not earned yet"}`}
+            >
+              {TITLE_LABELS[t]}
+            </span>
+          );
+        })}
+      </div>
       <p className="mono mt-2 text-xs text-[var(--dim)]">
-        Nothing here is decorative: every trophy and badge lights up only when your stored record earns it.
+        Revenge: beat the last rival who beat you. Comeback: win after trailing at the 2:30
+        snapshot. Bank Breaker: empty a bot's daily bank. Solved: lead a rival by 3 wins.
+        Nothing here is decorative: every trophy, badge, and title lights up only when your
+        stored record earns it.
       </p>
     </section>
   );
@@ -923,9 +5367,12 @@ function ActivityFeed({ data }: { data: State }) {
         color: d.winner === "you" ? "var(--gold)" : "var(--red)",
         text:
           d.winner === "you"
-            ? `Victory over ${d.opponent} — you took the ${d.wager + d.opponent_escrow}-coin pot`
-            : `${d.opponent} took the pot in your ${d.duration_label} duel`,
-        meta: `final score ${d.your_score ?? "—"} – ${d.opp_score ?? "—"} · ${fmtDate(d.completed_at)}`,
+            ? `Victory over ${d.opponent} — ${duelWinPhrase(d)}`
+            : `${duelLossPhrase(d)} (${d.duration_label} duel)`,
+        meta:
+          d.your_points != null && d.opp_points != null
+            ? `final points ${fmtPoints(d.your_points)} – ${fmtPoints(d.opp_points)} pts · ${fmtDate(d.completed_at)}`
+            : `final score ${d.your_score ?? "—"} – ${d.opp_score ?? "—"} · ${fmtDate(d.completed_at)}`,
       });
     } else if (d.status === "void" && d.completed_at) {
       items.push({
@@ -933,7 +5380,7 @@ function ActivityFeed({ data }: { data: State }) {
         at: new Date(d.completed_at).getTime(),
         icon: "shield",
         color: "var(--dim)",
-        text: `Duel vs ${d.opponent} voided — wager refunded`,
+        text: `Duel vs ${d.opponent} voided — ${d.wager > 0 ? "wager refunded" : "free entry, nothing to refund"}`,
         meta: fmtDate(d.completed_at),
       });
     }
@@ -1100,19 +5547,20 @@ function touchedLevel(
   });
 }
 
-function useCandles(range: CandleRange, limit?: number) {
+function useCandles(range: CandleRange, limit?: number, enabled = true) {
   return useQuery({
     queryKey: ["candles", range, limit ?? 0],
     queryFn: () =>
       api.getBtcCandles(limit != null ? { range, limit } : { range }),
     staleTime: 60_000,
+    enabled,
   });
 }
 
 // ---------- indicator settings (persisted server-side on the
 // player card via updateIndicatorSettings; getState returns them) --
 type IndicatorSettings = NonNullable<State["profile"]>["indicator_settings"];
-type IndicatorSection = "ema" | "rsi" | "macd" | "bb" | "stoch";
+type IndicatorSection = "ema" | "rsi" | "macd" | "bb" | "stoch" | "vwap" | "fib";
 
 const DEFAULT_INDICATOR_SETTINGS: IndicatorSettings = {
   emaOn: true,
@@ -1127,6 +5575,19 @@ const DEFAULT_INDICATOR_SETTINGS: IndicatorSettings = {
   stochKPeriod: 14,
   stochDPeriod: 3,
   oscillator: "rsi",
+  vwapOn: false,
+  vwapAnchor: "day",
+  vwapBands: false,
+  // ATR Risk Planner factory setup (mirrors the server defaults):
+  // ATR(14), 1.5x stop, 10-coin risk budget.
+  atrPeriod: 14,
+  atrMultiplier: 1.5,
+  atrRiskCoins: 10,
+  // Auto Fibonacci Levels factory setup (mirrors the server
+  // defaults): lines off, one-week lookback of 168 closed
+  // hourly candles.
+  fibOn: false,
+  fibLookback: 168,
 };
 
 // Labels ALWAYS carry the live settings — never a bare "RSI".
@@ -1139,6 +5600,20 @@ const bbLabel = (s: IndicatorSettings) =>
   `BB(${s.bbPeriod}, ${fmtStdDev(s.bbStdDev)})`;
 const stochLabel = (s: IndicatorSettings) =>
   `Stoch(${s.stochKPeriod}, ${s.stochDPeriod})`;
+// The VWAP chip always names its anchor — the anchor IS the
+// setting, so a bare "VWAP" would hide which average is drawn.
+const VWAP_ANCHOR_SHORT: Record<IndicatorSettings["vwapAnchor"], string> = {
+  day: "Day",
+  week: "Week",
+  month: "Month",
+  swing_high: "Swing↑",
+  swing_low: "Swing↓",
+};
+const vwapLabel = (s: IndicatorSettings) =>
+  `VWAP·${VWAP_ANCHOR_SHORT[s.vwapAnchor]}`;
+// The Fib chip always names its lookback in closed hourly candles
+// ("Fib·168" = the last week) — the lookback IS the setting.
+const fibLabel = (s: IndicatorSettings) => `Fib·${s.fibLookback}`;
 
 function BtcSparkline() {
   const q = useCandles("24H");
@@ -1170,7 +5645,6 @@ function BtcSparkline() {
   const up = closes[closes.length - 1]! >= closes[0]!;
   const scrubCandle = scrubIdx != null ? candles[scrubIdx] : undefined;
   const headPrice = scrubCandle ? scrubCandle.close : closes[closes.length - 1]!;
-
   const idxFromEvent = (e: ReactPointerEvent<HTMLDivElement>): number => {
     const rect = e.currentTarget.getBoundingClientRect();
     const ratio = clamp((e.clientX - rect.left) / Math.max(rect.width, 1), 0, 1);
@@ -1382,11 +5856,21 @@ function CoinSparkline({
         <p className="mono min-w-0 text-[11px] font-bold tracking-widest text-[var(--dim)] uppercase">
           {scrubPoint ? `Your coins · ${fmtDetroitTime(scrubPoint.t)} ET` : "Your coins · 24H"}
         </p>
-        <p className="mono shrink-0 text-sm font-bold whitespace-nowrap" style={{ color: lineColor }}>
-          {scrubPoint
-            ? `${Math.round(scrubPoint.total).toLocaleString()} coins`
-            : changeText}
-        </p>
+        {scrubPoint ? (
+          <p className="mono shrink-0 text-sm font-bold whitespace-nowrap" style={{ color: lineColor }}>
+            {`${Math.round(scrubPoint.total).toLocaleString()} coins`}
+          </p>
+        ) : (
+          <span
+            className="mono inline-flex h-6 shrink-0 items-center rounded-full px-2.5 text-[13px] font-bold whitespace-nowrap"
+            style={{
+              color: lineColor,
+              background: change < 0 ? "rgba(255,82,82,0.14)" : "rgba(198,241,53,0.14)",
+            }}
+          >
+            {change > 0 ? "▲ " : change < 0 ? "▼ " : ""}{changeText}
+          </span>
+        )}
       </div>
       <div
         className="relative mt-1.5 touch-pan-y select-none"
@@ -1569,6 +6053,341 @@ function stochasticSeries(cs: Candle[], kPeriod: number, dPeriod: number) {
     if (ok) d[i] = sum / dPeriod;
   }
   return { k, d };
+}
+
+// ---------- Anchored VWAP (Trade chart, main-chart overlay) ----------
+// The volume-weighted average price since an anchor the player
+// moves: session (midnight Detroit today), this week (Monday
+// midnight Detroit — the same Monday week the streaks use), this
+// month (the 1st, midnight Detroit), or the last hourly swing
+// high / low. Always computed from the REAL Coinbase HOURLY
+// candles and their volume — typical price (high+low+close)/3 ×
+// volume, accumulated from the anchor candle through the still-
+// forming current hour — whatever range or chart type is on
+// screen, so the line's value never depends on the display
+// granularity and Heikin-Ashi smoothing never touches it. The
+// ±1σ bands are the volume-weighted standard deviation of typical
+// price around the VWAP, accumulated the same way. If the fetched
+// hourly history doesn't reach back to the anchor, there is no
+// line at all — a truncated accumulation would be a different
+// average wearing the anchor's name.
+
+type VwapAnchor = IndicatorSettings["vwapAnchor"];
+
+type VwapPoint = { t: number; vwap: number; upper: number; lower: number };
+
+type VwapResult = {
+  anchor: VwapAnchor;
+  // Epoch seconds accumulation starts (the anchor candle's start
+  // for swing anchors; the Detroit midnight for calendar anchors).
+  startSec: number;
+  // Swing anchors only: the swing candle's extreme price.
+  swingPrice: number | null;
+  // One point per hourly candle from the anchor, cumulative.
+  points: VwapPoint[];
+  current: number;
+  upper: number;
+  lower: number;
+  // Close of the newest hourly candle — the price the % reading
+  // compares against the VWAP (same fetch, same instant).
+  lastClose: number;
+  candleCount: number;
+};
+
+// Detroit calendar helpers (client copies of the server's day-key
+// math — the anchor midnights must land on the same instants the
+// Daily Pick settles on).
+const DETROIT_DAY_PARTS = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/Detroit",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+function detroitDayKeyClient(d: Date): string {
+  const parts = DETROIT_DAY_PARTS.formatToParts(d);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+function addDaysKeyClient(key: string, delta: number): string {
+  const d = new Date(`${key}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + delta);
+  return d.toISOString().slice(0, 10);
+}
+function weekStartKeyClient(key: string): string {
+  const dow = new Date(`${key}T00:00:00Z`).getUTCDay(); // 0 = Sunday
+  return addDaysKeyClient(key, -((dow + 6) % 7));
+}
+// UTC epoch seconds of a Detroit midnight (day key, 00:00 Detroit).
+// Solved iteratively like the server's detroitWallToUtcMs — Detroit
+// midnights always fall on an exact UTC hour.
+function detroitMidnightSec(dayKey: string): number {
+  const [y = 1970, m = 1, d = 1] = dayKey.split("-").map(Number);
+  const targetLocalAsUtc = Date.UTC(y, m - 1, d, 0, 0, 0);
+  let utc = targetLocalAsUtc;
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Detroit",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+  for (let i = 0; i < 3; i++) {
+    const parts = fmt.formatToParts(new Date(utc));
+    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? "0");
+    const localAsUtc = Date.UTC(
+      get("year"),
+      get("month") - 1,
+      get("day"),
+      get("hour") % 24,
+      get("minute"),
+      get("second"),
+    );
+    const next = targetLocalAsUtc - (localAsUtc - utc);
+    if (next === utc) break;
+    utc = next;
+  }
+  return Math.floor(utc / 1000);
+}
+
+// Where accumulation starts for an anchor. Swing anchors scan the
+// hourly candles for the most recent swing: a candle whose high
+// (or low) is the extreme of its 11-candle neighbourhood (5
+// candles either side, so the swing is confirmed by the 5 hours
+// after it — a micro wiggle three candles ago never qualifies).
+// Accumulation includes the swing candle itself.
+function vwapAnchorStart(
+  hourly: Candle[],
+  anchor: VwapAnchor,
+  now: Date,
+): { startSec: number; swingPrice: number | null } | null {
+  if (anchor === "swing_high" || anchor === "swing_low") {
+    for (let i = hourly.length - 6; i >= 5; i--) {
+      const c = hourly[i]!;
+      let isSwing = true;
+      for (let j = i - 5; j <= i + 5; j++) {
+        if (j === i) continue;
+        const w = hourly[j]!;
+        if (anchor === "swing_high" ? w.high > c.high : w.low < c.low) {
+          isSwing = false;
+          break;
+        }
+      }
+      if (isSwing) {
+        return {
+          startSec: c.t,
+          swingPrice: anchor === "swing_high" ? c.high : c.low,
+        };
+      }
+    }
+    return null;
+  }
+  const todayKey = detroitDayKeyClient(now);
+  const key =
+    anchor === "day"
+      ? todayKey
+      : anchor === "week"
+        ? weekStartKeyClient(todayKey)
+        : `${todayKey.slice(0, 8)}01`;
+  return { startSec: detroitMidnightSec(key), swingPrice: null };
+}
+
+function computeVwap(
+  hourly: Candle[],
+  anchor: VwapAnchor,
+  now: Date,
+): VwapResult | null {
+  if (hourly.length === 0) return null;
+  const start = vwapAnchorStart(hourly, anchor, now);
+  if (!start) return null;
+  // Coverage check: the fetched history must reach the anchor.
+  // (Calendar anchors sit on exact UTC hours and hourly candles
+  // start on UTC hours, so the anchor candle starts exactly at
+  // startSec when coverage is complete.)
+  if (hourly[0]!.t > start.startSec) return null;
+  const points: VwapPoint[] = [];
+  let pv = 0;
+  let pvv = 0;
+  let vol = 0;
+  for (const c of hourly) {
+    if (c.t < start.startSec) continue;
+    const tp = (c.high + c.low + c.close) / 3;
+    pv += tp * c.volume;
+    pvv += tp * tp * c.volume;
+    vol += c.volume;
+    if (vol <= 0) continue;
+    const vwap = pv / vol;
+    const variance = Math.max(pvv / vol - vwap * vwap, 0);
+    const sigma = Math.sqrt(variance);
+    points.push({ t: c.t, vwap, upper: vwap + sigma, lower: vwap - sigma });
+  }
+  const last = points[points.length - 1];
+  if (!last) return null;
+  return {
+    anchor,
+    startSec: start.startSec,
+    swingPrice: start.swingPrice,
+    points,
+    current: last.vwap,
+    upper: last.upper,
+    lower: last.lower,
+    lastClose: hourly[hourly.length - 1]!.close,
+    candleCount: points.length,
+  };
+}
+
+// Plain-words anchor description for the settings sheet — where
+// the accumulation actually starts, in Detroit time.
+function vwapAnchorDescription(v: VwapResult): string {
+  const when = `${fmtDetroitTime(v.startSec)} ET`;
+  switch (v.anchor) {
+    case "day":
+      return `anchored at midnight Detroit today (${when})`;
+    case "week":
+      return `anchored at midnight Detroit on Monday (${when})`;
+    case "month":
+      return `anchored at midnight Detroit on the 1st (${when})`;
+    case "swing_high":
+      return `anchored at the last swing high — $${v.swingPrice != null ? fmtPrice(v.swingPrice) : "—"} at ${when}, the highest high of its 11-candle neighbourhood`;
+    case "swing_low":
+      return `anchored at the last swing low — $${v.swingPrice != null ? fmtPrice(v.swingPrice) : "—"} at ${when}, the lowest low of its 11-candle neighbourhood`;
+  }
+}
+
+
+// ---------- Auto Fibonacci Levels (Trade chart, main-chart overlay) --
+// Retracement levels anchored to the swing the player can see: the
+// highest high and lowest low of the last `lookback` CLOSED hourly
+// Coinbase candles (the still-forming hour never anchors — its
+// high/low can still move). Whichever extreme came LAST is the end
+// of the swing: a low followed by a high is an up-swing and the
+// levels measure the pullback down from the high (0 at the high,
+// 1 at the low); a high followed by a low is a down-swing and the
+// levels measure the bounce up from the low (0 at the low, 1 at
+// the high). Either way 0.618 is the deep-retracement line traders
+// watch. Pure derivation from the fetched candles — nothing is
+// stored beyond the on/off + lookback settings, and drawing the
+// lines places no order and moves no coins. If the fetched history
+// holds fewer closed candles than the lookback asks for, there is
+// no result at all — a shorter window wearing the lookback's name
+// would anchor to the wrong swing.
+
+const FIB_RATIOS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1] as const;
+
+type FibLevel = { ratio: number; price: number };
+
+type FibResult = {
+  lookback: number;
+  direction: "up" | "down";
+  swingHigh: number;
+  swingHighT: number; // epoch seconds the anchor candle started
+  swingLow: number;
+  swingLowT: number;
+  // 0 → 1 in retracement order (0 = swing end, 1 = swing origin).
+  levels: FibLevel[];
+  // Newest hourly candle's close (the still-forming hour included)
+  // — the price the plain-words read compares against the levels,
+  // from the same fetch as the anchors.
+  price: number;
+  nearest: FibLevel;
+};
+
+function computeFib(
+  hourly: Candle[],
+  lookback: number,
+  nowMs: number,
+): FibResult | null {
+  const nowSec = Math.floor(nowMs / 1000);
+  const closed = hourly.filter((c) => c.t + 3600 <= nowSec);
+  if (closed.length < lookback || hourly.length === 0) return null;
+  const window = closed.slice(closed.length - lookback);
+  let hi = window[0]!;
+  let lo = window[0]!;
+  for (const c of window) {
+    if (c.high > hi.high) hi = c;
+    if (c.low < lo.low) lo = c;
+  }
+  const range = hi.high - lo.low;
+  if (!(range > 0)) return null;
+  const direction: FibResult["direction"] = hi.t >= lo.t ? "up" : "down";
+  const levels = FIB_RATIOS.map((ratio) => ({
+    ratio,
+    price:
+      direction === "up"
+        ? hi.high - ratio * range
+        : lo.low + ratio * range,
+  }));
+  const price = hourly[hourly.length - 1]!.close;
+  let nearest = levels[0]!;
+  for (const lvl of levels) {
+    if (Math.abs(lvl.price - price) < Math.abs(nearest.price - price)) {
+      nearest = lvl;
+    }
+  }
+  return {
+    lookback,
+    direction,
+    swingHigh: hi.high,
+    swingHighT: hi.t,
+    swingLow: lo.low,
+    swingLowT: lo.t,
+    levels,
+    price,
+    nearest,
+  };
+}
+
+const fmtFibRatio = (ratio: number) =>
+  ratio === 0 ? "0" : ratio === 1 ? "1" : ratio.toFixed(3);
+
+// Which two levels price sits between, in plain words — the
+// settings sheet's headline fact. Levels sorted high → low price;
+// price beyond either anchor says so instead of pretending a
+// bracket exists.
+function fibBetweenLine(fib: FibResult): string {
+  const byPrice = [...fib.levels].sort((a, b) => b.price - a.price);
+  const top = byPrice[0]!;
+  const bottom = byPrice[byPrice.length - 1]!;
+  if (fib.price > top.price) {
+    return `Price $${fmtPrice(fib.price)} is above every level — past the swing high ($${fmtPrice(fib.swingHigh)}).`;
+  }
+  if (fib.price < bottom.price) {
+    return `Price $${fmtPrice(fib.price)} is below every level — past the swing low ($${fmtPrice(fib.swingLow)}).`;
+  }
+  for (let i = 0; i < byPrice.length - 1; i++) {
+    const upper = byPrice[i]!;
+    const lower = byPrice[i + 1]!;
+    if (fib.price <= upper.price && fib.price >= lower.price) {
+      return `Price $${fmtPrice(fib.price)} sits between the ${fmtFibRatio(lower.ratio)} level ($${fmtPrice(lower.price)}) and the ${fmtFibRatio(upper.ratio)} level ($${fmtPrice(upper.price)}) — nearest is ${fmtFibRatio(fib.nearest.ratio)} at $${fmtPrice(fib.nearest.price)}.`;
+    }
+  }
+  return `Price $${fmtPrice(fib.price)} — nearest level is ${fmtFibRatio(fib.nearest.ratio)} at $${fmtPrice(fib.nearest.price)}.`;
+}
+
+// The plain-words read: what holding (or losing) the deep 0.618
+// line means for THIS swing's direction. Levels are watched
+// prices, not promises — the sentence says so every time.
+function fibPlainRead(fib: FibResult): string {
+  const deep = fib.levels.find((l) => l.ratio === 0.618)!;
+  const deeper = fib.levels.find((l) => l.ratio === 0.786)!;
+  if (fib.direction === "up") {
+    if (fib.price >= deep.price) {
+      return "Price is holding above the 0.618 level — buyers defending the deeper pullback; levels are watched prices, not promises.";
+    }
+    if (fib.price >= deeper.price) {
+      return "Price slipped below the 0.618 level and is holding above 0.786 — a deeper pullback; levels are watched prices, not promises.";
+    }
+    return "Price is below the 0.786 level — most of the up-swing has retraced; levels are watched prices, not promises.";
+  }
+  if (fib.price <= deep.price) {
+    return "Price is holding below the 0.618 level — sellers defending the deeper bounce; levels are watched prices, not promises.";
+  }
+  if (fib.price <= deeper.price) {
+    return "Price pushed above the 0.618 level and is holding below 0.786 — a deeper bounce; levels are watched prices, not promises.";
+  }
+  return "Price is above the 0.786 level — most of the down-swing has retraced; levels are watched prices, not promises.";
 }
 
 // ---------- Pattern Radar (Trade chart) ----------
@@ -1794,6 +6613,12 @@ type ChartRead = {
   priceVsEmaPct: number | null;
   macdHist: number | null;
   stochK: number | null;
+  // Anchored VWAP, cited only while its line is on (null when
+  // off or uncomputable) — context for the tally, never a vote.
+  vwap: { label: string; value: number; pct: number } | null;
+  // Auto Fibonacci nearest level, cited only while its lines are
+  // on (null when off or uncomputable) — context, never a vote.
+  fib: { label: string; ratio: number; value: number; pct: number } | null;
   pattern: PatternHit | null;
   verdict: "buy" | "sell" | "wait";
   confidence: number;
@@ -1808,6 +6633,8 @@ function computeChartRead(
   full: Candle[],
   settings: IndicatorSettings,
   hits: PatternHit[],
+  vwap: VwapResult | null,
+  fib: FibResult | null,
 ): ChartRead | null {
   if (visible.length < 6 || full.length < 6) return null;
   const last = visible[visible.length - 1]!;
@@ -1892,6 +6719,39 @@ function computeChartRead(
   } else {
     reasons.push("No classic pattern in these candles (0)");
   }
+  // VWAP context (0 points — the tally's five signals are
+  // unchanged): where price sits against the average price paid
+  // since the player's anchor, cited only while the line is on.
+  const vwapRead =
+    settings.vwapOn && vwap && vwap.current > 0
+      ? {
+          label: vwapLabel(settings),
+          value: vwap.current,
+          pct: ((lastPrice - vwap.current) / vwap.current) * 100,
+        }
+      : null;
+  if (vwapRead) {
+    reasons.push(
+      `Price is ${Math.abs(vwapRead.pct).toFixed(1)}% ${vwapRead.pct >= 0 ? "above" : "below"} your ${vwapRead.label} — buyers since the anchor are ${vwapRead.pct >= 0 ? "in profit" : "underwater"} on average (0)`,
+    );
+  }
+  // Fib context (0 points, same discipline as VWAP): the nearest
+  // retracement level of the player's own lookback swing, cited
+  // only while the lines are on the chart.
+  const fibRead =
+    settings.fibOn && fib
+      ? {
+          label: fibLabel(settings),
+          ratio: fib.nearest.ratio,
+          value: fib.nearest.price,
+          pct: ((lastPrice - fib.nearest.price) / fib.nearest.price) * 100,
+        }
+      : null;
+  if (fibRead) {
+    reasons.push(
+      `Nearest ${fibRead.label} level is ${fmtFibRatio(fibRead.ratio)} at $${fmtPrice(fibRead.value)} — price is ${Math.abs(fibRead.pct).toFixed(1)}% ${fibRead.pct >= 0 ? "above" : "below"} it; levels are watched prices, not promises (0)`,
+    );
+  }
   const verdict: ChartRead["verdict"] =
     score >= 3 ? "buy" : score <= -3 ? "sell" : "wait";
   const confidence =
@@ -1919,6 +6779,8 @@ function computeChartRead(
     priceVsEmaPct,
     macdHist,
     stochK,
+    vwap: vwapRead,
+    fib: fibRead,
     pattern,
     verdict,
     confidence,
@@ -1926,6 +6788,484 @@ function computeChartRead(
     reasons,
     flipLine,
     lastPrice,
+  };
+}
+
+// ---------- Timeframe Check — multi-timeframe confluence ----------
+// Do the 1H, 4H and 1D trends agree? Computed ENTIRELY from real
+// Coinbase hourly candles, CLOSED candles only — the still-forming
+// hour never counts, and neither do the still-forming 4H bucket or
+// today's Detroit day. Nothing is stored; the sheet recomputes from
+// a fresh fetch on every open.
+//   1H — the closed hourly candles themselves.
+//   4H — aggregated from closed hourly candles into buckets that
+//        start at 00/04/08/12/16/20 UTC (the exchange convention);
+//        only complete 4-hour buckets count.
+//   1D — aggregated from closed hourly candles into Detroit
+//        midnight-to-midnight buckets; only complete Detroit days
+//        count (23/25-hour DST days included at their real length).
+// Both anchors are stated in the sheet so every number can be
+// hand-checked. Each timeframe scores −2…+2:
+//   trend point    +1 when price > EMA9 > EMA21 > EMA50 (full
+//                  bullish stack), −1 for the mirror stack, else 0.
+//   momentum point +1 when RSI at the player's OWN live period is
+//                  above 50, −1 below 50, 0 exactly on it.
+// The three rows sum to a −6…+6 confluence headline. EMA/RSI use
+// the game's own emaSeries/rsiSeries math over the full fetched
+// history (the sheet states the candle counts), so changing the
+// RSI period genuinely changes the values.
+
+type TfCandle = { t: number; close: number; endSec: number };
+
+type TimeframeRow = {
+  tf: "1H" | "4H" | "1D";
+  candleCount: number; // closed candles of this timeframe used
+  lastClose: number;
+  lastClosedAt: number; // epoch sec the newest candle closed
+  ema9: number | null;
+  ema21: number | null;
+  ema50: number | null;
+  ordering: string; // "Price > EMA9 > EMA21 > EMA50"
+  alignment: "up" | "down" | "mixed";
+  trendPoint: number | null; // −1 | 0 | +1, null = not enough history
+  rsi: number | null;
+  momentumPoint: number | null; // −1 | 0 | +1, null = not enough history
+  score: number | null; // −2…+2 when both points exist
+};
+
+type TimeframeCheck = {
+  rows: TimeframeRow[];
+  total: number | null; // −6…+6 when every row scored
+  headline: string;
+  asOfSec: number; // close of the newest closed hourly candle
+  hourlyCount: number; // closed hourly candles the check ran on
+  formingExcluded: boolean; // a still-forming hour was left out
+};
+
+function aggregate4h(closed: Candle[]): TfCandle[] {
+  const buckets = new Map<number, Candle[]>();
+  for (const c of closed) {
+    const key = Math.floor(c.t / 14400) * 14400;
+    const list = buckets.get(key);
+    if (list) list.push(c);
+    else buckets.set(key, [c]);
+  }
+  const out: TfCandle[] = [];
+  for (const [key, list] of [...buckets.entries()].sort((a, b) => a[0] - b[0])) {
+    // Complete buckets only: all four hours present, in order. The
+    // current bucket is still forming and any history gap leaves a
+    // short bucket — both are excluded, never padded.
+    if (list.length !== 4) continue;
+    if (!list.every((c, i) => c.t === key + i * 3600)) continue;
+    out.push({ t: key, close: list[3]!.close, endSec: key + 14400 });
+  }
+  return out;
+}
+
+function aggregateDetroitDays(closed: Candle[], now: Date): TfCandle[] {
+  const todayKey = detroitDayKeyClient(now);
+  const buckets = new Map<string, Candle[]>();
+  for (const c of closed) {
+    const key = detroitDayKeyClient(new Date(c.t * 1000));
+    const list = buckets.get(key);
+    if (list) list.push(c);
+    else buckets.set(key, [c]);
+  }
+  const out: TfCandle[] = [];
+  for (const [key, list] of [...buckets.entries()].sort((a, b) =>
+    a[0] < b[0] ? -1 : 1,
+  )) {
+    // Complete Detroit days only: today is still forming, and the
+    // oldest fetched day may start mid-day. A day counts when it
+    // holds every hour from its Detroit midnight to the next one
+    // (23 or 25 on DST days — the real length, checked exactly).
+    if (key >= todayKey) continue;
+    const startSec = detroitMidnightSec(key);
+    const endSec = detroitMidnightSec(addDaysKeyClient(key, 1));
+    const expectedHours = Math.round((endSec - startSec) / 3600);
+    if (list.length !== expectedHours) continue;
+    if (list[0]!.t !== startSec) continue;
+    if (list[list.length - 1]!.t !== startSec + (expectedHours - 1) * 3600)
+      continue;
+    out.push({ t: startSec, close: list[list.length - 1]!.close, endSec });
+  }
+  return out;
+}
+
+function timeframeRow(
+  tf: TimeframeRow["tf"],
+  cs: TfCandle[],
+  rsiPeriod: number,
+): TimeframeRow {
+  const closes = cs.map((c) => c.close);
+  const last = cs[cs.length - 1];
+  const lastClose = last?.close ?? 0;
+  const ema9 = lastNum(emaSeries(closes, 9));
+  const ema21 = lastNum(emaSeries(closes, 21));
+  const ema50 = lastNum(emaSeries(closes, 50));
+  const rsi = lastNum(rsiSeries(closes, rsiPeriod));
+  let ordering = "Not enough closed candles for EMA50 yet";
+  let alignment: TimeframeRow["alignment"] = "mixed";
+  let trendPoint: number | null = null;
+  if (ema9 != null && ema21 != null && ema50 != null && last) {
+    const entries = [
+      { label: "Price", v: lastClose },
+      { label: "EMA9", v: ema9 },
+      { label: "EMA21", v: ema21 },
+      { label: "EMA50", v: ema50 },
+    ].sort((a, b) => b.v - a.v);
+    ordering = entries
+      .map((e, i) => {
+        if (i === 0) return e.label;
+        const prev = entries[i - 1]!;
+        return `${e.v === prev.v ? "=" : ">"} ${e.label}`;
+      })
+      .join(" ");
+    if (lastClose > ema9 && ema9 > ema21 && ema21 > ema50) {
+      alignment = "up";
+      trendPoint = 1;
+    } else if (lastClose < ema9 && ema9 < ema21 && ema21 < ema50) {
+      alignment = "down";
+      trendPoint = -1;
+    } else {
+      alignment = "mixed";
+      trendPoint = 0;
+    }
+  }
+  const momentumPoint =
+    rsi == null ? null : rsi > 50 ? 1 : rsi < 50 ? -1 : 0;
+  return {
+    tf,
+    candleCount: cs.length,
+    lastClose,
+    lastClosedAt: last?.endSec ?? 0,
+    ema9,
+    ema21,
+    ema50,
+    ordering,
+    alignment,
+    trendPoint,
+    rsi,
+    momentumPoint,
+    score:
+      trendPoint != null && momentumPoint != null
+        ? trendPoint + momentumPoint
+        : null,
+  };
+}
+
+function computeTimeframeCheck(
+  hourly: Candle[],
+  rsiPeriod: number,
+  nowMs: number,
+): TimeframeCheck | null {
+  const nowSec = Math.floor(nowMs / 1000);
+  const closed = hourly
+    .filter((c) => c.t + 3600 <= nowSec)
+    .sort((a, b) => a.t - b.t);
+  if (closed.length === 0) return null;
+  const now = new Date(nowMs);
+  const rows = [
+    timeframeRow(
+      "1H",
+      closed.map((c) => ({ t: c.t, close: c.close, endSec: c.t + 3600 })),
+      rsiPeriod,
+    ),
+    timeframeRow("4H", aggregate4h(closed), rsiPeriod),
+    timeframeRow("1D", aggregateDetroitDays(closed, now), rsiPeriod),
+  ];
+  const total = rows.every((r) => r.score != null)
+    ? rows.reduce((s, r) => s + (r.score ?? 0), 0)
+    : null;
+  const word = (r: TimeframeRow) =>
+    r.score == null ? "unscored" : r.score > 0 ? "up" : r.score < 0 ? "down" : "flat";
+  const [w1, w4, wD] = [word(rows[0]!), word(rows[1]!), word(rows[2]!)];
+  const hasPos = rows.some((r) => (r.score ?? 0) > 0);
+  const hasNeg = rows.some((r) => (r.score ?? 0) < 0);
+  let headline: string;
+  if (total == null) {
+    headline = "Not enough closed history to score every timeframe yet";
+  } else if (!hasPos && !hasNeg) {
+    headline = "Flat — no timeframe is leaning either way";
+  } else if (hasPos && hasNeg) {
+    headline = `Mixed — 1H ${w1}, 4H ${w4}, 1D ${wD} — they disagree`;
+  } else if (rows.every((r) => (r.score ?? 0) > 0)) {
+    headline =
+      total >= 5
+        ? "Strong up — all timeframes aligned"
+        : "Up — every timeframe leaning up";
+  } else if (rows.every((r) => (r.score ?? 0) < 0)) {
+    headline =
+      total <= -5
+        ? "Strong down — all timeframes aligned"
+        : "Down — every timeframe leaning down";
+  } else if (total > 0) {
+    headline = `Leaning up — 1H ${w1}, 4H ${w4}, 1D ${wD}`;
+  } else {
+    headline = `Leaning down — 1H ${w1}, 4H ${w4}, 1D ${wD}`;
+  }
+  return {
+    rows,
+    total,
+    headline,
+    asOfSec: closed[closed.length - 1]!.t + 3600,
+    hourlyCount: closed.length,
+    formingExcluded: hourly.some((c) => c.t + 3600 > nowSec),
+  };
+}
+
+// Signed score display: +2, 0, −1 (real minus sign, like the rest
+// of the game's P/L copy).
+function fmtSigned(n: number): string {
+  return n > 0 ? `+${n}` : n < 0 ? `−${Math.abs(n)}` : "0";
+}
+
+
+// ---------- ATR Risk Planner (Trade -> Read -> ATR Risk Planner) --
+// How much BTC has been moving, turned into a sized plan. Computed
+// ENTIRELY from real Coinbase HOURLY candles, CLOSED only — the
+// still-forming hour never counts. ATR is Wilder-smoothed (the
+// classic): true range = max(high-low, |high-prevClose|,
+// |low-prevClose|); the first ATR is the simple mean of the first
+// `period` true ranges, then ATR = (ATR*(period-1) + TR) / period
+// through the newest closed candle. The plan is solved against the
+// LIVE Coinbase spot price: stop = live - multiplier*ATR, 1R/2R
+// targets mirror that distance above live, and the whole-coin buy
+// size risks exactly the player's flat-coin budget if the stop is
+// hit — size = floor(budget * livePrice / stopDistance), because a
+// coin spent buys 1/livePrice BTC and a stopDistance fall loses
+// stopDistance/livePrice of every coin in. The size is capped at
+// the free wallet and the cap is labeled, never silent. Nothing is
+// ordered and no coins move; the bracket flow is where a stop
+// becomes real after an actual buy.
+
+type AtrPlan = {
+  atr: number;
+  atrPct: number; // ATR as % of live price
+  period: number;
+  multiplier: number;
+  riskCoins: number;
+  livePrice: number;
+  stopDistance: number;
+  stop: number;
+  target1: number;
+  target2: number;
+  formulaSize: number; // whole coins before the wallet cap
+  size: number; // whole coins after the cap — never above free wallet
+  capped: boolean;
+  actualRisk: number; // coins lost if the stop is hit at `size`
+  asOfSec: number; // close of the newest closed hourly candle
+  candleCount: number; // closed hourly candles the ATR ran on
+  formingExcluded: boolean;
+};
+
+function computeAtrPlan(
+  hourly: Candle[],
+  settings: IndicatorSettings,
+  livePrice: number,
+  freeWallet: number,
+  nowMs: number,
+): AtrPlan | null {
+  const period = settings.atrPeriod;
+  if (!(livePrice > 0) || period < 1) return null;
+  const nowSec = Math.floor(nowMs / 1000);
+  const closed = hourly
+    .filter((c) => c.t + 3600 <= nowSec)
+    .sort((a, b) => a.t - b.t);
+  // Wilder needs `period` true ranges, i.e. period+1 closed candles.
+  if (closed.length < period + 1) return null;
+  const trueRanges: number[] = [];
+  for (let i = 1; i < closed.length; i++) {
+    const c = closed[i]!;
+    const prevClose = closed[i - 1]!.close;
+    trueRanges.push(
+      Math.max(c.high - c.low, Math.abs(c.high - prevClose), Math.abs(c.low - prevClose)),
+    );
+  }
+  let atr = trueRanges.slice(0, period).reduce((sum, v) => sum + v, 0) / period;
+  for (let i = period; i < trueRanges.length; i++) {
+    atr = (atr * (period - 1) + trueRanges[i]!) / period;
+  }
+  if (!(atr > 0)) return null;
+  const stopDistance = atr * settings.atrMultiplier;
+  const formulaSize = Math.floor(
+    (settings.atrRiskCoins * livePrice) / stopDistance,
+  );
+  const size = Math.max(0, Math.min(formulaSize, Math.floor(freeWallet)));
+  return {
+    atr,
+    atrPct: (atr / livePrice) * 100,
+    period,
+    multiplier: settings.atrMultiplier,
+    riskCoins: settings.atrRiskCoins,
+    livePrice,
+    stopDistance,
+    stop: livePrice - stopDistance,
+    target1: livePrice + stopDistance,
+    target2: livePrice + 2 * stopDistance,
+    formulaSize,
+    size,
+    capped: formulaSize > size,
+    actualRisk: (size * stopDistance) / livePrice,
+    asOfSec: closed[closed.length - 1]!.t + 3600,
+    candleCount: closed.length,
+    formingExcluded: hourly.some((c) => c.t + 3600 > nowSec),
+  };
+}
+
+// ---------- Visible-Range Volume Profile (Trade -> Read) ----------
+// "Where the trading actually happened": volume-by-price over the
+// hourly candles spanning the chart range the player selected
+// (24H = 24 closed hours, 7D = 168, 1M = 720). CLOSED hourly
+// candles only — the still-forming hour is excluded, like the
+// Timeframe Check and ATR planner, so the numbers hold still and
+// can be hand-checked against Coinbase exactly. The window's
+// low-to-high span is cut into 24 equal price buckets; each
+// candle's WHOLE volume lands in the one bucket holding its
+// typical price (high + low + close) / 3 — the allocation rule is
+// stated in the sheet. The Point of Control is the heaviest
+// bucket (its line sits at the bucket midpoint); the 70% Value
+// Area grows from the POC to the heavier neighbouring bucket
+// (both on a tie) until it holds at least 70% of the window's
+// volume, and VAH / VAL are that area's top / bottom bucket
+// edges. Pure derivation from the fetched candles: nothing is
+// stored and opening it places no order and moves no coins.
+
+const VOLUME_PROFILE_BUCKETS = 24;
+
+// Bucket volumes always to the cent of a BTC, so the sheet's
+// numbers can be matched against a hand recompute exactly.
+function fmtVolumeBtc(n: number): string {
+  return n.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+type VolumeProfileBucket = {
+  index: number; // 0 = lowest price bucket
+  low: number;
+  high: number;
+  mid: number;
+  volume: number; // BTC
+  sharePct: number; // % of the window's total volume
+  inValueArea: boolean;
+  isPoc: boolean;
+};
+
+type VolumeProfile = {
+  buckets: VolumeProfileBucket[]; // ascending by price
+  bucketCount: number;
+  bucketWidth: number;
+  rangeLow: number;
+  rangeHigh: number;
+  totalVolume: number;
+  poc: VolumeProfileBucket;
+  vah: number; // top edge of the value area's highest bucket
+  val: number; // bottom edge of the value area's lowest bucket
+  valueAreaSharePct: number; // actual share, >= 70
+  candleCount: number; // closed hourly candles in the window
+  windowStartSec: number; // start of the oldest candle used
+  windowEndSec: number; // close of the newest closed candle used
+  latestPrice: number; // close of the newest closed candle
+  priceVsValue: "above" | "below" | "inside";
+};
+
+function computeVolumeProfile(
+  hourly: Candle[],
+  windowHours: number,
+  nowMs: number,
+): VolumeProfile | null {
+  const nowSec = Math.floor(nowMs / 1000);
+  const closed = hourly
+    .filter((c) => c.t + 3600 <= nowSec)
+    .sort((a, b) => a.t - b.t)
+    .slice(-windowHours);
+  if (closed.length < 2) return null;
+  const rangeLow = Math.min(...closed.map((c) => c.low));
+  const rangeHigh = Math.max(...closed.map((c) => c.high));
+  if (!(rangeHigh > rangeLow)) return null;
+  const bucketWidth = (rangeHigh - rangeLow) / VOLUME_PROFILE_BUCKETS;
+  const volumes = new Array<number>(VOLUME_PROFILE_BUCKETS).fill(0);
+  let totalVolume = 0;
+  for (const c of closed) {
+    const typical = (c.high + c.low + c.close) / 3;
+    const idx = clamp(
+      Math.floor((typical - rangeLow) / bucketWidth),
+      0,
+      VOLUME_PROFILE_BUCKETS - 1,
+    );
+    volumes[idx] = (volumes[idx] ?? 0) + c.volume;
+    totalVolume += c.volume;
+  }
+  if (!(totalVolume > 0)) return null;
+  // POC: the heaviest bucket; the first (lowest) one wins a tie.
+  let pocIndex = 0;
+  for (let i = 1; i < VOLUME_PROFILE_BUCKETS; i++) {
+    if ((volumes[i] ?? 0) > (volumes[pocIndex] ?? 0)) pocIndex = i;
+  }
+  // Value area: grow from the POC toward the heavier neighbour
+  // (both sides on an exact tie) until >= 70% of total volume.
+  let vaLow = pocIndex;
+  let vaHigh = pocIndex;
+  let vaVolume = volumes[pocIndex] ?? 0;
+  while (
+    vaVolume < totalVolume * 0.7 &&
+    (vaLow > 0 || vaHigh < VOLUME_PROFILE_BUCKETS - 1)
+  ) {
+    const below = vaLow > 0 ? (volumes[vaLow - 1] ?? 0) : null;
+    const above =
+      vaHigh < VOLUME_PROFILE_BUCKETS - 1 ? (volumes[vaHigh + 1] ?? 0) : null;
+    if (below != null && (above == null || below > above)) {
+      vaLow -= 1;
+      vaVolume += below;
+    } else if (above != null && (below == null || above > below)) {
+      vaHigh += 1;
+      vaVolume += above;
+    } else if (below != null && above != null) {
+      vaLow -= 1;
+      vaHigh += 1;
+      vaVolume += below + above;
+    } else {
+      break;
+    }
+  }
+  const buckets: VolumeProfileBucket[] = volumes.map((volume, i) => {
+    const low = rangeLow + i * bucketWidth;
+    const high = low + bucketWidth;
+    return {
+      index: i,
+      low,
+      high,
+      mid: (low + high) / 2,
+      volume,
+      sharePct: (volume / totalVolume) * 100,
+      inValueArea: i >= vaLow && i <= vaHigh,
+      isPoc: i === pocIndex,
+    };
+  });
+  const poc = buckets[pocIndex]!;
+  const vah = rangeLow + (vaHigh + 1) * bucketWidth;
+  const val = rangeLow + vaLow * bucketWidth;
+  const newest = closed[closed.length - 1]!;
+  const latestPrice = newest.close;
+  return {
+    buckets,
+    bucketCount: VOLUME_PROFILE_BUCKETS,
+    bucketWidth,
+    rangeLow,
+    rangeHigh,
+    totalVolume,
+    poc,
+    vah,
+    val,
+    valueAreaSharePct: (vaVolume / totalVolume) * 100,
+    candleCount: closed.length,
+    windowStartSec: closed[0]!.t,
+    windowEndSec: newest.t + 3600,
+    latestPrice,
+    priceVsValue:
+      latestPrice > vah ? "above" : latestPrice < val ? "below" : "inside",
   };
 }
 
@@ -2008,8 +7348,17 @@ function MarketChart({
   onSetBracketLeg,
   highlightTs,
   readLevels,
+  atrLevels,
+  vpLevels,
   setupLevels,
   onMoveSetupLine,
+  vwap,
+  vwapLoading,
+  fib,
+  fibLoading,
+  entryPrice,
+  entryDrawKey = 0,
+  candleTheme = "classic",
 }: {
   // Full fetched history (up to 300 real Coinbase candles): the
   // indicators compute over ALL of it so long periods (RSI(100),
@@ -2049,6 +7398,20 @@ function MarketChart({
   // passes null the moment it closes — same overlay discipline as
   // the Pattern Radar highlight).
   readLevels?: { support: number; resistance: number } | null;
+  // ATR Risk Planner levels: the planned stop (red) and 2R target
+  // (lime), drawn ONLY while the planner sheet is open (the parent
+  // passes null the moment it closes — same overlay discipline as
+  // the read levels). Unlike the other level families these always
+  // join the scale: the sheet promises both lines on the chart, and
+  // a wide multiplier must never silently drop the stop.
+  atrLevels?: { stop: number; target2: number } | null;
+  // Visible-Range Volume Profile levels: the Point of Control
+  // (lime) and the 70% Value Area edges VAH / VAL (violet dashed),
+  // drawn ONLY while the profile sheet is open (the parent passes
+  // null the moment it closes — same overlay discipline as the
+  // read / ATR levels). Like the ATR levels they always join the
+  // scale: the sheet promises all three lines on the chart.
+  vpLevels?: { poc: number; vah: number; val: number } | null;
   // Setup of the Day levels copied onto the chart: the entry zone
   // (violet band), stop (red dashed) and target (lime dashed), with
   // gutter tags. Purely drawn state — the lines place no order and
@@ -2060,6 +7423,33 @@ function MarketChart({
     which: "entryLow" | "entryHigh" | "stop" | "target",
     level: number,
   ) => void;
+  // Anchored VWAP computed from the real hourly candles (see
+  // computeVwap) — drawn on the main chart only while
+  // settings.vwapOn, mapped onto the display candles by time so
+  // the 7D / 1M views show the same hourly accumulation.
+  vwap?: VwapResult | null;
+  vwapLoading?: boolean;
+  // Auto Fibonacci Levels computed from the real closed hourly
+  // candles (see computeFib) — drawn on the main chart only while
+  // settings.fibOn. The levels always join the scale (like the ATR
+  // / volume-profile lines): the player turned them on to see the
+  // whole swing, so no level is silently dropped off-chart.
+  fib?: FibResult | null;
+  fibLoading?: boolean;
+  // The open position's average entry (real avg_cost from stored
+  // state): drawn as a solid white line with an AVG gutter tag
+  // while a position is open. entryDrawKey is the fill moment's
+  // id — when it changes on a real fill, the line draws itself in
+  // (A5.5); 0 means draw it plainly.
+  entryPrice?: number | null;
+  entryDrawKey?: number;
+  // Candle theme (Templates sheet): recolors ONLY these candles
+  // (and Heikin-Ashi, which is candles too). Classic is the locked
+  // lime/red; blue_orange is the color-blind set; hollow reads by
+  // fill — hollow up, solid down, no hue needed. Lines, gutter
+  // tags, the oscillator pane, and every other surface keep the
+  // locked look whatever this is set to.
+  candleTheme?: CandleTheme;
 }) {
   // Scrubbing (Robinhood grammar via 60fps): finger tracks 1:1, the
   // crosshair snaps to the nearest candle, and the parent swaps its
@@ -2100,12 +7490,37 @@ function MarketChart({
   const stochNow = lastNum(stoch.k);
   const bbUpperNow = lastNum(bb.upper);
   const bbLowerNow = lastNum(bb.lower);
+  // VWAP points mapped onto the display window: each display
+  // candle takes the cumulative value through the last hourly
+  // candle that starts inside it (for the 24H view that's the
+  // candle itself; for 6-hour / daily candles it's the hourly
+  // accumulation at their close). Candles that end before the
+  // anchor get no point — the line starts at the anchor.
+  const vwapOn = settings.vwapOn && vwap != null;
+  const fibOn = settings.fibOn && fib != null;
+  const displayGranSec =
+    display.length > 1 ? display[1]!.t - display[0]!.t : 3600;
+  const vwapDisplay: Array<VwapPoint | null> = display.map((c) => {
+    if (!vwapOn || !vwap) return null;
+    let found: VwapPoint | null = null;
+    for (const pt of vwap.points) {
+      if (pt.t < c.t + displayGranSec) found = pt;
+      else break;
+    }
+    // A point from before this candle only counts once the anchor
+    // has been reached inside (or before) this candle's span.
+    return found && found.t + 3600 > c.t ? found : null;
+  });
+  const vwapNow = vwapOn && vwap ? vwap.current : null;
   const lastClose = display[display.length - 1]!.close;
   const highlightSet = new Set(highlightTs ?? []);
   const highlightCount = display.filter((c) => highlightSet.has(c.t)).length;
 
   const W = 360;
-  const GUTTER = 62;
+  // The gutter widens while Fib is on: its tags carry the ratio
+  // AND the exact cent price ("0.618 84,123.45"), which needs the
+  // room; every other tag family keeps the standard gutter.
+  const GUTTER = fibOn ? 88 : 62;
   const PLOT = W - GUTTER;
   const H = 190;
   const highs = display.map((c) => c.high);
@@ -2114,6 +7529,29 @@ function MarketChart({
   if (settings.bbOn) {
     bb.upper.forEach((v, i) => { if (v != null && i >= start) highs.push(v); });
     bb.lower.forEach((v, i) => { if (v != null && i >= start) lows.push(v); });
+  }
+  // VWAP joins the scale under the same near-level rule as alerts
+  // and bracket legs (within one candle span): a month-anchored
+  // average far from this window's prices must not squash the
+  // candles flat — the legend still states its exact value.
+  if (vwapOn) {
+    const cMax0 = Math.max(...highs);
+    const cMin0 = Math.min(...lows);
+    const cSpan0 = Math.max(cMax0 - cMin0, 1);
+    for (const pt of vwapDisplay) {
+      if (!pt) continue;
+      const vals = settings.vwapBands ? [pt.vwap, pt.upper, pt.lower] : [pt.vwap];
+      for (const v of vals) {
+        if (v >= cMin0 - cSpan0 && v <= cMax0 + cSpan0) {
+          highs.push(v);
+          lows.push(v);
+        }
+      }
+    }
+  }
+  if (fibOn && fib) {
+    highs.push(fib.swingHigh);
+    lows.push(fib.swingLow);
   }
   // Alert levels join the scale only when they sit within one chart
   // span of the visible candles — a level set on another range stays
@@ -2149,6 +7587,14 @@ function MarketChart({
       }
     }
   }
+  if (atrLevels) {
+    highs.push(atrLevels.stop, atrLevels.target2);
+    lows.push(atrLevels.stop, atrLevels.target2);
+  }
+  if (vpLevels) {
+    highs.push(vpLevels.poc, vpLevels.vah, vpLevels.val);
+    lows.push(vpLevels.poc, vpLevels.vah, vpLevels.val);
+  }
   if (setupLevels) {
     for (const lvl of [
       setupLevels.entryLow,
@@ -2161,6 +7607,14 @@ function MarketChart({
         lows.push(lvl);
       }
     }
+  }
+  if (
+    entryPrice != null &&
+    entryPrice >= candleMin - candleSpan &&
+    entryPrice <= candleMax + candleSpan
+  ) {
+    highs.push(entryPrice);
+    lows.push(entryPrice);
   }
   const max = Math.max(...highs);
   const min = Math.min(...lows);
@@ -2185,6 +7639,31 @@ function MarketChart({
   const bbUpperPts = overlayPts(bb.upper);
   const bbMidPts = overlayPts(bb.mid);
   const bbLowerPts = overlayPts(bb.lower);
+  const vwapPtsOf = (pick: (pt: VwapPoint) => number) =>
+    vwapDisplay
+      .map((pt, i) =>
+        pt ? `${(i * step + step / 2).toFixed(1)},${y(pick(pt)).toFixed(1)}` : null,
+      )
+      .filter(Boolean)
+      .join(" ");
+  const vwapPts = vwapOn ? vwapPtsOf((pt) => pt.vwap) : "";
+  const vwapUpperPts = vwapOn && settings.vwapBands ? vwapPtsOf((pt) => pt.upper) : "";
+  const vwapLowerPts = vwapOn && settings.vwapBands ? vwapPtsOf((pt) => pt.lower) : "";
+  // First / last drawn VWAP slots: the endpoint dot keeps a
+  // one-candle-old session line (just after Detroit midnight)
+  // visible, and a hollow dot marks the anchor candle itself
+  // when it sits inside the display window.
+  const vwapDrawnIdx = vwapDisplay
+    .map((pt, i) => (pt ? i : -1))
+    .filter((i) => i >= 0);
+  const vwapFirstIdx = vwapDrawnIdx[0];
+  const vwapLastIdx = vwapDrawnIdx[vwapDrawnIdx.length - 1];
+  const vwapAnchorInView =
+    vwapOn && vwap != null && vwapFirstIdx != null
+      ? (vwapDisplay[vwapFirstIdx]?.t ?? -1) <= vwap.startSec &&
+        vwap.startSec < display[vwapFirstIdx]!.t + displayGranSec &&
+        vwap.startSec >= display[0]!.t
+      : false;
   const typeLabel = chartType === "candles" ? "candlestick" : chartType === "line" ? "line" : "Heikin-Ashi";
 
   // Oscillator sub-panel geometry — exactly ONE pane is drawn, the
@@ -2273,6 +7752,89 @@ function MarketChart({
     for (const p of placed) setupTagTops[p.key] = p.top;
   }
 
+  // ATR planner gutter tags: same de-collision discipline — each
+  // tag starts at its line's true height (shifted only to clear the
+  // last-price tag, via legTagTop), then the two are spread at
+  // least 16px apart so STP / 2R never stack.
+  let atrStopTagTop = atrLevels ? legTagTop(atrLevels.stop) : 0;
+  let atrTargetTagTop = atrLevels ? legTagTop(atrLevels.target2) : 0;
+  if (atrLevels && Math.abs(atrStopTagTop - atrTargetTagTop) < 16) {
+    if (atrStopTagTop >= atrTargetTagTop)
+      atrStopTagTop = Math.min(H - 15, atrTargetTagTop + 16);
+    else atrTargetTagTop = Math.max(0, atrStopTagTop - 16);
+  }
+
+  // Volume Profile gutter tags: same de-collision discipline —
+  // each tag starts at its line's true height (shifted only to
+  // clear the last-price tag, via legTagTop), then the three are
+  // spread at least 16px apart so POC / VAH / VAL never stack.
+  const vpTagTops: Record<"poc" | "vah" | "val", number> = {
+    poc: 0,
+    vah: 0,
+    val: 0,
+  };
+  if (vpLevels) {
+    const placed: Array<{ key: "poc" | "vah" | "val"; top: number }> = [
+      { key: "vah" as const, top: legTagTop(vpLevels.vah) },
+      { key: "poc" as const, top: legTagTop(vpLevels.poc) },
+      { key: "val" as const, top: legTagTop(vpLevels.val) },
+    ].sort((a, b) => a.top - b.top);
+    for (let i = 1; i < placed.length; i++) {
+      const prev = placed[i - 1]!;
+      const cur = placed[i]!;
+      if (cur.top < prev.top + 16) cur.top = Math.min(H - 15, prev.top + 16);
+    }
+    for (const p of placed) vpTagTops[p.key] = p.top;
+  }
+
+
+
+  // Fib gutter tags: seven exact-price tags, de-collided against
+  // each other AND the last-price tag. Each starts at its line's
+  // true height; a forward pass spreads them at least 16px apart
+  // and jumps any tag that would land under the price tag to just
+  // below it, then a backward pass keeps the stack inside the
+  // chart. Lines never move — only tags shift.
+  const fibTagTops: Record<string, number> = {};
+  if (fibOn && fib) {
+    const placed = fib.levels
+      .map((lvl) => ({
+        key: String(lvl.ratio),
+        top: Math.max(0, Math.min(H - 15, y(lvl.price) - 7.5)),
+      }))
+      .sort((a, b) => a.top - b.top);
+    // Obstacles: the last-price tag, plus the AVG entry tag while
+    // a position is open — a Fib tag never hides under either.
+    const obstacles: Array<{ top: number; bot: number }> = [
+      { top: priceTagTop, bot: priceTagBot },
+    ];
+    if (entryPrice != null) {
+      const avgTop = legTagTop(clamp(entryPrice, min, max));
+      obstacles.push({ top: avgTop, bot: avgTop + 15 });
+    }
+    for (let i = 0; i < placed.length; i++) {
+      const cur = placed[i]!;
+      if (i > 0) cur.top = Math.max(cur.top, placed[i - 1]!.top + 16);
+      for (const ob of obstacles) {
+        if (cur.top < ob.bot && cur.top + 15 > ob.top) cur.top = ob.bot + 1;
+      }
+      if (i > 0 && cur.top < placed[i - 1]!.top + 16) {
+        cur.top = placed[i - 1]!.top + 16;
+      }
+    }
+    for (let i = placed.length - 1; i >= 0; i--) {
+      const cur = placed[i]!;
+      const cap = i === placed.length - 1 ? H - 15 : placed[i + 1]!.top - 16;
+      if (cur.top > cap) cur.top = cap;
+      for (const ob of obstacles) {
+        if (cur.top < ob.bot && cur.top + 15 > ob.top) {
+          cur.top = Math.max(0, ob.top - 16);
+        }
+      }
+    }
+    for (const t of placed) fibTagTops[t.key] = Math.max(0, t.top);
+  }
+
   const idxFromEvent = (e: ReactPointerEvent<HTMLDivElement>): number => {
     const rect = e.currentTarget.getBoundingClientRect();
     // The plot occupies the left PLOT/W of the svg; the gutter is inert.
@@ -2309,7 +7871,7 @@ function MarketChart({
           setScrubIdx(null);
         }}
       >
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label={`BTC/USD ${typeLabel} chart, high ${fmtPrice(max)}, low ${fmtPrice(min)}, last ${fmtPrice(lastClose)}${emaNow != null && settings.emaOn ? `, ${emaLabel(settings)} at ${fmtPrice(emaNow)}` : ""}${settings.bbOn ? `, ${bbLabel(settings)} overlay on` : ""}${alerts && alerts.length ? `, ${alerts.length} active price ${alerts.length === 1 ? "alert" : "alerts"}: ${alerts.map((a) => `crossing ${a.direction} at ${fmtPrice(a.level)} dollars`).join("; ")}` : ""}${limitOrders && limitOrders.length ? `, ${limitOrders.length} active limit ${limitOrders.length === 1 ? "order" : "orders"}: ${limitOrders.map((o) => `${o.side} ${o.coins} coins at ${fmtPrice(o.level)} dollars`).join("; ")}` : ""}${bracket ? `, active bracket: take-profit at ${fmtPrice(bracket.take_profit)} dollars, stop-loss at ${fmtPrice(bracket.stop_loss)} dollars` : ""}${readLevels ? `, chart read levels: support at ${fmtPrice(readLevels.support)} dollars, resistance at ${fmtPrice(readLevels.resistance)} dollars` : ""}${setupLevels ? `, today's setup copied onto the chart: ${setupLevels.bias} idea, entry zone ${fmtPrice(setupLevels.entryLow)} to ${fmtPrice(setupLevels.entryHigh)} dollars, stop at ${fmtPrice(setupLevels.stop)} dollars, target at ${fmtPrice(setupLevels.target)} dollars` : ""}${highlightCount > 0 ? `, ${highlightCount} pattern ${highlightCount === 1 ? "candle" : "candles"} highlighted in gold by Pattern Radar` : ""}. Press and drag to scrub; release to pin Buy, Sell and Alert chips at a price.`}>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label={`BTC/USD ${typeLabel} chart, high ${fmtPrice(max)}, low ${fmtPrice(min)}, last ${fmtPrice(lastClose)}${emaNow != null && settings.emaOn ? `, ${emaLabel(settings)} at ${fmtPrice(emaNow)}` : ""}${settings.bbOn ? `, ${bbLabel(settings)} overlay on` : ""}${vwapNow != null ? `, ${vwapLabel(settings)} at ${fmtPrice(vwapNow)} dollars${settings.vwapBands ? " with plus-minus one sigma bands" : ""}` : settings.vwapOn ? `, ${vwapLabel(settings)} ${vwapLoading ? "loading from Coinbase hourly candles" : "unavailable — hourly candle history does not reach its anchor"}` : ""}${fibOn && fib ? `, ${fibLabel(settings)} retracement levels on: ${fib.levels.map((l) => `${fmtFibRatio(l.ratio)} at ${fmtPrice(l.price)} dollars`).join("; ")}, anchored to swing high ${fmtPrice(fib.swingHigh)} and swing low ${fmtPrice(fib.swingLow)}` : settings.fibOn ? `, ${fibLabel(settings)} ${fibLoading ? "loading from Coinbase hourly candles" : "unavailable — not enough closed hourly candles for the lookback"}` : ""}${alerts && alerts.length ? `, ${alerts.length} active price ${alerts.length === 1 ? "alert" : "alerts"}: ${alerts.map((a) => `crossing ${a.direction} at ${fmtPrice(a.level)} dollars`).join("; ")}` : ""}${limitOrders && limitOrders.length ? `, ${limitOrders.length} active limit ${limitOrders.length === 1 ? "order" : "orders"}: ${limitOrders.map((o) => `${o.side} ${o.coins} coins at ${fmtPrice(o.level)} dollars`).join("; ")}` : ""}${bracket ? `, active bracket: take-profit at ${fmtPrice(bracket.take_profit)} dollars, stop-loss at ${fmtPrice(bracket.stop_loss)} dollars` : ""}${readLevels ? `, chart read levels: support at ${fmtPrice(readLevels.support)} dollars, resistance at ${fmtPrice(readLevels.resistance)} dollars` : ""}${atrLevels ? `, ATR planner levels: stop at ${fmtPrice(atrLevels.stop)} dollars, 2R target at ${fmtPrice(atrLevels.target2)} dollars` : ""}${vpLevels ? `, volume profile levels: point of control at ${fmtPrice(vpLevels.poc)} dollars, value area high at ${fmtPrice(vpLevels.vah)} dollars, value area low at ${fmtPrice(vpLevels.val)} dollars` : ""}${setupLevels ? `, today's setup copied onto the chart: ${setupLevels.bias} idea, entry zone ${fmtPrice(setupLevels.entryLow)} to ${fmtPrice(setupLevels.entryHigh)} dollars, stop at ${fmtPrice(setupLevels.stop)} dollars, target at ${fmtPrice(setupLevels.target)} dollars` : ""}${highlightCount > 0 ? `, ${highlightCount} pattern ${highlightCount === 1 ? "candle" : "candles"} highlighted in gold by Pattern Radar` : ""}${entryPrice != null ? `, your average entry at ${fmtPrice(entryPrice)} dollars` : ""}${candleTheme === "blue_orange" ? ", candle theme Blue/Orange: blue candles closed up, orange closed down" : candleTheme === "hollow" ? ", candle theme Hollow/Solid: hollow candles closed up, solid candles closed down" : ""}. Press and drag to scrub; release to pin Buy, Sell and Alert chips at a price.`}>
         {[0.25, 0.5, 0.75].map((f) => (
           <line key={f} x1={0} x2={PLOT} y1={H * f} y2={H * f} stroke="var(--border)" strokeWidth="0.6" strokeDasharray="3 4" />
         ))}
@@ -2333,13 +7895,36 @@ function MarketChart({
           display.map((c, i) => {
             const cx = i * step + step / 2;
             const up = c.close >= c.open;
-            const col = up ? "var(--accent)" : "var(--red)";
+            // Candle theme: classic = locked lime/red solid;
+            // blue_orange = blue up / orange down solid; hollow =
+            // neutral light, hollow body up / solid body down so
+            // direction reads by fill alone.
+            const col =
+              candleTheme === "blue_orange"
+                ? up
+                  ? "#2f7bff"
+                  : "#ff8a1e"
+                : candleTheme === "hollow"
+                  ? "#eef1f6"
+                  : up
+                    ? "var(--accent)"
+                    : "var(--red)";
+            const hollowBody = candleTheme === "hollow" && up;
             const top = y(Math.max(c.open, c.close));
             const bot = y(Math.min(c.open, c.close));
             return (
               <g key={c.t}>
                 <line x1={cx} x2={cx} y1={y(c.high)} y2={y(c.low)} stroke={col} strokeWidth="1.1" />
-                <rect x={cx - bw / 2} y={top} width={bw} height={Math.max(bot - top, 1.6)} fill={col} rx="1" />
+                <rect
+                  x={cx - bw / 2}
+                  y={top}
+                  width={bw}
+                  height={Math.max(bot - top, 1.6)}
+                  fill={hollowBody ? "none" : col}
+                  stroke={hollowBody ? col : "none"}
+                  strokeWidth={hollowBody ? 1.4 : 0}
+                  rx="1"
+                />
               </g>
             );
           })
@@ -2354,6 +7939,55 @@ function MarketChart({
         {settings.emaOn && emaPts ? (
           <polyline points={emaPts} fill="none" stroke="#38bdf8" strokeWidth="1.4" strokeLinejoin="round" opacity="0.9" />
         ) : null}
+        {/* Anchored VWAP — sky main-chart family, drawn thicker
+            than the EMA so the two sky lines never read as one;
+            ±1σ bands are the same sky, dashed and faint. */}
+        {vwapOn && settings.vwapBands && vwapUpperPts ? (
+          <g aria-hidden>
+            <polyline points={vwapUpperPts} fill="none" stroke="#38bdf8" strokeWidth="1" strokeDasharray="3 3" strokeLinejoin="round" opacity="0.55" />
+            <polyline points={vwapLowerPts} fill="none" stroke="#38bdf8" strokeWidth="1" strokeDasharray="3 3" strokeLinejoin="round" opacity="0.55" />
+          </g>
+        ) : null}
+        {vwapOn && vwapPts ? (
+          <g aria-hidden>
+            <polyline points={vwapPts} fill="none" stroke="#7dd3fc" strokeWidth="2.2" strokeLinejoin="round" strokeLinecap="round" />
+            {vwapAnchorInView && vwapFirstIdx != null && vwapDisplay[vwapFirstIdx] ? (
+              <circle cx={vwapFirstIdx * step + step / 2} cy={y(vwapDisplay[vwapFirstIdx]!.vwap)} r="3.4" fill="none" stroke="#7dd3fc" strokeWidth="1.6" />
+            ) : null}
+            {vwapLastIdx != null && vwapDisplay[vwapLastIdx] ? (
+              <circle cx={vwapLastIdx * step + step / 2} cy={y(vwapDisplay[vwapLastIdx]!.vwap)} r="3" fill="#7dd3fc" stroke="var(--bg)" strokeWidth="1.2" />
+            ) : null}
+          </g>
+        ) : null}
+        {/* Auto Fibonacci Levels — sky main-chart family. Anchor
+            lines (0 / 1) solid, retracements dashed, the deep
+            0.618 a touch stronger; every level's gutter tag names
+            its ratio and exact cent price, de-collided above. */}
+        {fibOn && fib
+          ? fib.levels.map((lvl) => {
+              const anchor = lvl.ratio === 0 || lvl.ratio === 1;
+              const deep = lvl.ratio === 0.618;
+              const tagTop = fibTagTops[String(lvl.ratio)] ?? 0;
+              return (
+                <g key={`fib-${lvl.ratio}`} aria-hidden>
+                  <line
+                    x1={0}
+                    x2={W - 2}
+                    y1={y(lvl.price)}
+                    y2={y(lvl.price)}
+                    stroke={deep ? "#7dd3fc" : "#38bdf8"}
+                    strokeWidth={anchor || deep ? 1.3 : 1}
+                    strokeDasharray={anchor ? undefined : "6 3"}
+                    opacity={anchor ? 0.95 : deep ? 0.95 : 0.7}
+                  />
+                  <rect x={PLOT + 3} y={tagTop} width={GUTTER - 5} height={15} rx={4} fill={deep ? "#7dd3fc" : "#38bdf8"} />
+                  <text x={PLOT + 3 + (GUTTER - 5) / 2} y={tagTop + 10.5} textAnchor="middle" fontSize="7.5" fontWeight="700" fill="#032a3f" fontFamily="var(--font-mono)">
+                    {fmtFibRatio(lvl.ratio)} {lvl.price.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </text>
+                </g>
+              );
+            })
+          : null}
         {activeCandle ? (
           <g aria-hidden>
             <line x1={activeX} x2={activeX} y1={4} y2={H - 4} stroke="var(--text)" strokeWidth="1" opacity="0.7" />
@@ -2433,6 +8067,51 @@ function MarketChart({
             </text>
           </g>
         ) : null}
+        {/* ATR Risk Planner levels — drawn only while the planner
+            sheet is open: red dashed stop, lime dashed 2R target,
+            with STP / 2R gutter tags. Always in scale (see the
+            atrLevels prop note), so both lines are on the chart
+            whenever the sheet is. */ }
+        {atrLevels ? (
+          <g aria-hidden>
+            <line x1={0} x2={W - 2} y1={y(atrLevels.target2)} y2={y(atrLevels.target2)} stroke="var(--accent)" strokeWidth="1.2" strokeDasharray="6 3" opacity="0.95" />
+            <rect x={PLOT + 3} y={atrTargetTagTop} width={GUTTER - 5} height={15} rx={4} fill="var(--accent)" />
+            <text x={PLOT + 3 + (GUTTER - 5) / 2} y={atrTargetTagTop + 10.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="var(--accent-ink)" fontFamily="var(--font-mono)">
+              2R {Math.round(atrLevels.target2).toLocaleString("en-US")}
+            </text>
+            <line x1={0} x2={W - 2} y1={y(atrLevels.stop)} y2={y(atrLevels.stop)} stroke="var(--red)" strokeWidth="1.2" strokeDasharray="6 3" opacity="0.95" />
+            <rect x={PLOT + 3} y={atrStopTagTop} width={GUTTER - 5} height={15} rx={4} fill="var(--red)" />
+            <text x={PLOT + 3 + (GUTTER - 5) / 2} y={atrStopTagTop + 10.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="#ffffff" fontFamily="var(--font-mono)">
+              STP {Math.round(atrLevels.stop).toLocaleString("en-US")}
+            </text>
+          </g>
+        ) : null}
+        {/* Visible-Range Volume Profile levels — drawn only while
+            the profile sheet is open: solid lime POC, violet dashed
+            VAH / VAL, with POC / VAH / VAL gutter tags (whole
+            dollars, so the tags never clip; exact prices are in
+            the sheet). Always in scale (see the vpLevels prop
+            note), so all three lines are on the chart whenever
+            the sheet is — and gone the moment it closes. */}
+        {vpLevels ? (
+          <g aria-hidden>
+            <line x1={0} x2={W - 2} y1={y(vpLevels.vah)} y2={y(vpLevels.vah)} stroke="var(--violet)" strokeWidth="1.2" strokeDasharray="6 3" opacity="0.95" />
+            <rect x={PLOT + 3} y={vpTagTops.vah} width={GUTTER - 5} height={15} rx={4} fill="var(--violet)" />
+            <text x={PLOT + 3 + (GUTTER - 5) / 2} y={vpTagTops.vah + 10.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="#ffffff" fontFamily="var(--font-mono)">
+              VAH {Math.round(vpLevels.vah).toLocaleString("en-US")}
+            </text>
+            <line x1={0} x2={W - 2} y1={y(vpLevels.poc)} y2={y(vpLevels.poc)} stroke="var(--accent)" strokeWidth="1.6" opacity="0.95" />
+            <rect x={PLOT + 3} y={vpTagTops.poc} width={GUTTER - 5} height={15} rx={4} fill="var(--accent)" />
+            <text x={PLOT + 3 + (GUTTER - 5) / 2} y={vpTagTops.poc + 10.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="var(--accent-ink)" fontFamily="var(--font-mono)">
+              POC {Math.round(vpLevels.poc).toLocaleString("en-US")}
+            </text>
+            <line x1={0} x2={W - 2} y1={y(vpLevels.val)} y2={y(vpLevels.val)} stroke="var(--violet)" strokeWidth="1.2" strokeDasharray="6 3" opacity="0.95" />
+            <rect x={PLOT + 3} y={vpTagTops.val} width={GUTTER - 5} height={15} rx={4} fill="var(--violet)" />
+            <text x={PLOT + 3 + (GUTTER - 5) / 2} y={vpTagTops.val + 10.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="#ffffff" fontFamily="var(--font-mono)">
+              VAL {Math.round(vpLevels.val).toLocaleString("en-US")}
+            </text>
+          </g>
+        ) : null}
         {/* Setup of the Day levels copied onto the chart: the entry
             zone as a violet band between its two edges, the stop as
             a red dashed line, the target as a lime dashed line, each
@@ -2482,6 +8161,35 @@ function MarketChart({
                 </text>
               </>
             ) : null}
+          </g>
+        ) : null}
+        {/* Your average entry: solid white line + AVG tag while a
+            position is open. On a real fill (entryDrawKey change)
+            it draws itself in left-to-right (A5.5). */}
+        {entryPrice != null ? (
+          <g aria-hidden>
+            {/* In scale: the line sits at the true level. Far out
+                of scale (a deep underwater / in-profit entry): the
+                line pins to the chart edge and the tag's arrow
+                says which way the real level lies — the tag price
+                is always exact, the line never pretends. */}
+            <line
+              key={`${entryPrice}-${entryDrawKey}`}
+              className={entryDrawKey > 0 ? "entry-draw" : undefined}
+              pathLength={1}
+              x1={0}
+              x2={W - 2}
+              y1={clamp(y(entryPrice), 9, H - 9)}
+              y2={clamp(y(entryPrice), 9, H - 9)}
+              stroke="#eef1f6"
+              strokeWidth="1.6"
+              strokeDasharray={entryPrice > max || entryPrice < min ? "1 0" : undefined}
+              opacity="0.95"
+            />
+            <rect x={PLOT + 3} y={legTagTop(clamp(entryPrice, min, max))} width={GUTTER - 5} height={15} rx={4} fill="#eef1f6" />
+            <text x={PLOT + 3 + (GUTTER - 5) / 2} y={legTagTop(clamp(entryPrice, min, max)) + 10.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="#11141c" fontFamily="var(--font-mono)">
+              AVG {Math.round(entryPrice).toLocaleString("en-US")}{entryPrice > max ? " ▲" : entryPrice < min ? " ▼" : ""}
+            </text>
           </g>
         ) : null}
         {/* Dashed last-price level across the plot, tag in the gutter */}
@@ -2732,6 +8440,16 @@ function MarketChart({
         <span>Last <span className="font-bold text-[var(--text)]">${fmtPrice(lastClose)}</span> · dashed level line, tag in the side gutter</span>
         {settings.emaOn ? <span style={{ color: "#38bdf8" }}>— {emaLabel(settings)} {emaNow != null ? `$${fmtPrice(emaNow)}` : "warming up"}</span> : null}
         {settings.bbOn ? <span style={{ color: "var(--teal)" }}>— {bbLabel(settings)} {bbUpperNow != null && bbLowerNow != null ? `$${fmtPrice(bbLowerNow)} – $${fmtPrice(bbUpperNow)}` : "warming up"}</span> : null}
+        {settings.vwapOn ? (
+          <span style={{ color: "#7dd3fc" }}>
+            — {vwapLabel(settings)}{" "}
+            {vwapNow != null && vwap
+              ? `$${fmtPrice(vwapNow)} · price ${((lastClose - vwapNow) / vwapNow) * 100 >= 0 ? "+" : "−"}${Math.abs(((lastClose - vwapNow) / vwapNow) * 100).toFixed(1)}% vs it${settings.vwapBands ? ` · ±1σ $${fmtPrice(vwap.lower)} – $${fmtPrice(vwap.upper)}` : ""}`
+              : vwapLoading
+                ? "loading from Coinbase hourly candles…"
+                : "unavailable — hourly history doesn't reach the anchor"}
+          </span>
+        ) : null}
       </div>
 
       {/* Exactly ONE oscillator pane — settings.oscillator picks it. */}
@@ -2816,7 +8534,7 @@ const ROOMS: RoomDef[] = [
     name: "Rookie Rumble",
     tag: "Cup · runs 24/7",
     wager: 50,
-    duration: "30 min",
+    duration: "3 min sprint",
     note: "The new-player cup — learn the room, full scoring, small pot.",
     glow: "glow-teal",
   },
@@ -2824,7 +8542,7 @@ const ROOMS: RoomDef[] = [
     name: "BTC/USD Cup",
     tag: "Cup · new field hourly",
     wager: 100,
-    duration: "4 hours",
+    duration: "3 min sprint",
     note: "The league's headline cup — the standard room, standard stakes.",
     glow: "glow-violet",
   },
@@ -2832,121 +8550,289 @@ const ROOMS: RoomDef[] = [
     name: "High Roller Open",
     tag: "Cup · runs 24/7",
     wager: 250,
-    duration: "24 hours",
+    duration: "3 min sprint",
     note: "The deep end — biggest pot on the board this season.",
     glow: "glow-violet",
   },
 ];
 
-function RoomPicker({ onPick, onOpenRoom }: {
-  onPick: (wager: number) => void;
-  onOpenRoom: (room: RoomDef) => void;
+function RoomPicker({ onPick, onOpenRoom, balance, meta, setFeedback, showToast, refresh }: {
+  onPick: (wager: number, rivalName?: string) => void;
+  onOpenRoom: (room: RoomDef, origin: SheetOriginRect | null) => void;
+  balance: number;
+  meta: DuelMeta;
+  setFeedback: (s: string) => void;
+  showToast: (s: string) => void;
+  refresh: () => void;
 }) {
+  const [comebackRival, setComebackRival] = useState("HodlQueen");
+  const comebackMut = useMutation({
+    mutationFn: () => api.createComebackDuel({ opponent: comebackRival }),
+    onSuccess: (r) => {
+      if (r.ok) showToast(r.message);
+      else setFeedback(r.message);
+      refresh();
+    },
+    onError: () => setFeedback("The Comeback room didn't open — no coins moved. Try again."),
+  });
   return (
     <section className="mt-5">
-      <SectionTitle right="hosted by the bot rivals · winner takes the pot · tap a room for details">Pick a room</SectionTitle>
+      <SectionTitle right="quarter rule: stake at most 25% of your wallet · tap a room for details">Pick a room</SectionTitle>
       <div className="space-y-3">
-        {ROOMS.map((r) => (
+        {meta.comeback.eligible ? (
+          <div className="card-lit rounded-[var(--radius)] bg-[var(--surface)] p-4 glow-lime">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="font-display flex items-center gap-2 text-lg leading-tight font-black">
+                  <Coin size={20} /> Comeback Room
+                  <span className="mono rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--accent-ink)] uppercase">free</span>
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                  Wallet under 200 coins ({balance.toLocaleString()} free) — free duel vs a bot,
+                  win pays {meta.comeback.win_coins} coins. Counts for XP and quests, never for
+                  MMR. {meta.comeback.paid_wins_today} of 4 paid wins banked today.
+                </p>
+              </div>
+              <div className="shrink-0 text-right">
+                <p className="mono text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">Win pays</p>
+                <p className="mono font-display flex items-baseline gap-1 text-2xl leading-none font-black" style={{ color: "var(--gold)" }}>
+                  <Coin size={20} />{meta.comeback.win_coins}
+                  <Unit>coins</Unit>
+                </p>
+                <p className="mono mt-0.5 text-[10px] text-[var(--dim)]">{meta.comeback.paid_wins_left} paid wins left today</p>
+              </div>
+            </div>
+            <div className="mt-3 flex flex-wrap gap-1.5" role="group" aria-label="Choose your Comeback room rival">
+              {RIVALS.map((r) => {
+                const m = rivalMeta(meta, r.name);
+                const resting = m?.resting ?? false;
+                const selected = comebackRival === r.name;
+                return (
+                  <button
+                    key={r.name}
+                    type="button"
+                    aria-pressed={selected}
+                    disabled={resting}
+                    onClick={() => setComebackRival(r.name)}
+                    aria-label={`${r.name}, ${r.style}${resting ? " — bank broken, resting until tomorrow" : ""}`}
+                    className="mono rounded-full px-2.5 py-1.5 text-[11px] font-bold disabled:opacity-40"
+                    style={selected
+                      ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                      : { background: "var(--surface2)", color: "var(--text)", boxShadow: "inset 0 0 0 1px var(--border)" }}
+                  >
+                    {r.name}{resting ? " · resting" : ""}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              className="btn-lip mt-3 w-full disabled:opacity-40"
+              disabled={comebackMut.isPending || meta.comeback.paid_wins_left <= 0}
+              onClick={() => comebackMut.mutate()}
+              aria-label={`Enter the free Comeback room vs ${comebackRival} — win pays ${meta.comeback.win_coins} coins, no MMR at stake`}
+            >
+              {meta.comeback.paid_wins_left <= 0
+                ? "Comeback done for today — back tomorrow"
+                : comebackMut.isPending
+                  ? "Opening the Comeback room…"
+                  : `Enter free vs ${comebackRival} · win +${meta.comeback.win_coins}`}
+            </button>
+          </div>
+        ) : null}
+        {ROOMS.map((r) => {
+          const tier = STAKE_TIERS[r.wager];
+          const need = r.wager * 4;
+          const locked = balance < need;
+          const covering = meta.rivals
+            .filter((m) => !m.resting && m.stack >= r.wager)
+            .sort((a, b) => a.stack - b.stack);
+          const rival = covering[0] ?? null;
+          const noCover = rival == null;
+          return (
           <div
             key={r.name}
             role="button"
             tabIndex={0}
-            aria-label={`${r.name} room details — wager ${r.wager} coins, ${r.duration} duels, pot ${r.wager * 2} coins`}
-            onClick={() => onOpenRoom(r)}
+            aria-label={`${r.name} room details — ${tier?.name ?? ""} tier, wager ${r.wager} coins, ${r.duration} duels, pot ${r.wager * 2} coins${rival ? `. Suggested rival ${rival.name} (BOT), stack ${rival.stack} coins` : ". No rival stack can cover this stake right now"}${locked ? `. Locked by the quarter rule: needs ${need} coins in your wallet, you have ${balance}` : ""}`}
+            onClick={(e) => {
+              // The sheet grows out of this card (A4.1): capture
+              // its viewport rect at tap time.
+              const rect = e.currentTarget.getBoundingClientRect();
+              onOpenRoom(r, {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+              });
+            }}
             onKeyDown={(e) => {
               if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                 e.preventDefault();
-                onOpenRoom(r);
+                onOpenRoom(r, null);
               }
             }}
-            className={`cursor-pointer rounded-[var(--radius)] bg-[var(--surface)] p-4 ${r.glow}`}
+            className={`card-lit cursor-pointer rounded-[var(--radius)] bg-[var(--surface)] p-4 ${r.glow}`}
+            style={locked ? { opacity: 0.75 } : undefined}
           >
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
-                <p className="font-display flex items-center gap-2 text-lg leading-tight font-black">
-                  <Icon name="trophy" size={18} className="shrink-0 text-[var(--gold)]" />
+                <p className="font-display flex flex-wrap items-center gap-2 text-lg leading-tight font-black">
+                  <CoinStack wager={r.wager} size={20} />
                   {r.name}
+                  {tier ? (
+                    <span className="mono rounded-full px-1.5 py-0.5 text-[10px] font-bold uppercase" style={{ color: tier.trim, boxShadow: `inset 0 0 0 1px ${tier.trim}` }}>
+                      {tier.name} {r.wager}
+                    </span>
+                  ) : null}
+                  {locked ? <Lock3D size={17} dim /> : null}
                 </p>
                 <p className="mono mt-1 flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-[var(--accent)] uppercase">
-                  <span className="live-dot h-1.5 w-1.5 rounded-full bg-[var(--accent)]" aria-hidden />
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" aria-hidden />
                   {r.tag}
                 </p>
                 <p className="mt-1 text-xs text-[var(--dim)]">{r.note}</p>
+                <p className="mono mt-1.5 text-[11px] font-bold" style={{ color: noCover ? "var(--red)" : "var(--dim)" }}>
+                  {rival
+                    ? <>Rival: {rival.name}<BotTag /> · stack {rival.stack.toLocaleString()} coins</>
+                    : `No rival stack can cover ${r.wager} coins right now — stacks refill only by winning`}
+                </p>
+                <p className="mono mt-1 text-[11px] font-bold" style={{ color: locked ? "var(--red)" : "var(--dim)" }}>
+                  {locked
+                    ? `Locked — quarter rule: stake at most 25% of your wallet, needs ${need.toLocaleString()} coins (you have ${balance.toLocaleString()})`
+                    : `Win +${r.wager} · Lose −${r.wager} coins · quarter rule needs ${need.toLocaleString()} in wallet`}
+                </p>
               </div>
               <div className="shrink-0 text-right">
                 <p className="mono text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">Pot</p>
-                <p className="mono font-display text-2xl leading-none font-black text-[var(--accent)]">
-                  {r.wager * 2}
+                <p className="mono font-display flex items-baseline justify-end gap-1 text-2xl leading-none font-black" style={{ color: "var(--gold)" }}>
+                  <Coin size={20} />{r.wager * 2}
+                  <Unit>coins</Unit>
                 </p>
-                <p className="mono mt-0.5 text-[10px] text-[var(--dim)]">coins · wager {r.wager}</p>
+                <p className="mono mt-0.5 text-[10px] text-[var(--dim)]">wager {r.wager}</p>
               </div>
             </div>
             <button
               type="button"
-              className="mt-3 w-full rounded-full border border-[var(--border-strong)] bg-[var(--surface2)] py-3 font-display text-sm font-black tracking-wide text-[var(--text)] uppercase"
+              disabled={locked || noCover}
+              className="mt-3 w-full rounded-full border border-[var(--border-strong)] bg-[var(--surface2)] py-3 font-display text-sm font-black tracking-wide text-[var(--text)] uppercase disabled:opacity-40"
               onClick={(e) => {
                 e.stopPropagation();
-                onPick(r.wager);
+                onPick(r.wager, rival?.name);
               }}
-              aria-label={`Enter ${r.name}: set the duel wager to ${r.wager} coins in the creator below`}
+              aria-label={locked
+                ? `${r.name} is locked — quarter rule needs ${need} coins in your wallet, you have ${balance}`
+                : noCover
+                  ? `${r.name} cannot open — no rival stack can cover ${r.wager} coins right now`
+                  : `Enter ${r.name} vs ${rival?.name ?? "a bot rival"} (BOT): sets the wager to ${r.wager} coins and the rival in the creator below`}
             >
-              Enter — {r.wager} coins
+              {locked
+                ? `Needs ${need.toLocaleString()} coins in wallet`
+                : noCover
+                  ? "No rival can cover this stake"
+                  : `Enter vs ${rival?.name} — ${r.wager} coins`}
             </button>
           </div>
-        ))}
+          );
+        })}
       </div>
       <p className="mt-2 text-xs text-[var(--dim)]">
         Entering sets your wager in the creator below — name your rival and open the room.
-        Cup entries play out as duel rooms against the bot field in this edition.
+        Stake at most 25% of your wallet: 50 needs 200, 100 needs 400, 250 needs 1,000 —
+        High Roller is earned.
       </p>
     </section>
   );
 }
 
 
-
 // ---------- featured rooms (the bot rivals, presented as duel rooms) ----------
 
-function FeaturedRooms({ onChallenge }: { onChallenge: (name: string) => void }) {
+function FeaturedRooms({ onChallenge, onScout, meta }: { onChallenge: (name: string) => void; onScout: (name: string) => void; meta: DuelMeta }) {
   return (
     <section className="mt-5">
-      <SectionTitle right="bot rooms · BTC/USD">Featured rooms</SectionTitle>
+      <SectionTitle right="bot rooms · BTC/USD · tap a rival to scout them">Featured rooms</SectionTitle>
+      {meta.player_streak >= 3 ? (
+        <p className="mono mb-2.5 rounded-2xl px-3.5 py-2.5 text-[12px] leading-relaxed font-bold" style={{ background: "rgba(255,201,60,0.12)", color: "var(--gold)", boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.5)" }} role="status">
+          You carry a bounty — {meta.player_streak}-win streak. The next bot to beat you collects
+          20% of the wager on top of the pot; defend it and the bounty escrow comes back.
+        </p>
+      ) : null}
       <div className="space-y-2.5">
-        {RIVALS.map((r, i) => (
-          <div key={r.name} className={`${cardCls} flex items-center gap-3 p-3.5 ${i % 2 === 0 ? "glow-teal" : "glow-violet"}`}>
-            <AvatarFace avatarId={botAvatarId(r.name)} ring={botRingHex(r.name)} size={48} />
+        {RIVALS.map((r, i) => {
+          const m = rivalMeta(meta, r.name);
+          const nemesis = m?.rivalry === "nemesis";
+          return (
+          <div
+            key={r.name}
+            role="button"
+            tabIndex={0}
+            aria-label={`Scout ${r.name} (bot rival, ${r.style}) — head-to-head record, bank, rivalry, and challenge`}
+            onClick={() => onScout(r.name)}
+            onKeyDown={(e) => {
+              if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                e.preventDefault();
+                onScout(r.name);
+              }
+            }}
+            className={`${cardCls} flex cursor-pointer items-center gap-3 p-3.5 ${i % 2 === 0 ? "glow-teal" : "glow-violet"}`}
+            style={nemesis ? { boxShadow: "inset 0 0 0 1.5px var(--red)" } : undefined}
+          >
+            <span className="shrink-0 rounded-full" style={nemesis ? { boxShadow: "0 0 0 2.5px var(--red), 0 0 14px rgba(255,82,82,0.5)" } : undefined}>
+              <AvatarFace avatarId={botAvatarId(r.name)} ring={nemesis ? "#ff5252" : botRingHex(r.name)} size={48} />
+            </span>
             <div className="min-w-0 flex-1">
               <p className="font-display break-words font-extrabold">
                 {r.name}'s Room
                 <span className="mono ml-2 rounded-full bg-[var(--surface2)] px-1.5 py-0.5 align-middle text-[10px] font-bold text-[var(--dim)] uppercase">
                   bot rival
                 </span>
+                {m ? <RivalryChip meta={m} /> : null}
+                {m?.bounty_on_bot ? (
+                  <span className="mono ml-2 rounded-full px-1.5 py-0.5 align-middle text-[10px] font-bold uppercase" style={{ background: "var(--gold)", color: "#171100" }}>
+                    Bounty · {m.bot_streak}-win streak
+                  </span>
+                ) : null}
               </p>
               <p className="break-words text-xs text-[var(--dim)]">
-                {r.style} — {r.tagline}
+                <span className="font-bold text-[var(--text)]">{r.style}</span> — {r.tagline}
               </p>
               <p className="mono mt-1 text-[11px] text-[var(--dim)]">
                 MMR {r.mmr} · win rate {r.winRate}% · entry from 50 · winner takes 2× pot
+                {m && m.meetings > 0 ? ` · vs you ${m.wins}W–${m.losses}L` : ""}
               </p>
-              <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[var(--surface2)]">
-                <div className="bar-anim h-full" style={{ width: `${r.winRate}%`, background: "var(--text)" }} />
-              </div>
+              {m ? (
+                <p className="mono mt-0.5 text-[11px] font-bold" style={{ color: m.stack < 50 ? "var(--red)" : "var(--gold)" }}>
+                  Stack {m.stack.toLocaleString()} coins{m.stack < 50 ? " — can't cover a 50-coin stake" : ""}
+                </p>
+              ) : null}
+              {m ? <span className="mt-1.5 block"><BankBar meta={m} /></span> : null}
             </div>
             <button
               type="button"
-              className={`${primaryBtn} shrink-0 px-3.5`}
-              onClick={() => onChallenge(r.name)}
-              aria-label={`Enter ${r.name}'s room — opens the duel creator in the Battle tab with ${r.name} filled in`}
+              disabled={m?.resting || (m != null && m.stack < 50)}
+              className={`${primaryBtn} shrink-0 px-3.5 disabled:opacity-40`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onChallenge(r.name);
+              }}
+              aria-label={m?.resting
+                ? `${r.name}'s bank is broken — resting until tomorrow`
+                : m != null && m.stack < 50
+                  ? `${r.name}'s stack is ${m.stack} coins — it cannot cover a 50-coin stake`
+                  : `Enter ${r.name}'s room — opens the duel creator in the Battle tab with ${r.name} filled in`}
             >
-              Enter
+              {m?.resting ? "Resting" : m != null && m.stack < 50 ? "Short stack" : "Enter"}
             </button>
           </div>
-        ))}
+          );
+        })}
       </div>
       <p className="mono mt-2 text-xs text-[var(--dim)]">
         Every room is hosted by a bot rival in this single-user edition — there is no human invite
-        link. Your wager escrows when you create the duel; the bot's matched escrow is recorded
-        when it accepts, and the pot becomes a real 2× your wager.
+        link. Each bot holds a real finite stack: its matched escrow comes out of that stack when
+        it accepts and winnings settle back in — no top-ups. Each bot can also lose at most 500
+        coins to you per day; empty its bank and it rests until tomorrow.
       </p>
     </section>
   );
@@ -2997,7 +8883,7 @@ function HowItWorks({
     {
       icon: "swords",
       title: "Duel for the pot",
-      body: "Pick a room and escrow your wager; the bot rival matches it, so the pot is a real 2× your wager and the winner takes it. Scores are five parts: Returns 40 · Risk control 25 · Consistency 15 · Activity 10 · Winner bonus 10. A duel needs at least 3 trades on your record to score — under that it voids and refunds you.",
+      body: "Pick a room and escrow your wager; the bot rival matches it, so the pot is a real 2× your wager and the winner takes it. Every duel is a 3-minute sprint: a secret pick, then Out / ¼ in / ½ in / All in — most points wins. Never tap and you forfeit; pick a bet and hold it is fine.",
     },
     {
       icon: "trophy",
@@ -3370,7 +9256,7 @@ function Onboarding({
                     </p>
                   </div>
                   <span className="mono flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--surface2)] px-3 py-1.5 text-sm font-bold" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
-                    <Icon name="coin" size={15} className="text-[var(--gold)]" />
+                    <Coin size={15} />
                     {data.wallet.balance.toLocaleString()}
                   </span>
                 </div>
@@ -3409,9 +9295,9 @@ function Onboarding({
                   ))}
                 </select>
 
-                <div className="gold-wash mt-5 rounded-[var(--radius)] p-4">
+                <div className="purple-card mt-5 rounded-[var(--radius)] p-4">
                   <p className="font-display flex items-center gap-2 font-extrabold">
-                    <Icon name="coin" size={18} className="text-[var(--gold)]" />
+                    <Coin size={18} />
                     500 starter coins — free on signup
                   </p>
                   <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
@@ -3508,7 +9394,7 @@ function RookieChecklist({
     },
     {
       label: "Finish a duel and get scored",
-      detail: "Auto-score reads your real BTC book — highest score takes the pot.",
+      detail: "Sprint duels score both duel portfolios at the bell — highest score takes the pot.",
       done: duelsFinished > 0,
       cta: "Battle",
       action: () => go("battle"),
@@ -3544,7 +9430,7 @@ function RookieChecklist({
                 }}
                 aria-hidden
               >
-                <Icon name={s.done ? "check" : "lock"} size={13} strokeWidth={2.4} />
+                {s.done ? <Icon name="check" size={13} strokeWidth={2.4} /> : <Lock3D size={15} dim />}
               </span>
               <div className="min-w-0 flex-1">
                 <p className={`text-sm font-bold ${s.done ? "text-[var(--dim)] line-through" : ""}`}>
@@ -3705,7 +9591,9 @@ type TabKey = "home" | "battle" | "trade" | "league" | "more";
 // The active tab and each tab's scroll position persist in
 // localStorage so a refresh reopens the game exactly where the
 // player left it: same tab, same scroll position.
-const TAB_KEYS: readonly TabKey[] = ["home", "battle", "trade", "league", "more"];
+// Bar order (Massive Upgrade Phase 2): Home / Trade / BATTLE
+// (raised center) / League / Profile.
+const TAB_KEYS: readonly TabKey[] = ["home", "trade", "battle", "league", "more"];
 const ACTIVE_TAB_KEY = "ptl:active-tab";
 const TAB_SCROLL_KEY = "ptl:tab-scroll";
 // The highest Trader Level this device has already seen the player
@@ -3713,6 +9601,23 @@ const TAB_SCROLL_KEY = "ptl:tab-scroll";
 // level rises past it, so it plays exactly once per level gained
 // and never replays on reload or refetch.
 const LEVEL_SEEN_KEY = "ptl:trader-level-seen";
+// Last wallet balance this device saw at load, and the last
+// standings rank it saw on the League tab (Stage 3 A5.2/A5.3).
+// Both moments fire only on a REAL change against these markers:
+// first visit seeds them silently, unchanged shows nothing.
+const LAST_BALANCE_KEY = "ptl:last-seen-balance";
+// Phase 3: standings sort by real coin stack, so the rank marker
+// re-seeds under a new key — an MMR rank must never read as a move.
+const LAST_RANK_KEY = "ptl:last-seen-stack-rank";
+// The belt/crown holders this device last saw ON the Profile tab
+// (Massive Upgrade Phase 2): the Profile tab badge means exactly
+// one thing — a title changed hands since that view. First sight
+// seeds silently; viewing Profile re-seeds and clears the badge.
+const TITLE_HOLDERS_SEEN_KEY = "ptl:title-holders-seen-on-profile";
+// Highest title_history id this device has already ceremonied
+// (Phase 4) — ceremonies fire exactly once per real title event
+// and never replay on reload.
+const TITLE_CEREMONY_SEEN_KEY = "ptl:title-ceremony-seen-id";
 
 function isTabKey(v: unknown): v is TabKey {
   return typeof v === "string" && (TAB_KEYS as readonly string[]).includes(v);
@@ -3769,6 +9674,56 @@ function setMainScrollTop(y: number) {
   else window.scrollTo({ top: y });
 }
 
+const TAB_TITLES: Record<TabKey, string> = {
+  home: "Home",
+  battle: "Battle",
+  trade: "Trade",
+  league: "League",
+  more: "Profile",
+};
+
+// Stagger-in plays on a tab's first visit per session only —
+// repeat visits land instantly (A4). Module scope = session scope.
+const visitedTabsThisSession = new Set<TabKey>();
+
+function TabScreen({
+  tab,
+  direction,
+  children,
+}: {
+  tab: TabKey;
+  direction: number;
+  children: ReactNode;
+}) {
+  const [stagger] = useState(() => {
+    const first = !visitedTabsThisSession.has(tab);
+    visitedTabsThisSession.add(tab);
+    return first;
+  });
+  const slide =
+    direction > 0
+      ? "tab-enter-right"
+      : direction < 0
+        ? "tab-enter-left"
+        : "tab-enter";
+  return (
+    <div className={`${slide}${stagger ? " stagger-in" : ""}`}>{children}</div>
+  );
+}
+
+// The 32px screen title at the top of each tab; on scroll it
+// shrinks into the glass header as the 17px title (A6).
+function ScreenTitle({ tab }: { tab: TabKey }) {
+  return (
+    <h1
+      className="font-display mb-3 text-[32px] leading-none font-black"
+      style={{ letterSpacing: "-0.02em" }}
+    >
+      {TAB_TITLES[tab]}
+    </h1>
+  );
+}
+
 export function App() {
   const queryClient = useQueryClient();
   const [feedback, setFeedback] = useState<string>("");
@@ -3781,16 +9736,83 @@ export function App() {
     setToast({ id: Date.now(), message });
     toastTimer.current = window.setTimeout(() => setToast(null), 4200);
   };
+  // Coins fly to the wallet (A4.5): 10 coins, 600ms, 40ms apart,
+  // wallet pill bumps to scale 1.08 on landing. Fired ONLY on a
+  // real coin gain the player just caused or that just landed —
+  // duel win, quest claim, daily pick payout, pattern hunter
+  // payout. Reduced motion skips the flight (the toast / result
+  // already states the gain).
+  const walletPillRef = useRef<HTMLSpanElement | null>(null);
+  const [coinFlight, setCoinFlight] = useState<{
+    id: number;
+    fromX: number;
+    fromY: number;
+    toX: number;
+    toY: number;
+  } | null>(null);
+  const [walletBumping, setWalletBumping] = useState(false);
+  const coinFlightTimers = useRef<number[]>([]);
+  useEffect(
+    () => () => {
+      for (const t of coinFlightTimers.current) window.clearTimeout(t);
+    },
+    [],
+  );
+  const flyCoins = (origin?: { x: number; y: number } | null) => {
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    const pill = walletPillRef.current?.getBoundingClientRect();
+    const toX = pill ? pill.x + pill.width / 2 : window.innerWidth - 56;
+    const toY = pill ? pill.y + pill.height / 2 : 40;
+    const fromX = origin?.x ?? window.innerWidth / 2;
+    const fromY = origin?.y ?? window.innerHeight * 0.62;
+    for (const t of coinFlightTimers.current) window.clearTimeout(t);
+    coinFlightTimers.current = [];
+    setCoinFlight({ id: Date.now(), fromX, fromY, toX, toY });
+    coinFlightTimers.current.push(
+      window.setTimeout(() => {
+        setWalletBumping(true);
+        coinFlightTimers.current.push(
+          window.setTimeout(() => setWalletBumping(false), 340),
+        );
+      }, 600),
+      window.setTimeout(() => setCoinFlight(null), 600 + 9 * 40 + 120),
+    );
+  };
   // The app bar condenses (shorter, blurred) once the player scrolls.
   // Scroll events are captured at the window in the capture phase so
   // scrolls of the inner container (which do not bubble) are seen,
   // and the position is read from that container.
   const [scrolled, setScrolled] = useState(false);
+  // Back light (A3): one soft violet light behind everything,
+  // translated at 0.3x the scroll so it parallaxes against the
+  // content. Written straight to the node in a rAF — no re-render,
+  // transform only, so it never repaints or janks the scroll.
+  const backLightRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
-    const onScroll = () => setScrolled(mainScrollTop() > 16);
-    onScroll();
+    let raf = 0;
+    const apply = () => {
+      raf = 0;
+      const y = mainScrollTop();
+      setScrolled(y > 16);
+      const el = backLightRef.current;
+      if (el) {
+        el.style.transform = `translateY(${-Math.round(y * 0.3)}px)`;
+      }
+    };
+    const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(apply);
+    };
+    apply();
     window.addEventListener("scroll", onScroll, { passive: true, capture: true });
-    return () => window.removeEventListener("scroll", onScroll, { capture: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll, { capture: true });
+      if (raf) cancelAnimationFrame(raf);
+    };
   }, []);
   // Mobile-app shell: exactly one tab screen is shown at a time, like
   // a phone app — no long dashboard scroll. The tab restores from
@@ -3798,6 +9820,16 @@ export function App() {
   // instead of dropping back to Home.
   const [tab, setTab] = useState<TabKey>(storedActiveTab);
   const tabRef = useRef(tab);
+  // Direction of the last tab change (for the 8px slide): computed
+  // during render so the incoming screen mounts already sliding
+  // the right way.
+  const tabDirectionRef = useRef(0);
+  const lastTabForDirectionRef = useRef<TabKey>(tab);
+  if (lastTabForDirectionRef.current !== tab) {
+    tabDirectionRef.current =
+      TAB_KEYS.indexOf(tab) - TAB_KEYS.indexOf(lastTabForDirectionRef.current);
+    lastTabForDirectionRef.current = tab;
+  }
   const prevTabRef = useRef<TabKey | null>(null);
   const scrollMapRef = useRef<Partial<Record<TabKey, number>> | null>(null);
   if (scrollMapRef.current === null) {
@@ -3807,13 +9839,14 @@ export function App() {
   const loadOnboardedRef = useRef<boolean | null>(null);
   const inGameRef = useRef(false);
 
-  // Persist the active tab on every change, and land every real tab
-  // switch at the very top of the new page. The reset runs in this
-  // effect — AFTER the new tab's content has rendered — against the
-  // container that actually scrolls. The first commit is exempt:
-  // its tab came from storage (a refresh), and its scroll position
-  // is restored by the refresh-restore effect further below instead
-  // of being forced to the top.
+  // Persist the active tab on every change. Tabs switch instantly
+  // and KEEP their scroll (A1): the outgoing tab's position is
+  // saved by go() before the switch, and this effect — after the
+  // new tab's content has rendered — restores the position that
+  // tab was left at (top on a first visit). The first commit is
+  // exempt: its tab came from storage (a refresh), and its scroll
+  // position is restored by the refresh-restore effect further
+  // below. Tapping the active tab still scrolls to top (go()).
   useEffect(() => {
     tabRef.current = tab;
     try {
@@ -3827,15 +9860,19 @@ export function App() {
     }
     if (prevTabRef.current === tab) return;
     prevTabRef.current = tab;
-    // The switched-to tab starts fresh at the top, so forget any
-    // scroll position an earlier visit saved for it.
-    if (scrollMapRef.current) {
-      delete scrollMapRef.current[tab];
-      saveScrollMap(scrollMapRef.current);
-    }
-    setMainScrollTop(0);
-    const raf = requestAnimationFrame(() => setMainScrollTop(0));
-    return () => cancelAnimationFrame(raf);
+    const y = scrollMapRef.current?.[tab] ?? 0;
+    setMainScrollTop(y);
+    const raf = requestAnimationFrame(() => setMainScrollTop(y));
+    // Content (charts, quest rows) can grow the page a beat after
+    // first paint; one late attempt, only if the player hasn't
+    // already scrolled past the restore point themselves.
+    const timer = window.setTimeout(() => {
+      if (mainScrollTop() < y) setMainScrollTop(y);
+    }, 140);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
   }, [tab]);
 
   // Keep each tab's scroll position saved as the player scrolls, so
@@ -3922,11 +9959,59 @@ export function App() {
     retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
   });
 
+  // Loading screen (Phase 5): shown on every game open while state
+  // loads, champion and all. It dismisses as soon as the state has
+  // landed AND a short readable minimum (1.8s — long enough to
+  // read the champion greeting) has passed, never a fake timer
+  // holding the player out: a tap skips it the moment the game is
+  // ready, minimum or not. A load error drops
+  // straight to the error screen with its Retry. The game itself
+  // mounts underneath (tab + scroll restore run as before) and the
+  // first-run flow still follows it; the splash only ever precedes.
+  const [splashMinElapsed, setSplashMinElapsed] = useState(false);
+  const [splashExiting, setSplashExiting] = useState(false);
+  const [splashDone, setSplashDone] = useState(false);
+  const splashExitStarted = useRef(false);
+  useEffect(() => {
+    const t = window.setTimeout(() => setSplashMinElapsed(true), 1800);
+    return () => window.clearTimeout(t);
+  }, []);
+  const dismissSplash = useCallback(() => {
+    if (splashExitStarted.current) return;
+    splashExitStarted.current = true;
+    setSplashExiting(true);
+    const reduced =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.setTimeout(() => setSplashDone(true), reduced ? 0 : 300);
+  }, []);
+  useEffect(() => {
+    if (state.isError) {
+      splashExitStarted.current = true;
+      setSplashDone(true);
+      return;
+    }
+    if (state.isSuccess && splashMinElapsed) dismissSplash();
+  }, [state.isSuccess, state.isError, splashMinElapsed, dismissSplash]);
+
   const refresh = () => {
     queryClient.invalidateQueries({ queryKey: ["state"] });
+    // Trades and duels complete quests — re-read the quest board
+    // with every refresh so the Home tab badge (claimable quests)
+    // lights the moment a quest completes, not a poll later.
+    queryClient.invalidateQueries({ queryKey: ["questState"] });
     // A finished duel is a league event the moment it lands — the
     // League activity feed re-derives from the same refresh.
     queryClient.invalidateQueries({ queryKey: ["leagueActivity"] });
+    // Season Points derive from the same record — re-read the track
+    // with every refresh so a finished duel / answered round / sale
+    // moves the Home row immediately.
+    queryClient.invalidateQueries({ queryKey: ["seasonState"] });
+    // The Power Rankings derive from the same finished-duel record.
+    queryClient.invalidateQueries({ queryKey: ["powerRankings"] });
+    // A finished duel moves this week's division table the moment
+    // it lands — re-read the ladder with every refresh too.
+    queryClient.invalidateQueries({ queryKey: ["divisionState"] });
     // Any trade can dissolve the bracket server-side (it guards the
     // exact position it was set against) — re-read it with every
     // refresh so its chart lines clear the moment it's gone.
@@ -3938,6 +10023,12 @@ export function App() {
     // A settled daily pick pays coins and lands in the activity
     // feed — re-read the pick state with every refresh too.
     queryClient.invalidateQueries({ queryKey: ["dailyPick"] });
+    // Trades and duels are streak days — re-derive the calendar
+    // behind the flame with every refresh too.
+    queryClient.invalidateQueries({ queryKey: ["streakCalendar"] });
+    // A settled duel can advance/eliminate/crown a gauntlet run —
+    // re-read the bracket with every refresh.
+    queryClient.invalidateQueries({ queryKey: ["gauntletState"] });
   };
 
   // Refresh restore: once the game screen is actually up (state
@@ -3987,8 +10078,10 @@ export function App() {
     retry: 3,
     retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
   });
-  const refreshQuests = () =>
+  const refreshQuests = () => {
     queryClient.invalidateQueries({ queryKey: ["questState"] });
+    queryClient.invalidateQueries({ queryKey: ["streakCalendar"] });
+  };
 
   // Pattern Hunter (Home only): the server builds today's three
   // rounds from real Coinbase candles and owns the answers and the
@@ -4026,6 +10119,55 @@ export function App() {
     : null;
   const refreshDailyPick = () =>
     queryClient.invalidateQueries({ queryKey: ["dailyPick"] });
+  // Daily pick payout moment: settlement is lazy (the read settles
+  // it), so watch for a settled-correct row APPEARING during the
+  // session — that is the moment the 10 coins land. The first read
+  // only seeds the seen set, so a payout that landed while the
+  // player was away never flies retroactively.
+  const settledPickSeenRef = useRef<Set<string> | null>(null);
+  const dailyPickData = dailyPickQ.data;
+  useEffect(() => {
+    if (!dailyPickData?.ok) return;
+    const settled = [dailyPickData.today, ...dailyPickData.history].filter(
+      (r): r is NonNullable<typeof r> => r != null && r.settled,
+    );
+    if (settledPickSeenRef.current === null) {
+      settledPickSeenRef.current = new Set(settled.map((r) => r.day_key));
+      return;
+    }
+    for (const r of settled) {
+      if (settledPickSeenRef.current.has(r.day_key)) continue;
+      settledPickSeenRef.current.add(r.day_key);
+      if (r.correct) flyCoins();
+    }
+    // flyCoins is stable enough; the seen set makes re-runs no-ops.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dailyPickData]);
+
+  // Profile tab badge (Massive Upgrade Phase 2): a title changed
+  // hands since the player last viewed Profile — nothing else ever
+  // lights it. The marker is the belt|crown holder pair this device
+  // last saw on that tab; first sight seeds silently (no badge for
+  // a reign that predates the marker), and viewing Profile
+  // re-seeds it, clearing the badge.
+  const [titleChangedBadge, setTitleChangedBadge] = useState(false);
+  const titlesNow = state.data?.titles;
+  useEffect(() => {
+    if (!titlesNow) return;
+    const holderKey = `${titlesNow.belt.holder_is_you ? "you" : titlesNow.belt.holder_name}|${titlesNow.crown.holder_is_you ? "you" : titlesNow.crown.holder_name}`;
+    try {
+      const seen = window.localStorage.getItem(TITLE_HOLDERS_SEEN_KEY);
+      if (seen == null || tab === "more") {
+        window.localStorage.setItem(TITLE_HOLDERS_SEEN_KEY, holderKey);
+        setTitleChangedBadge(false);
+      } else {
+        setTitleChangedBadge(seen !== holderKey);
+      }
+    } catch {
+      // Storage unavailable: no marker, no badge — never invent one.
+      setTitleChangedBadge(false);
+    }
+  }, [titlesNow, tab]);
 
   // Setup of the Day (Home only): the server derives today's one
   // BTC idea from the real Coinbase candles that closed before
@@ -4043,6 +10185,59 @@ export function App() {
   });
   const dailySetup: DailySetupState | null = setupQ.data?.ok
     ? setupQ.data
+    : null;
+
+  // Free Season Track (Home row + Profile flair): the server owns
+  // the season window, points derivation, and milestone claims —
+  // this query is the only source the row, flair, and sheet read.
+  const seasonQ = useQuery({
+    queryKey: ["seasonState"],
+    queryFn: () => api.getSeasonState({}),
+    enabled: state.isSuccess,
+    refetchInterval: 60000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const seasonState: SeasonState | null = seasonQ.data?.ok
+    ? seasonQ.data
+    : null;
+  const refreshSeason = () =>
+    queryClient.invalidateQueries({ queryKey: ["seasonState"] });
+
+  // Bar Replay Trainer (Trade tab): the server owns the hidden-date
+  // window, the practice stack, and the once-a-day XP credit — this
+  // query is only the entry row's scored/practice-only label and the
+  // trainer sheet's intro state.
+  const replayQ = useQuery({
+    queryKey: ["replayStatus"],
+    queryFn: () => api.getReplayStatus({}),
+    enabled: state.isSuccess,
+    refetchInterval: 60000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const replayStatus: ReplayStatus | null = replayQ.data?.ok
+    ? replayQ.data
+    : null;
+  const refreshReplay = () => {
+    queryClient.invalidateQueries({ queryKey: ["replayStatus"] });
+    queryClient.invalidateQueries({ queryKey: ["traderLevel"] });
+  };
+
+  // Weekend Tournament Gauntlet (Battle row + League strip + bracket
+  // sheet + Profile trophy): the server owns the window, seeds,
+  // entry, rounds, and the exactly-once champion bonus — this query
+  // is the only source those surfaces read.
+  const gauntletQ = useQuery({
+    queryKey: ["gauntletState"],
+    queryFn: () => api.getGauntletState({}),
+    enabled: state.isSuccess,
+    refetchInterval: 60000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const gauntletState: GauntletState | null = gauntletQ.data?.ok
+    ? gauntletQ.data
     : null;
 
   // The setup levels the player copied onto their Trade chart.
@@ -4135,6 +10330,39 @@ export function App() {
     retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
   });
   const leagueFeed = leagueActivity.data?.entries ?? [];
+
+  // League Power Rankings (League only): the server derives every
+  // row from finished duels only — rank-based power points, the
+  // provisional split, void/live exclusions — so this query is the
+  // only source the Power Rankings row and its sheet read. Same
+  // cadence as the activity feed; read-only end to end.
+  const powerRankingsQ = useQuery({
+    queryKey: ["powerRankings"],
+    queryFn: () => api.getPowerRankings({}),
+    enabled: state.isSuccess,
+    refetchInterval: 15000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const powerData: PowerRankings | null = powerRankingsQ.data?.ok
+    ? powerRankingsQ.data
+    : null;
+
+  // Weekly Division Ladder (League row + sheet; badge on the
+  // standings row and Profile card): the server owns the week
+  // table, zones, and the exactly-once week-end move — this query
+  // is the only source those surfaces read.
+  const divisionQ = useQuery({
+    queryKey: ["divisionState"],
+    queryFn: () => api.getDivisionState({}),
+    enabled: state.isSuccess,
+    refetchInterval: 60000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const divisionData: DivisionState | null = divisionQ.data?.ok
+    ? divisionQ.data
+    : null;
 
   // Trader Level + XP (Profile identity): the server derives XP and
   // level from the real record on every read and records any ladder
@@ -4447,6 +10675,10 @@ export function App() {
   // Reduced motion skips both moments instantly (never mounted).
   const reducedMotion = usePrefersReducedMotion();
   const [vsIntro, setVsIntro] = useState<Duel | null>(null);
+  // Full-screen duel (D7): the duel the player is inside. While set,
+  // the tab bar hides and Battle renders the duel full-screen.
+  // Leaving clears it — the duel keeps running server-side.
+  const [focusDuelId, setFocusDuelId] = useState<number | null>(null);
   const [celebrationDuelId, setCelebrationDuelId] = useState<number | null>(null);
   const duelStatusRef = useRef<Map<number, string> | null>(null);
   const vsShownRef = useRef<Set<number>>(new Set());
@@ -4496,16 +10728,20 @@ export function App() {
         !vsShownRef.current.has(d.id)
       ) {
         vsShownRef.current.add(d.id);
-        if (!reducedMotion) {
-          if (tab === "battle") fireVsIntro(d);
-          else pendingVsRef.current = d;
-        }
+        // A duel going live takes the player inside it (secret pick
+        // clock is already running) — full-screen, tab bar hidden.
+        setTab("battle");
+        setFocusDuelId(d.id);
+        if (!reducedMotion) fireVsIntro(d);
       }
       // A duel that finishes: celebrate a win exactly once; a loss
       // is consumed with no celebration (red DEFEAT card as always).
       if (d.status === "completed" && prev !== "completed") {
         if (d.winner === "you" && !celebratedRef.current.has(d.id)) {
           celebratedRef.current.add(d.id);
+          // The pot just landed in the wallet — coins fly to it.
+          // A free title win pays no coins, so nothing flies.
+          if (duelPayoutCoins(d) > 0) flyCoins();
           if (!reducedMotion) {
             if (tab === "battle") fireCelebration(d.id);
             else pendingCelebRef.current = d.id;
@@ -4607,6 +10843,186 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [traderLevelNow, reducedMotion]);
 
+
+  // ---------- title ceremonies queue (Phase 4) ----------
+  // Exactly once per real title event: the seen-marker is the
+  // highest title_history id this device has already ceremonied
+  // (or silently passed). First sight seeds it to the current
+  // ledger head, so reigns that predate Phase 4 never fire
+  // retroactively. New ceremonial rows queue in ledger order;
+  // non-ceremonial rows (openings, bot-to-bot crown moves) advance
+  // the marker silently, but never past a queued ceremony. The
+  // marker advances the moment a ceremony MOUNTS, so a reload
+  // mid-ceremony can never replay it — and a ceremony queued while
+  // the player is mid-live-duel, in a sheet, or off the title's
+  // tab (belt → Battle, crown → League) plays once on arrival.
+  const [ceremonyQueue, setCeremonyQueue] = useState<TitleCeremony[]>([]);
+  const [activeCeremony, setActiveCeremony] = useState<TitleCeremony | null>(null);
+  const ceremonySeenRef = useRef<number | null>(null);
+  const ceremonyQueuedRef = useRef<Set<number>>(new Set());
+  const titlesForCeremony = state.data?.titles;
+  const duelsForCeremony = state.data?.duels;
+  useEffect(() => {
+    if (!titlesForCeremony || !duelsForCeremony) return;
+    const rows = [...titlesForCeremony.history].sort((a, b) => a.id - b.id);
+    const head = rows.length > 0 ? (rows[rows.length - 1]?.id ?? 0) : 0;
+    if (ceremonySeenRef.current === null) {
+      let stored: number | null = null;
+      try {
+        const raw = window.localStorage.getItem(TITLE_CEREMONY_SEEN_KEY);
+        if (raw != null) {
+          const n = Number(raw);
+          if (Number.isFinite(n) && n >= 0) stored = Math.floor(n);
+        }
+      } catch {
+        // Storage unavailable: in-memory marker still applies.
+      }
+      ceremonySeenRef.current = stored ?? head;
+      if (stored === null) {
+        try {
+          window.localStorage.setItem(TITLE_CEREMONY_SEEN_KEY, String(head));
+        } catch {
+          // Nothing to persist; this session is still seeded.
+        }
+        return;
+      }
+    }
+    const seen = ceremonySeenRef.current;
+    const fresh = rows.filter((h) => h.id > seen && !ceremonyQueuedRef.current.has(h.id));
+    if (fresh.length === 0) return;
+    const ceremonies: TitleCeremony[] = [];
+    let advanceTo = seen;
+    for (const h of fresh) {
+      const c = ceremonyFromHistory(h, titlesForCeremony, duelsForCeremony);
+      if (c) {
+        ceremonies.push(c);
+        ceremonyQueuedRef.current.add(h.id);
+      } else if (ceremonies.length === 0) {
+        // Silent rows only advance the marker ahead of the queue,
+        // never past a ceremony still waiting to play.
+        advanceTo = Math.max(advanceTo, h.id);
+      }
+    }
+    if (advanceTo > seen) {
+      ceremonySeenRef.current = advanceTo;
+      try {
+        window.localStorage.setItem(TITLE_CEREMONY_SEEN_KEY, String(advanceTo));
+      } catch {
+        // In-memory marker stands.
+      }
+    }
+    if (ceremonies.length > 0) {
+      setCeremonyQueue((q) => [...q, ...ceremonies]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [titlesForCeremony, duelsForCeremony]);
+
+  // Ceremony defend/share actions. Defend starts the real defense
+  // series through the same server flow as the Battle hero.
+  const ceremonyDefendMut = useMutation({
+    mutationFn: () => api.createTitleFight({}),
+    onSuccess: (r) => {
+      if (r.ok) showToast(r.message);
+      else setFeedback(r.message);
+      if (r.duelId != null) {
+        setTab("battle");
+        setFocusDuelId(r.duelId);
+      }
+      refresh();
+    },
+    onError: () => setFeedback("The defense didn't open — no coins moved. Try again from Battle."),
+  });
+  const shareCeremony = (text: string) => {
+    const nav = window.navigator as Navigator & {
+      share?: (data: { text: string }) => Promise<void>;
+    };
+    if (nav.share) {
+      nav.share({ text }).catch(() => {
+        // Share sheet dismissed — nothing to report.
+      });
+      return;
+    }
+    if (nav.clipboard?.writeText) {
+      nav.clipboard
+        .writeText(text)
+        .then(() => showToast("Copied — paste it anywhere to share the moment."))
+        .catch(() => setFeedback(text));
+      return;
+    }
+    setFeedback(text);
+  };
+
+  // Play the head of the ceremony queue once the player is in a
+  // place to receive it: onboarded, no live duel in focus (a
+  // finished title result in focus is exactly the place), no sheet
+  // or other moment open, and on the title's tab (belt → Battle,
+  // crown → League or Battle where it settled).
+  const focusDuelForCeremony =
+    focusDuelId != null ? state.data?.duels.find((d) => d.id === focusDuelId) : undefined;
+  const ceremonyBlocked =
+    activeCeremony != null ||
+    ceremonyQueue.length === 0 ||
+    !(state.data?.profile?.onboarded || flowDone) ||
+    (focusDuelForCeremony != null &&
+      (focusDuelForCeremony.status === "open" || focusDuelForCeremony.status === "active")) ||
+    detailSheet != null ||
+    tourOpen ||
+    avatarPickerOpen ||
+    vsIntro != null ||
+    levelUp != null;
+  useEffect(() => {
+    if (ceremonyBlocked) return;
+    const next = ceremonyQueue[0];
+    if (!next) return;
+    const isCrown = next.kind === "crown_won" || next.kind === "crown_lost";
+    if (isCrown ? tab !== "league" && tab !== "battle" : tab !== "battle") return;
+    setCeremonyQueue((q) => q.slice(1));
+    setActiveCeremony(next);
+    const seen = Math.max(ceremonySeenRef.current ?? 0, next.historyId);
+    ceremonySeenRef.current = seen;
+    try {
+      window.localStorage.setItem(TITLE_CEREMONY_SEEN_KEY, String(seen));
+    } catch {
+      // In-memory marker stands; still exactly once this session.
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ceremonyBlocked, ceremonyQueue, tab]);
+
+  // ---------- Home coin-drop (A5.2) ----------
+  // On the first state load of a visit, the real wallet balance
+  // (ledger money only — BTC price moves never count) is compared
+  // against the balance this device stored at the last visit's
+  // load. A real rise drops coins into the bankroll stack with
+  // "+N since your last visit"; a real fall states the same fact
+  // without the drop; no change or a first visit shows nothing
+  // extra. The marker moves at load, so gains during the session
+  // (a duel win, a quest claim) never re-label themselves as
+  // "since your last visit" and the moment plays once per change.
+  const [homeDelta, setHomeDelta] = useState<number | null>(null);
+  const homeDeltaSeededRef = useRef(false);
+  const balanceNow = state.data?.wallet.balance;
+  const onboardedNowForDelta = state.data?.profile?.onboarded ?? false;
+  useEffect(() => {
+    if (homeDeltaSeededRef.current) return;
+    if (balanceNow == null || !onboardedNowForDelta) return;
+    homeDeltaSeededRef.current = true;
+    let stored: number | null = null;
+    try {
+      const raw = window.localStorage.getItem(LAST_BALANCE_KEY);
+      if (raw != null) {
+        const n = Number(raw);
+        if (Number.isFinite(n) && n >= 0) stored = Math.floor(n);
+      }
+      window.localStorage.setItem(LAST_BALANCE_KEY, String(balanceNow));
+    } catch {
+      // Storage unavailable: no marker, no moment — never invent one.
+      return;
+    }
+    if (stored != null && stored !== balanceNow) {
+      setHomeDelta(balanceNow - stored);
+    }
+  }, [balanceNow, onboardedNowForDelta]);
+
   const go = (t: TabKey) => {
     if (t === tab) {
       // Tapping the already-active tab scrolls its page back to the
@@ -4621,8 +11037,15 @@ export function App() {
       requestAnimationFrame(() => setMainScrollTop(0));
       return;
     }
-    // Switching tabs: the tab-change effect resets the scroll
-    // container to the top once the new tab has rendered.
+    // Switching tabs: save where this tab was left; the
+    // tab-change effect restores the incoming tab's own position
+    // once it has rendered (A1 — tabs keep their scroll).
+    if (scrollMapRef.current) {
+      const y = mainScrollTop();
+      if (y > 0) scrollMapRef.current[tab] = Math.round(y);
+      else delete scrollMapRef.current[tab];
+      saveScrollMap(scrollMapRef.current);
+    }
     setTab(t);
   };
   const scrollToCreate = () =>
@@ -4642,8 +11065,9 @@ export function App() {
     go("battle");
     scrollToCreate();
   };
-  const pickTier = (wager: number) => {
+  const pickTier = (wager: number, rivalName?: string) => {
     setWagerReq({ wager, nonce: Date.now() });
+    if (rivalName) setChallengeReq({ name: rivalName, nonce: Date.now() });
     scrollToCreate();
   };
 
@@ -4655,25 +11079,27 @@ export function App() {
     },
   });
 
+  // The splash overlays whatever is underneath (first-run flow or
+  // the returning player's tab) until it dismisses; while state is
+  // still loading it is the whole screen, holder filling in when
+  // the title state lands.
+  const splash = splashDone ? null : (
+    <LoadingScreen
+      titles={state.data?.titles ?? null}
+      meta={state.data?.duel_meta}
+      youAvatarId={avatarById(state.data?.profile?.avatar_id).id}
+      youRing={ringHex(state.data?.profile?.ring_color ?? "lime")}
+      ready={state.isSuccess}
+      exiting={splashExiting}
+      onSkip={dismissSplash}
+    />
+  );
+
   if (state.isPending) {
-    // Skeleton at the Home layout's exact dimensions — no blank flash,
-    // no layout jump when the real state lands.
     return (
       <div className="min-h-screen bg-[var(--bg)]">
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
-        <main className="mx-auto w-full max-w-[430px] px-4 pt-4" role="status" aria-label="Loading the league">
-          <div className="flex items-center gap-2.5">
-            <div className="skeleton h-[38px] w-[38px] rounded-full" />
-            <div className="flex-1">
-              <div className="skeleton h-3.5 w-32 rounded-full" />
-              <div className="skeleton mt-1.5 h-3 w-24 rounded-full" />
-            </div>
-            <div className="skeleton h-8 w-20 rounded-full" />
-          </div>
-          <div className="skeleton mt-4 h-56 rounded-[var(--radius)]" />
-          <div className="skeleton mt-4 h-24 rounded-[var(--radius)]" />
-          <div className="skeleton mt-4 h-40 rounded-[var(--radius)]" />
-        </main>
+        {splash}
       </div>
     );
   }
@@ -4710,6 +11136,15 @@ export function App() {
   const myAvatarId = avatarById(data.profile?.avatar_id).id;
   const myRingId = data.profile?.ring_color ?? "lime";
   const myRingHex = ringHex(myRingId);
+  // Identity the shareable result card wears: equipped avatar, ring,
+  // card frame, and nameplate, straight off the stored player card.
+  const shareIdentity: ShareIdentity = {
+    name: displayName,
+    avatarId: myAvatarId,
+    ring: myRingHex,
+    frame: data.profile?.card_frame ?? "default",
+    plate: data.profile?.nameplate_style ?? "default",
+  };
   if (startedOnboarded.current === null) {
     startedOnboarded.current = data.profile?.onboarded ?? false;
   }
@@ -4717,14 +11152,17 @@ export function App() {
 
   if (!onboarded) {
     return (
-      <Onboarding
-        data={data}
-        onSetupSaved={(msg) => {
-          setFeedback(msg);
-          refresh();
-        }}
-        onFinish={() => setFlowDone(true)}
-      />
+      <>
+        <Onboarding
+          data={data}
+          onSetupSaved={(msg) => {
+            setFeedback(msg);
+            refresh();
+          }}
+          onFinish={() => setFlowDone(true)}
+        />
+        {splash}
+      </>
     );
   }
 
@@ -4758,6 +11196,21 @@ export function App() {
   const liveDuelCount = data.duels.filter(
     (d) => d.status === "open" || d.status === "active",
   ).length;
+  // Tab badges (Massive Upgrade Phase 2) — each means ONE real
+  // thing and shows only while that state is real:
+  // Home = Daily Pick waiting (before noon Detroit, unpicked —
+  // the server's can_pick) + quests complete and unclaimed.
+  // Battle = the player's belt defense is due (due date reached,
+  // play window open) — never a generic alert; live duels keep
+  // their header banner instead. Profile = a title changed hands
+  // since the last Profile view (marker effect above).
+  const claimableQuestCount =
+    questState.data?.quests.filter((q) => q.complete && !q.claimed).length ?? 0;
+  const homeBadgeCount = (dailyPick?.can_pick ? 1 : 0) + claimableQuestCount;
+  const defenseDue =
+    data.titles.belt.holder_is_you &&
+    data.titles.belt.defense_due_at != null &&
+    Date.now() >= new Date(data.titles.belt.defense_due_at).getTime();
   // The pinned scoreboard's carousel: live duels first, then open
   // rooms, newest first within each group (getState returns duels
   // newest-first already).
@@ -4787,24 +11240,29 @@ export function App() {
     btcTrades,
     balance: data.wallet.balance,
     mmr: data.wallet.mmr,
+    bankBroken: data.duel_meta.titles.includes("bank_breaker"),
   });
 
   return (
     <div className="min-h-screen bg-black text-[var(--text)]">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
+      {splash}
+      {/* Back layer: one soft violet light over true black,
+          parallaxing at 0.3x the scroll (A3). */}
+      <div ref={backLightRef} className="back-light" aria-hidden />
+      {/* The 60% black rounded window a sheet shrinks the screen
+          into (A3) — painted only while html.sheet-open. */}
+      <div className="sheet-frame" aria-hidden />
       {/* Phone column: full-bleed on a phone; on wider screens it sits
           centered at phone width like the app it previews. */}
-      <div className="relative mx-auto flex min-h-screen w-full max-w-[430px] flex-col bg-[var(--bg)] sm:border-x sm:border-[var(--border)]">
-        {/* ===== APP BAR — condenses with a blur backdrop on scroll ===== */}
-        <header
-          className="sticky top-0 z-30 border-b border-[var(--border)]"
-          style={{
-            background: scrolled ? "rgba(5,5,7,0.82)" : "var(--bg)",
-            backdropFilter: scrolled ? "blur(14px)" : "none",
-            WebkitBackdropFilter: scrolled ? "blur(14px)" : "none",
-            transition: "background-color 220ms ease",
-          }}
-        >
+      <div className="relative mx-auto flex min-h-screen w-full max-w-[430px] flex-col sm:border-x sm:border-[var(--border)]">
+        {/* The screen itself: header + main. While a sheet is open
+            this shrinks to scale 0.94 (theme.css); sheets, toast,
+            VS/level-up overlays and the tab bar live OUTSIDE it so
+            they never scale or get trapped by the transform. */}
+        <div data-app-screen className="relative z-10 flex min-h-screen flex-col">
+        {/* ===== APP BAR — glass, condenses on scroll ===== */}
+        <header className="glass glass-hairline-b app-bar-sticky sticky z-30">
           <div
             className="flex items-center gap-2.5 px-4"
             style={{ height: scrolled ? 46 : 56, transition: "height 220ms cubic-bezier(0.32,0.72,0,1)" }}
@@ -4812,21 +11270,49 @@ export function App() {
             <span style={{ transform: scrolled ? "scale(0.88)" : "scale(1)", transition: "transform 220ms cubic-bezier(0.32,0.72,0,1)" }}>
               <AvatarWithLevel avatarId={myAvatarId} ring={myRingHex} size={38} level={traderLevel?.level ?? null} />
             </span>
-            <div className="min-w-0 flex-1">
-              <p className="font-display break-words text-[15px] leading-tight font-extrabold tracking-tight">
-                {displayName}
-              </p>
-              <p className="mono break-words text-[11px] leading-tight text-[var(--dim)]">
-                {traderLevel
-                  ? `${traderLevel.level_name} · Level ${traderLevel.level} · MMR ${data.wallet.mmr}`
-                  : `${tier} · MMR ${data.wallet.mmr}`}
+            {/* Identity at the top; on scroll the 32px screen title
+                shrinks into this glass header as a 17px title (A6)
+                and the identity slides away. */}
+            <div className="relative h-[40px] min-w-0 flex-1">
+              <div
+                className="header-title-swap absolute inset-x-0 top-1/2"
+                style={{
+                  opacity: scrolled ? 0 : 1,
+                  transform: scrolled
+                    ? "translateY(calc(-50% - 8px))"
+                    : "translateY(-50%)",
+                  pointerEvents: scrolled ? "none" : undefined,
+                }}
+                aria-hidden={scrolled}
+              >
+                <p className="font-display truncate text-[15px] leading-tight font-extrabold tracking-tight">
+                  {displayName}
+                </p>
+                <p className="mono truncate text-[11px] leading-tight text-[var(--dim)]">
+                  {traderLevel
+                    ? `${traderLevel.level_name} · Level ${traderLevel.level} · MMR ${data.wallet.mmr}`
+                    : `${tier} · MMR ${data.wallet.mmr}`}
+                </p>
+              </div>
+              <p
+                className="header-title-swap font-display absolute inset-x-0 top-1/2 truncate text-[17px] leading-tight font-extrabold"
+                style={{
+                  letterSpacing: "-0.01em",
+                  opacity: scrolled ? 1 : 0,
+                  transform: scrolled
+                    ? "translateY(-50%)"
+                    : "translateY(calc(-50% + 8px))",
+                }}
+                aria-hidden={!scrolled}
+              >
+                {TAB_TITLES[tab]}
               </p>
             </div>
             {tab === "home" && questState.data ? (
               <button
                 type="button"
-                onClick={() => setDetailSheet({ kind: "quests" })}
-                aria-label={`Streak: ${questState.data.streak.days} days${questState.data.streak.at_risk ? " — at risk" : ""}. Open daily quests`}
+                onClick={() => setDetailSheet({ kind: "streak" })}
+                aria-label={`Streak: ${questState.data.streak.days} day${questState.data.streak.days === 1 ? "" : "s"}${questState.data.streak.at_risk ? " — at risk" : ""}. Open streak calendar`}
                 className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface2)] px-2.5 py-1.5 text-sm font-bold"
                 style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
               >
@@ -4844,8 +11330,8 @@ export function App() {
                 {questState.data.streak.days}
               </button>
             ) : null}
-            <span className="mono flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--surface2)] px-3 py-1.5 text-sm font-bold" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
-              <Icon name="coin" size={15} className="text-[var(--gold)]" />
+            <span ref={walletPillRef} className={`mono flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--surface2)] px-3 py-1.5 text-sm font-bold${walletBumping ? " wallet-bump" : ""}`} style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
+              <Coin size={15} />
               <AnimatedNumber value={data.wallet.balance} format={(n) => Math.round(n).toLocaleString()} />
             </span>
           </div>
@@ -4863,13 +11349,14 @@ export function App() {
           {/* Pinned live duel scoreboard — Battle only, inside the
               sticky app bar so it stays fixed at the top while the
               tab scrolls. Replaces the banner on this tab. */}
-          {tab === "battle" && activeDuels.length > 0 ? (
+          {tab === "battle" && activeDuels.length > 0 && focusDuelId == null ? (
             <LiveDuelScoreboard
               duels={activeDuels}
-              positions={data.positions}
+              allDuels={data.duels}
+              serverNow={data.server_now}
               youAvatarId={myAvatarId}
               youRing={myRingHex}
-              onOpenDuel={(duelId) => setDetailSheet({ kind: "duel", duelId })}
+              onOpenDuel={(duelId) => setFocusDuelId(duelId)}
             />
           ) : null}
         </header>
@@ -4884,16 +11371,17 @@ export function App() {
             </p>
           ) : null}
 
-          <div key={tab} className="tab-enter stagger-in">
+          <TabScreen key={tab} tab={tab} direction={tabDirectionRef.current}>
           {/* ===== HOME TAB — LEAGUE HQ ===== */}
           {tab === "home" ? (
             <>
+              <ScreenTitle tab="home" />
               {/* Season banner */}
               <div className="hero-wash overflow-hidden rounded-[var(--radius)] p-5">
                 <div className="flex items-center gap-2">
                   <span className="live-dot h-2.5 w-2.5 rounded-full bg-[var(--accent)]" aria-hidden />
                   <p className="mono text-[11px] font-bold tracking-[0.18em] text-[var(--accent)] uppercase">
-                    Season 1 · Live now
+                    {seasonState ? `Season ${seasonState.current.season} · Live now` : "Season 1 · Live now"}
                   </p>
                   <span className="mono ml-auto rounded-full bg-[var(--surface2)] px-2 py-0.5 text-[10px] font-bold tracking-wide text-[var(--dim)] uppercase">
                     BTC/USD
@@ -4902,9 +11390,47 @@ export function App() {
                 <p className="mono mt-4 text-[11px] font-bold tracking-[0.18em] text-[var(--dim)] uppercase">
                   Your bankroll
                 </p>
-                <h1 className="mono mt-1 text-[42px] leading-none font-bold tracking-tight">
-                  <AnimatedNumber value={Math.round(bankrollCoins)} format={(n) => Math.round(n).toLocaleString()} /> <span className="text-[22px] text-[var(--gold)]">coins</span>
+                <h1 className="hero-number font-display mt-1 flex items-baseline gap-2.5 text-[56px] leading-none" aria-label={`${Math.round(bankrollCoins).toLocaleString()} coins`}>
+                  <AnimatedNumber value={Math.round(bankrollCoins)} format={(n) => Math.round(n).toLocaleString()} />
+                  <span className="relative flex self-center" aria-hidden>
+                    <CoinStack wager={250} size={42} />
+                    {homeDelta != null && homeDelta > 0 && !reducedMotion
+                      ? [0, 1, 2, 3, 4].map((i) => (
+                          <span
+                            key={i}
+                            className="coin-drop-in absolute left-1/2 top-0"
+                            style={
+                              {
+                                marginLeft: -11 + ((i * 13) % 17) - 8,
+                                animationDelay: `${i * 130}ms`,
+                                "--drop-x": `${((i * 29) % 41) - 20}px`,
+                              } as CSSProperties
+                            }
+                          >
+                            <span className="coin-spin12" style={{ animationDelay: `${i * 130}ms` }}>
+                              <Coin size={22} />
+                            </span>
+                          </span>
+                        ))
+                      : null}
+                  </span>
+                  <Unit>coins</Unit>
                 </h1>
+                {homeDelta != null && homeDelta !== 0 ? (
+                  <p
+                    className="delta-pill-in mono mt-2.5 inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-black"
+                    style={
+                      homeDelta > 0
+                        ? { background: "var(--gold)", color: "#171100" }
+                        : { background: "var(--surface2)", color: "var(--dim)", boxShadow: "inset 0 0 0 1px var(--border)" }
+                    }
+                    role="status"
+                  >
+                    <Coin size={15} />
+                    {homeDelta > 0 ? "+" : "−"}
+                    {Math.abs(homeDelta).toLocaleString()} since your last visit
+                  </p>
+                ) : null}
                 <p className="mono mt-2 text-[13px] font-semibold text-[var(--dim)]">
                   {data.wallet.balance.toLocaleString()} free · {Math.round(inBtcCoins).toLocaleString()} in BTC · started at 500
                 </p>
@@ -4923,113 +11449,107 @@ export function App() {
                 <p className="mt-3 max-w-[320px] text-sm leading-relaxed text-[var(--dim)]">
                   1v1 BTC/USD duels, scored like a sports league. Win rooms, climb the board.
                 </p>
-                <div className="mt-4 flex gap-2">
-                  <button
-                    type="button"
-                    onClick={startDuelFlow}
-                    className="rounded-full bg-[var(--accent)] px-5 py-3 font-display text-sm font-black text-[var(--accent-ink)]"
-                  >
-                    Enter a duel
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => go("trade")}
-                    className="rounded-full bg-[var(--surface3)] px-5 py-3 font-display text-sm font-black text-[var(--text)]"
-                  >
-                    Trade BTC
-                  </button>
-                </div>
                 <CoinSparkline data={data} bankrollCoins={bankrollCoins} />
               </div>
 
-              {/* Daily quests — the ONE added Home row: a doorway to
-                  the quest sheet, not a block of its own. Summary
-                  counts come from the server's quest state. */}
-              {questState.data ? (
-                <button
-                  type="button"
-                  onClick={() => setDetailSheet({ kind: "quests" })}
-                  aria-label="Open daily quests"
-                  className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+              {/* Today in the League — the ONE briefing row, placed
+                  directly under the hero (Home already carries its
+                  doorway rows; the briefing takes the top slot
+                  instead of lengthening the page). Headline = the
+                  nearest real deadline + season day; the swipeable
+                  cards live in the sheet. */}
+              <button
+                type="button"
+                onClick={() => setDetailSheet({ kind: "briefing" })}
+                aria-label={`Open Today in the League briefing — ${briefingHeadline({ dailyPick, questState: questState.data ?? null, seasonState, gauntletState, titles: data.titles }, Date.now())}. Swipeable cards: BTC overnight, due today, season, battle, and your book.`}
+                className="purple-card mt-4 flex w-full items-center gap-3 rounded-[var(--radius)] p-4 text-left"
+              >
+                <span
+                  className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-[var(--surface2)]"
+                  aria-hidden
                 >
-                  <span
-                    className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
-                    style={{ background: "linear-gradient(165deg, #33206e 0%, #1a0f3d 100%)" }}
-                    aria-hidden
-                  >
-                    <Icon name="target" size={22} className="text-[var(--accent)]" />
+                  <Icon name="sparkle" size={22} className="text-[var(--gold)]" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="font-display block text-[15px] leading-tight font-extrabold">
+                    Today in the League
                   </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="font-display block text-[15px] leading-tight font-extrabold">
-                      Daily quests
-                    </span>
-                    <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
-                      {questState.data.quests.filter((q) => q.complete).length} of{" "}
-                      {questState.data.quests.length} done today
-                      {questState.data.streak.at_risk
-                        ? " · streak at risk"
-                        : ""}
-                    </span>
+                  <span className="mono mt-0.5 block text-xs font-semibold text-[#d8cff7]">
+                    {briefingHeadline(
+                      {
+                        dailyPick,
+                        questState: questState.data ?? null,
+                        seasonState,
+                        gauntletState,
+                        titles: data.titles,
+                      },
+                      Date.now(),
+                    )}
                   </span>
-                  {questState.data.quests.some((q) => q.complete && !q.claimed) ? (
-                    <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
-                      <Icon name="coin" size={12} />
-                      {questState.data.quests
-                        .filter((q) => q.complete && !q.claimed)
-                        .reduce((s, q) => s + q.reward, 0)}{" "}
-                      to claim
-                    </span>
-                  ) : null}
-                  <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
-                </button>
-              ) : null}
+                </span>
+                <span className="mono shrink-0 rounded-full bg-[var(--accent)] px-2.5 py-1 text-[11px] font-black text-[var(--accent-ink)]">
+                  Briefing
+                </span>
+                <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+              </button>
 
-              {/* Pattern Hunter — the second doorway row on Home:
-                  one tappable row into the daily chart-quiz sheet.
-                  Status comes from the server's stored play for
-                  today; the quiz itself lives entirely in the sheet. */}
-              {patternState.data?.ok && patternState.data.rounds.length === 3 ? (
+              {/* Title strips (Board 2): belt + crown chase under
+                  the stack hero — belt taps to Battle, crown to
+                  League. Real holders/stacks from the server. */}
+              <HomeTitles titles={data.titles} onBelt={() => go("battle")} onCrown={() => go("league")} />
+
+              {/* Free Season Track — one doorway row on Home: the
+                  14-day free reward track. Points, countdown, and
+                  claimable count come from the server's season
+                  state; milestones and claims live in the sheet. */}
+              {seasonState ? (
                 <button
                   type="button"
-                  onClick={() => setDetailSheet({ kind: "pattern" })}
-                  aria-label="Open Pattern Hunter — the daily chart quiz"
+                  onClick={() => setDetailSheet({ kind: "season" })}
+                  aria-label={`Open the Season ${seasonState.current.season} free track — ${seasonState.current.points} Season Points, day ${seasonState.current.day_number} of 14, ${seasonState.current.days_left} days left${seasonState.current.milestones.some((m) => m.state === "claimable") ? `, ${seasonState.current.milestones.filter((m) => m.state === "claimable").length} milestone${seasonState.current.milestones.filter((m) => m.state === "claimable").length === 1 ? "" : "s"} ready to claim` : ""}`}
                   className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
                 >
                   <span
                     className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
-                    style={{ background: "linear-gradient(165deg, #33206e 0%, #1a0f3d 100%)" }}
+                    style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
                     aria-hidden
                   >
-                    <Icon name="candles" size={22} className="text-[var(--gold)]" />
+                    <Icon name="trophy" size={22} className="text-[var(--gold)]" />
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="font-display block text-[15px] leading-tight font-extrabold">
-                      Pattern Hunter
+                      Season {seasonState.current.season} · free track
                     </span>
                     <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
-                      {patternState.data.locked
-                        ? `Played today — ${patternState.data.correct_count} of 3 correct · new quiz tomorrow`
-                        : patternState.data.rounds.some((r) => r.answered)
-                          ? `${patternState.data.rounds.filter((r) => r.answered).length} of 3 rounds played — finish today's quiz`
-                          : "3 real BTC charts a day · call what happened next"}
+                      {seasonState.current.points} pts · Day {seasonState.current.day_number}/14 ·{" "}
+                      {seasonState.current.days_left} day{seasonState.current.days_left === 1 ? "" : "s"} left
+                    </span>
+                    <span className="mt-2 block h-1.5 overflow-hidden rounded-full bg-[var(--surface3)]" aria-hidden>
+                      <span
+                        className="block h-full rounded-full bg-[var(--accent)]"
+                        style={{
+                          width: `${Math.min(100, (seasonState.current.points / 700) * 100)}%`,
+                        }}
+                      />
                     </span>
                   </span>
-                  {patternState.data.locked ? (
-                    <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent)]">
-                      <Icon name="check" size={12} strokeWidth={2.6} />
-                      {patternState.data.coins_earned > 0
-                        ? `+${patternState.data.coins_earned}`
-                        : "Done"}
+                  {seasonState.current.milestones.some((m) => m.state === "claimable") ? (
+                    <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
+                      <Coin size={12} />
+                      {seasonState.current.milestones.filter((m) => m.state === "claimable").length} to claim
                     </span>
                   ) : (
-                    <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
-                      <Icon name="coin" size={12} />
-                      25 max
+                    <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--dim)]">
+                      {seasonState.current.milestones.find((m) => m.state === "locked")
+                        ? `${seasonState.current.milestones.find((m) => m.state === "locked")?.points_to_go} pts to next`
+                        : "Track done"}
                     </span>
                   )}
                   <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
                 </button>
               ) : null}
+
+
 
               {/* Daily Direction Pick — the third doorway row on
                   Home: one free daily call, UP or DOWN on BTC's
@@ -5045,7 +11565,7 @@ export function App() {
                 >
                   <span
                     className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
-                    style={{ background: "linear-gradient(165deg, #33206e 0%, #1a0f3d 100%)" }}
+                    style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
                     aria-hidden
                   >
                     <Icon name="bitcoin" size={22} className="text-[var(--accent)]" />
@@ -5081,10 +11601,111 @@ export function App() {
                     </span>
                   ) : dailyPick.can_pick ? (
                     <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
-                      <Icon name="coin" size={12} />
+                      <Coin size={12} />
                       10 free
                     </span>
                   ) : null}
+                  <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+                </button>
+              ) : null}
+
+              {/* Daily quests — the ONE added Home row: a doorway to
+                  the quest sheet, not a block of its own. Summary
+                  counts come from the server's quest state. */}
+              {questState.data ? (
+                <button
+                  type="button"
+                  onClick={() => setDetailSheet({ kind: "quests" })}
+                  aria-label="Open daily quests"
+                  className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+                >
+                  <span
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                    style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                    aria-hidden
+                  >
+                    <Icon name="target" size={22} className="text-[var(--accent)]" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-display block text-[15px] leading-tight font-extrabold">
+                      Daily quests
+                    </span>
+                    <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                      {questState.data.quests.filter((q) => q.complete).length} of{" "}
+                      {questState.data.quests.length} done today
+                      {questState.data.streak.at_risk
+                        ? " · streak at risk"
+                        : ""}
+                    </span>
+                  </span>
+                  {questState.data.quests.some((q) => q.complete && !q.claimed) ? (
+                    <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
+                      <Coin size={12} />
+                      {questState.data.quests
+                        .filter((q) => q.complete && !q.claimed)
+                        .reduce((s, q) => s + q.reward, 0)}{" "}
+                      to claim
+                    </span>
+                  ) : null}
+                  <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+                </button>
+              ) : null}
+
+              {/* Find a duel — the one big CTA on Home (Board 2). */}
+              <button
+                type="button"
+                onClick={startDuelFlow}
+                aria-label="Find a duel — 3-minute BTC/USD sprint vs a bot rival, winner takes the pot and a step toward the belt shot"
+                className="btn-lip mt-4 w-full"
+                style={{ height: "auto", minHeight: 60, paddingTop: 10, paddingBottom: 10 }}
+              >
+                <span className="block text-[17px] leading-tight">Find a duel</span>
+                <span className="block text-xs font-bold opacity-80">3 minutes · winner takes the pot · wins build your belt shot</span>
+              </button>
+
+              {/* Pattern Hunter — the second doorway row on Home:
+                  one tappable row into the daily chart-quiz sheet.
+                  Status comes from the server's stored play for
+                  today; the quiz itself lives entirely in the sheet. */}
+              {patternState.data?.ok && patternState.data.rounds.length === 3 ? (
+                <button
+                  type="button"
+                  onClick={() => setDetailSheet({ kind: "pattern" })}
+                  aria-label="Open Pattern Hunter — the daily chart quiz"
+                  className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+                >
+                  <span
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                    style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                    aria-hidden
+                  >
+                    <Icon name="candles" size={22} className="text-[var(--gold)]" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-display block text-[15px] leading-tight font-extrabold">
+                      Pattern Hunter
+                    </span>
+                    <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                      {patternState.data.locked
+                        ? `Played today — ${patternState.data.correct_count} of 3 correct · new quiz tomorrow`
+                        : patternState.data.rounds.some((r) => r.answered)
+                          ? `${patternState.data.rounds.filter((r) => r.answered).length} of 3 rounds played — finish today's quiz`
+                          : "3 real BTC charts a day · call what happened next"}
+                    </span>
+                  </span>
+                  {patternState.data.locked ? (
+                    <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent)]">
+                      <Icon name="check" size={12} strokeWidth={2.6} />
+                      {patternState.data.coins_earned > 0
+                        ? `+${patternState.data.coins_earned}`
+                        : "Done"}
+                    </span>
+                  ) : (
+                    <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
+                      <Coin size={12} />
+                      25 max
+                    </span>
+                  )}
                   <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
                 </button>
               ) : null}
@@ -5104,7 +11725,7 @@ export function App() {
                 >
                   <span
                     className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
-                    style={{ background: "linear-gradient(165deg, #33206e 0%, #1a0f3d 100%)" }}
+                    style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
                     aria-hidden
                   >
                     <Icon name="target" size={22} className="text-[var(--gold)]" />
@@ -5134,7 +11755,7 @@ export function App() {
               ) : null}
 
               {rookieDone ? (
-                <FeaturedRooms onChallenge={challengeRival} />
+                <FeaturedRooms meta={data.duel_meta} onChallenge={challengeRival} onScout={(name) => setDetailSheet({ kind: "scout", rivalName: name })} />
               ) : (
                 <RookieChecklist
                   hasStarter={hasStarterGrant}
@@ -5183,27 +11804,80 @@ export function App() {
           {/* ===== BATTLE TAB — TOURNAMENT LOBBY + LIVE ROOM ===== */}
           {tab === "battle" ? (
             <>
+              <ScreenTitle tab="battle" />
+              <BattleTitleHero
+                titles={data.titles}
+                meta={data.duel_meta}
+                youAvatarId={myAvatarId}
+                youRing={myRingHex}
+                setFeedback={setFeedback}
+                showToast={showToast}
+                refresh={refresh}
+                onEnterDuel={(duelId) => {
+                  setTab("battle");
+                  setFocusDuelId(duelId);
+                }}
+                onScout={(name) => setDetailSheet({ kind: "scout", rivalName: name })}
+              />
+              {/* Weekend Tournament Gauntlet — the ONE doorway row
+                  into the bracket sheet: Fri–Sun Detroit, one entry,
+                  seeded path to the title. The duels themselves run
+                  in the live room below. */}
+              {gauntletState ? (
+                <GauntletRow state={gauntletState} onOpen={() => setDetailSheet({ kind: "gauntlet" })} />
+              ) : null}
+              <RunItBackCard
+                duels={data.duels}
+                setFeedback={setFeedback}
+                showToast={showToast}
+                refresh={refresh}
+                onEnterDuel={(duelId) => {
+                  setTab("battle");
+                  setFocusDuelId(duelId);
+                }}
+              />
               <BattleScreen
                 duels={data.duels}
-                trades={btcTrades}
-                positions={data.positions}
+                balance={data.wallet.balance}
+                meta={data.duel_meta}
+                youName={displayName}
                 setFeedback={setFeedback}
                 showToast={showToast}
                 refresh={refresh}
                 youAvatarId={myAvatarId}
                 youRing={myRingHex}
                 youLevel={traderLevel?.level ?? null}
+                identity={shareIdentity}
+                focusDuelId={focusDuelId}
+                onEnterDuel={(duelId) => {
+                  setTab("battle");
+                  setFocusDuelId(duelId);
+                }}
+                onExitDuel={() => setFocusDuelId(null)}
+                coachState={data.profile?.coach_duel_state ?? "pending"}
+                onPlayFor50={() => {
+                  setFocusDuelId(null);
+                  setWagerReq({ wager: 50, nonce: Date.now() });
+                  scrollToCreate();
+                }}
+                onOpenGauntlet={() => {
+                  setFocusDuelId(null);
+                  setDetailSheet({ kind: "gauntlet" });
+                }}
               />
-              <RoomPicker onPick={pickTier} onOpenRoom={(room) => setDetailSheet({ kind: "room", room })} />
+              <RoomPicker balance={data.wallet.balance} meta={data.duel_meta} setFeedback={setFeedback} showToast={showToast} refresh={refresh} onPick={pickTier} onOpenRoom={(room, origin) => setDetailSheet({ kind: "room", room, origin })} />
               <DuelsSection
                 duels={data.duels}
                 balance={data.wallet.balance}
+                meta={data.duel_meta}
                 setFeedback={setFeedback}
                 showToast={showToast}
                 refresh={refresh}
                 challengeReq={challengeReq}
                 wagerReq={wagerReq}
                 celebrationDuelId={celebrationDuelId}
+                identity={shareIdentity}
+                onScout={(name) => setDetailSheet({ kind: "scout", rivalName: name })}
               />
               <HowDuelsWork />
             </>
@@ -5211,7 +11885,9 @@ export function App() {
 
           {/* ===== TRADE TAB — TRADING ROOM ===== */}
           {tab === "trade" ? (
-            <PortfolioSection
+            <>
+              <ScreenTitle tab="trade" />
+              <PortfolioSection
               positions={data.positions}
               trades={data.trades}
               balance={data.wallet.balance}
@@ -5222,13 +11898,193 @@ export function App() {
               setFeedback={setFeedback}
               showToast={showToast}
               refresh={refresh}
-            />
+              />
+              {/* Bar Replay Trainer — the ONE doorway row into the
+                  trainer sheet: practice stack only, dates hidden,
+                  one scored XP replay per Detroit day. The Trade
+                  chart above is unchanged; the replay lives in the
+                  sheet. */}
+              <button
+                type="button"
+                onClick={() => setDetailSheet({ kind: "replay" })}
+                aria-label={
+                  replayStatus?.scored_done_today
+                    ? "Open the Bar Replay Trainer — practice-only today, today's scored XP is already earned. Practice stack only, wallet untouched."
+                    : `Open the Bar Replay Trainer — today's scored replay is ready for ${replayStatus?.xp_per_scored ?? 10} XP. Practice stack only, wallet untouched.`
+                }
+                className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+              >
+                <span
+                  className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                  style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                  aria-hidden
+                >
+                  <Icon name="candles" size={22} className="text-[var(--accent)]" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="font-display block text-[15px] leading-tight font-extrabold">
+                    Bar Replay Trainer
+                  </span>
+                  <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                    {replayStatus?.scored_done_today
+                      ? "Practice-only today · practice stack"
+                      : "Practice stack · wallet untouched"}
+                  </span>
+                </span>
+                {replayStatus?.scored_done_today ? (
+                  <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--dim)]">
+                    Practice
+                  </span>
+                ) : (
+                  <span className="mono shrink-0 rounded-full bg-[var(--accent)] px-2.5 py-1 text-[11px] font-black text-[var(--accent-ink)]">
+                    +{replayStatus?.xp_per_scored ?? 10} XP
+                  </span>
+                )}
+                <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+              </button>
+              {/* Buyers vs Sellers — the ONE doorway row into the
+                  order-book depth sheet: a read-only Coinbase
+                  snapshot, no coins or orders move. */}
+              <button
+                type="button"
+                onClick={() => setDetailSheet({ kind: "orderbook" })}
+                aria-label="Open Buyers vs Sellers — a read-only snapshot of the real Coinbase BTC/USD order book. No coins or orders move."
+                className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+              >
+                <span
+                  className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                  style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                  aria-hidden
+                >
+                  <Icon name="layers" size={22} className="text-[var(--accent)]" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="font-display block text-[15px] leading-tight font-extrabold">
+                    Buyers vs Sellers
+                  </span>
+                  <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                    Coinbase order book · snapshot
+                  </span>
+                </span>
+                <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--dim)]">
+                  Read-only
+                </span>
+                <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+              </button>
+            </>
           ) : null}
 
           {/* ===== LEAGUE TAB — STANDINGS ===== */}
           {tab === "league" ? (
             <>
-              <LeagueSection wins={duelWins} losses={duelLosses} mmr={data.wallet.mmr} duels={data.duels} winRate={winRate} btcTrades={btcTrades} youAvatarId={myAvatarId} youRing={myRingHex} youPlate={data.profile?.nameplate_style ?? "default"} youLevel={traderLevel?.level ?? null} onOpenPlayer={(row) => setDetailSheet({ kind: "player", row })} />
+              <ScreenTitle tab="league" />
+              <LeagueSection wins={duelWins} losses={duelLosses} mmr={data.wallet.mmr} duels={data.duels} meta={data.duel_meta} titles={data.titles} winRate={winRate} btcTrades={btcTrades} youAvatarId={myAvatarId} youRing={myRingHex} youPlate={data.profile?.nameplate_style ?? "default"} youLevel={traderLevel?.level ?? null} division={divisionData?.division ?? null} onOpenPlayer={(row) => setDetailSheet({ kind: "player", row })} onOpenScout={(name) => setDetailSheet({ kind: "scout", rivalName: name })} onBelt={() => go("battle")} />
+              {/* Weekly Division Ladder — the ONE doorway row into
+                  the division sheet: your division, this week's
+                  rank/points, and the projected move. The table
+                  lives in the sheet; standings stay the League's
+                  one job. */}
+              <button
+                type="button"
+                onClick={() => setDetailSheet({ kind: "division" })}
+                aria-label={
+                  divisionData
+                    ? `Open the Weekly Division Ladder — you are in ${divisionData.division}, #${divisionData.your_rank} of ${divisionData.rows.length} this week with ${divisionData.your_points} points from ${divisionData.your_finished} finished duels. ${divisionData.projected.outcome === "promoted" ? `On pace to promote to ${divisionData.projected.to_division}` : divisionData.projected.outcome === "demoted" ? `On pace to demote to ${divisionData.projected.to_division}` : `${divisionData.division} holds as it stands`} at Sunday midnight Detroit.`
+                    : "Open the Weekly Division Ladder — Mon–Sun Detroit league week, Bronze to Diamond"
+                }
+                className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+              >
+                <span className="shrink-0" aria-hidden>
+                  <DivisionMedallion3D division={divisionData?.division ?? "Bronze"} size={44} />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="font-display block text-[15px] leading-tight font-extrabold">
+                    {divisionData ? `${divisionData.division} Division` : "Weekly Division"}
+                  </span>
+                  <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                    {divisionData
+                      ? `#${divisionData.your_rank} of ${divisionData.rows.length} this week · ${divisionData.your_points} pts · ${divisionData.your_finished} finished · judged Sun midnight`
+                      : "Best 5 duel scores a week · top 2 go up, bottom 2 go down"}
+                  </span>
+                </span>
+                {divisionData ? (
+                  <span
+                    className="mono shrink-0 rounded-full px-2.5 py-1 text-[11px] font-bold"
+                    style={
+                      divisionData.projected.outcome === "promoted"
+                        ? { background: "rgba(198,241,53,0.16)", color: "var(--accent)" }
+                        : divisionData.projected.outcome === "demoted"
+                          ? { background: "rgba(255,82,82,0.16)", color: "var(--red)" }
+                          : { background: "var(--surface3)", color: "var(--dim)" }
+                    }
+                  >
+                    {divisionData.projected.outcome === "promoted"
+                      ? `▲ ${divisionData.projected.to_division}`
+                      : divisionData.projected.outcome === "demoted"
+                        ? `▼ ${divisionData.projected.to_division}`
+                        : "— Holds"}
+                  </span>
+                ) : null}
+                <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+              </button>
+              {/* Weekend Gauntlet — one line on League, opening the
+                  same bracket sheet as Battle. Standings stay the
+                  League's one job; this is only a signpost. */}
+              {gauntletState ? (
+                <GauntletLeagueStrip state={gauntletState} onOpen={() => setDetailSheet({ kind: "gauntlet" })} />
+              ) : null}
+              {/* Power Rankings — the ONE doorway row into the
+                  who's-actually-hot sheet: every league player
+                  ranked by current strength from finished duels
+                  only (server-derived), movement vs the standings
+                  above, under-3-duel players provisional. The
+                  ranking lives in the sheet; this row only carries
+                  the current #1 and the ranked/provisional split. */}
+              <button
+                type="button"
+                onClick={() => setDetailSheet({ kind: "power" })}
+                aria-label="Open Power Rankings — who's actually hot, ranked on finished duels only"
+                className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+              >
+                <span
+                  className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                  style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                  aria-hidden
+                >
+                  <Icon name="flame" size={22} className="text-[var(--gold)]" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="font-display block text-[15px] leading-tight font-extrabold">
+                    Power Rankings
+                  </span>
+                  <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                    {powerData && powerData.ranked_count > 0
+                      ? `#1 ${powerData.rows[0]?.you ? "You" : (powerData.rows[0]?.name ?? "")} · ${powerData.ranked_count} ranked, ${powerData.rows.length - powerData.ranked_count} provisional — who's actually hot`
+                      : powerData
+                        ? `No one has ${powerData.min_games} finished duels yet — everyone provisional`
+                        : "Who's actually hot — ranked on finished duels only"}
+                  </span>
+                </span>
+                {powerData && powerData.rows[0]?.movement != null ? (
+                  <span
+                    className="mono shrink-0 rounded-full px-2.5 py-1 text-[11px] font-bold"
+                    style={
+                      (powerData.rows[0]?.movement ?? 0) > 0
+                        ? { background: "rgba(198,241,53,0.16)", color: "var(--accent)" }
+                        : (powerData.rows[0]?.movement ?? 0) < 0
+                          ? { background: "rgba(255,82,82,0.16)", color: "var(--red)" }
+                          : { background: "var(--surface3)", color: "var(--dim)" }
+                    }
+                  >
+                    {(powerData.rows[0]?.movement ?? 0) > 0
+                      ? `▲${powerData.rows[0]?.movement} vs standings`
+                      : (powerData.rows[0]?.movement ?? 0) < 0
+                        ? `▼${Math.abs(powerData.rows[0]?.movement ?? 0)} vs standings`
+                        : "— vs standings"}
+                  </span>
+                ) : null}
+                <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+              </button>
               {/* League activity — the ONE doorway row into the
                   league feed sheet: duel results, rank moves, badge
                   unlocks, and streak milestones for you and the bot
@@ -5243,7 +12099,7 @@ export function App() {
               >
                 <span
                   className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
-                  style={{ background: "linear-gradient(165deg, #33206e 0%, #1a0f3d 100%)" }}
+                  style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
                   aria-hidden
                 >
                   <Icon name="bolt" size={22} className="text-[var(--accent)]" />
@@ -5265,7 +12121,7 @@ export function App() {
                 ) : null}
                 <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
               </button>
-              <TrophyShelf wins={duelWins} badges={badges} onOpenBadge={(badge) => setDetailSheet({ kind: "badge", badge })} onOpenTrophy={(trophy) => setDetailSheet({ kind: "trophy", trophy })} />
+              <TrophyShelf wins={duelWins} badges={badges} titles={data.duel_meta.titles} gauntletTrophies={gauntletState?.trophies ?? []} onOpenBadge={(badge) => setDetailSheet({ kind: "badge", badge })} onOpenTrophy={(trophy) => setDetailSheet({ kind: "trophy", trophy })} onOpenGauntlet={() => setDetailSheet({ kind: "gauntlet" })} />
               <GameCharts
                 positions={data.positions}
                 txns={data.walletTxns}
@@ -5278,8 +12134,12 @@ export function App() {
           {/* ===== PROFILE TAB — PLAYER CARD, SETTINGS, WALLET ===== */}
           {tab === "more" ? (
             <>
+              <ScreenTitle tab="more" />
               <PlayerCard
                 name={displayName}
+                homeMarket={data.profile?.home_market ?? ""}
+                leagueTitles={data.titles}
+                bestStreak={data.duel_meta.best_win_streak}
                 avatarId={myAvatarId}
                 ring={myRingHex}
                 frame={data.profile?.card_frame ?? "default"}
@@ -5289,11 +12149,14 @@ export function App() {
                 losses={duelLosses}
                 trades={data.trades.length}
                 xpInfo={traderLevel}
+                division={divisionData?.division ?? null}
                 tier={tier}
                 totalWon={data.duels
                   .filter((d) => d.status === "completed" && d.winner === "you")
-                  .reduce((s, d) => s + d.wager + d.opponent_escrow, 0)}
+                  .reduce((s, d) => s + duelPayoutCoins(d), 0)}
                 badges={badges}
+                titles={data.duel_meta.titles}
+                solvedVs={data.duel_meta.solved_vs}
                 onChallenge={() => go("battle")}
                 onAvatarTap={() => setAvatarPickerOpen(true)}
                 onOpenLevels={() => setDetailSheet({ kind: "levels" })}
@@ -5311,30 +12174,114 @@ export function App() {
                 }}
                 onBadgeTap={(badge) => setDetailSheet({ kind: "badge", badge })}
               />
-              {/* Customize — the ONE Profile row into the cosmetics
-                  shop sheet: premium rings, card frames, nameplates
-                  for coins. A doorway, not a block of its own. */}
+                            {/* Season flair — the Free Season Track's Profile
+                  presence: earned flair shows gold; until then the
+                  row carries the honest distance to it. Taps open
+                  the season sheet. */}
+              {seasonState ? (
+                <button
+                  type="button"
+                  onClick={() => setDetailSheet({ kind: "season" })}
+                  aria-label={
+                    seasonState.flair.length > 0
+                      ? `Season flair earned: ${seasonState.flair.map((f) => f.label).join(", ")}. Opens the Season ${seasonState.current.season} free track.`
+                      : `Season flair not earned yet — ${seasonState.current.points} of ${seasonState.current.milestones.find((m) => m.flair_label)?.threshold ?? 200} Season Points toward the ${seasonState.current.milestones.find((m) => m.flair_label)?.flair_label ?? "season"} flair. Opens the season track.`
+                  }
+                  className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+                >
+                  <span
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                    style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                    aria-hidden
+                  >
+                    <Icon
+                      name="medal"
+                      size={22}
+                      className={seasonState.flair.length > 0 ? "text-[var(--gold)]" : "text-[var(--faint)]"}
+                    />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-display block text-[15px] leading-tight font-extrabold">
+                      {seasonState.flair.length > 0
+                        ? seasonState.flair.map((f) => f.label).join(" · ")
+                        : "Season flair"}
+                    </span>
+                    <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                      {seasonState.flair.length > 0
+                        ? "Earned on the free season track · also in title history"
+                        : `${seasonState.current.points} of ${seasonState.current.milestones.find((m) => m.flair_label)?.threshold ?? 200} pts toward ${seasonState.current.milestones.find((m) => m.flair_label)?.flair_label ?? "season"} flair`}
+                    </span>
+                  </span>
+                  {seasonState.flair.length > 0 ? (
+                    <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
+                      <Icon name="check" size={12} strokeWidth={2.6} />
+                      Earned
+                    </span>
+                  ) : null}
+                  <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+                </button>
+              ) : null}
+              <ProfileTitles titles={data.titles} onBelt={() => go("battle")} onCrown={() => go("league")} onHistory={() => setDetailSheet({ kind: "titleHistory" })} />
+              {/* Receipts — the ONE Profile row into the trophy
+                  case sheet: curated cards derived from the real
+                  record only (biggest duel win, best closed trade,
+                  title moments, pick streak, Pattern Hunter day,
+                  season milestone), each absent until earned. */}
               <button
                 type="button"
-                onClick={() => setDetailSheet({ kind: "shop" })}
-                aria-label="Open Customize — the cosmetics shop"
+                onClick={() => setDetailSheet({ kind: "receipts" })}
+                aria-label="Open Receipts — your trophy case of biggest wins and moments from your real record"
                 className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
               >
                 <span
                   className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
-                  style={{ background: "linear-gradient(165deg, #33206e 0%, #1a0f3d 100%)" }}
+                  style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                  aria-hidden
+                >
+                  <Icon name="trophy" size={22} className="text-[var(--gold)]" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="font-display block text-[15px] leading-tight font-extrabold">
+                    Receipts
+                  </span>
+                  <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                    Your trophy case — biggest wins &amp; moments, from the record
+                  </span>
+                </span>
+                <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+              </button>
+              {/* Personal Records — the ONE Profile row into the
+                  medal sheet, beside Receipts: eight real-record
+                  bests with printed gold/silver/bronze tiers and
+                  exact next-tier gaps. Mounting here is also the
+                  Profile open a pending new-PR / tier-up moment
+                  waits for (claimed exactly once server-side). */}
+              <PersonalRecordsRow onOpen={() => setDetailSheet({ kind: "records" })} />
+              {/* Locker & frames — the ONE Profile row into the
+                  cosmetics shop sheet (Board 8): rings, frames,
+                  nameplates. Cosmetics only, never stats. */}
+              <button
+                type="button"
+                onClick={() => setDetailSheet({ kind: "shop" })}
+                aria-label="Open Locker and frames — cosmetics only, never stats"
+                className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+              >
+                <span
+                  className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                  style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
                   aria-hidden
                 >
                   <Icon name="sparkle" size={22} className="text-[var(--gold)]" />
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="font-display block text-[15px] leading-tight font-extrabold">
-                    Customize
+                    Locker &amp; frames
                   </span>
                   <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                    Cosmetics only — never stats
                     {(data.profile?.owned_cosmetics.length ?? 0) > 0
-                      ? `${data.profile?.owned_cosmetics.length} cosmetics owned · rings, frames & nameplates`
-                      : "Rings, frames & nameplates — coins or Trader Levels"}
+                      ? ` · ${data.profile?.owned_cosmetics.length} owned`
+                      : " · rings, frames & nameplates"}
                   </span>
                 </span>
                 <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
@@ -5348,8 +12295,9 @@ export function App() {
               <WalletSection txns={data.walletTxns} />
             </>
           ) : null}
-          </div>
+          </TabScreen>
         </main>
+        </div>
 
         {/* ===== WELCOME-TOUR REPLAY OVERLAY ===== */}
         {tourOpen ? (
@@ -5374,8 +12322,10 @@ export function App() {
         {detailSheet?.kind === "room" ? (
           <RoomSheet
             room={detailSheet.room}
+            originRect={detailSheet.origin}
             duels={data.duels}
             balance={data.wallet.balance}
+            meta={data.duel_meta}
             onClose={() => setDetailSheet(null)}
             onJoined={(msg) => {
               setDetailSheet(null);
@@ -5392,7 +12342,7 @@ export function App() {
             balance={data.wallet.balance}
             totalWon={data.duels
               .filter((d) => d.status === "completed" && d.winner === "you")
-              .reduce((s, d) => s + d.wager + d.opponent_escrow, 0)}
+              .reduce((s, d) => s + duelPayoutCoins(d), 0)}
             trades={data.trades.length}
             duels={data.duels}
             traderLevel={traderLevel}
@@ -5401,6 +12351,43 @@ export function App() {
               setDetailSheet(null);
               challengeRival(name);
             }}
+            onScout={(name) => setDetailSheet({ kind: "scout", rivalName: name })}
+          />
+        ) : null}
+        {detailSheet?.kind === "scout" ? (
+          <ScoutSheet
+            rivalName={detailSheet.rivalName}
+            handle={displayName}
+            youAvatarId={myAvatarId}
+            youRing={myRingHex}
+            youLevel={traderLevel?.level ?? null}
+            balance={data.wallet.balance}
+            meta={data.duel_meta}
+            duels={data.duels}
+            onClose={() => setDetailSheet(null)}
+            onStarted={(msg) => {
+              setDetailSheet(null);
+              showToast(msg);
+              refresh();
+              go("battle");
+            }}
+            onOpenPlayerCard={
+              RIVALS.some((r) => r.name === detailSheet.rivalName)
+                ? () => {
+                    const row = standingsRows({
+                      wins: duelWins,
+                      losses: duelLosses,
+                      mmr: data.wallet.mmr,
+                      winRate,
+                      youAvatarId: myAvatarId,
+                      youRing: myRingHex,
+                      youPlate: data.profile?.nameplate_style ?? "default",
+                    }).find((r) => r.name === detailSheet.rivalName);
+                    if (row) setDetailSheet({ kind: "player", row });
+                  }
+                : null
+            }
+            refresh={refresh}
           />
         ) : null}
         {detailSheet?.kind === "levels" && traderLevel ? (
@@ -5420,23 +12407,69 @@ export function App() {
         {detailSheet?.kind === "trophy" ? (
           <TrophySheet trophy={detailSheet.trophy} wins={duelWins} onClose={() => setDetailSheet(null)} />
         ) : null}
+        {detailSheet?.kind === "streak" ? (
+          <StreakCalendarSheet
+            onClose={() => setDetailSheet(null)}
+            onOpenQuests={() => setDetailSheet({ kind: "quests" })}
+          />
+        ) : null}
         {detailSheet?.kind === "quests" && questState.data ? (
           <QuestSheet
             questState={questState.data}
             balance={data.wallet.balance}
             onClose={() => setDetailSheet(null)}
-            onPaid={(msg) => {
+            onOpenStreakCalendar={() => setDetailSheet({ kind: "streak" })}
+            onPaid={(msg, gainOrigin) => {
               showToast(msg);
+              if (gainOrigin) flyCoins(gainOrigin);
               refresh();
               refreshQuests();
             }}
           />
         ) : null}
+        {detailSheet?.kind === "season" && seasonState ? (
+          <SeasonSheet
+            seasonState={seasonState}
+            onClose={() => setDetailSheet(null)}
+            onPaid={(msg, gainOrigin) => {
+              showToast(msg);
+              if (gainOrigin) flyCoins(gainOrigin);
+              refresh();
+              refreshSeason();
+            }}
+          />
+        ) : null}
+        {detailSheet?.kind === "replay" ? (
+          <ReplaySheet
+            status={replayStatus}
+            onClose={() => setDetailSheet(null)}
+            onChanged={refreshReplay}
+          />
+        ) : null}
+        {detailSheet?.kind === "gauntlet" && gauntletState ? (
+          <GauntletSheet
+            state={gauntletState}
+            youAvatarId={myAvatarId}
+            youRing={myRingHex}
+            onClose={() => setDetailSheet(null)}
+            onEnterDuel={(duelId) => {
+              setDetailSheet(null);
+              setTab("battle");
+              setFocusDuelId(duelId);
+            }}
+            refresh={refresh}
+            showToast={showToast}
+          />
+        ) : null}
+        {detailSheet?.kind === "orderbook" ? (
+          <OrderBookSheet onClose={() => setDetailSheet(null)} />
+        ) : null}
         {detailSheet?.kind === "pattern" && patternState.data?.ok ? (
           <PatternHunterSheet
             patternState={patternState.data}
             onClose={() => setDetailSheet(null)}
-            onAnswered={() => {
+            onAnswered={(reward, origin) => {
+              if (reward > 0) flyCoins(origin);
               refresh();
               refreshPattern();
             }}
@@ -5445,6 +12478,7 @@ export function App() {
         {detailSheet?.kind === "dailypick" && dailyPick ? (
           <DailyPickSheet
             pickState={dailyPick}
+            identity={shareIdentity}
             onClose={() => setDetailSheet(null)}
             onPicked={(msg) => {
               showToast(msg);
@@ -5469,6 +12503,7 @@ export function App() {
             frame={data.profile?.card_frame ?? "default"}
             nameplate={data.profile?.nameplate_style ?? "default"}
             owned={data.profile?.owned_cosmetics ?? []}
+            claimedSets={data.profile?.claimed_cosmetic_sets ?? []}
             levelGranted={data.profile?.level_cosmetics ?? []}
             levelUnlocks={Object.fromEntries(
               (traderLevel?.ladder ?? [])
@@ -5533,19 +12568,123 @@ export function App() {
               const trophy = TROPHIES.find((t) => t.label === label);
               if (trophy) setDetailSheet({ kind: "trophy", trophy });
             }}
-            onOpenStreak={() => setDetailSheet({ kind: "quests" })}
+            onOpenStreak={() => setDetailSheet({ kind: "streak" })}
             onOpenPick={() => setDetailSheet({ kind: "dailypick" })}
+          />
+        ) : null}
+        {detailSheet?.kind === "power" ? (
+          <PowerRankingsSheet
+            data={powerData}
+            loadError={powerRankingsQ.isError}
+            onRetry={() => powerRankingsQ.refetch()}
+            handle={displayName}
+            youAvatarId={myAvatarId}
+            youRing={myRingHex}
+            youLevel={traderLevel?.level ?? null}
+            onClose={() => setDetailSheet(null)}
+            onOpenScout={(name) => setDetailSheet({ kind: "scout", rivalName: name })}
+            onOpenPlayer={() => {
+              const row = standingsRows({
+                wins: duelWins,
+                losses: duelLosses,
+                mmr: data.wallet.mmr,
+                winRate,
+                youAvatarId: myAvatarId,
+                youRing: myRingHex,
+                youPlate: data.profile?.nameplate_style ?? "default",
+              }).find((r) => r.you);
+              if (row) setDetailSheet({ kind: "player", row });
+            }}
+          />
+        ) : null}
+        {detailSheet?.kind === "division" ? (
+          <DivisionSheet
+            data={divisionData}
+            loadError={divisionQ.isError}
+            onRetry={() => divisionQ.refetch()}
+            handle={displayName}
+            youAvatarId={myAvatarId}
+            youRing={myRingHex}
+            youLevel={traderLevel?.level ?? null}
+            onClose={() => setDetailSheet(null)}
+            onOpenScout={(name) => setDetailSheet({ kind: "scout", rivalName: name })}
+            onOpenPlayer={() => {
+              const row = standingsRows({
+                wins: duelWins,
+                losses: duelLosses,
+                mmr: data.wallet.mmr,
+                winRate,
+                youAvatarId: myAvatarId,
+                youRing: myRingHex,
+                youPlate: data.profile?.nameplate_style ?? "default",
+              }).find((r) => r.you);
+              if (row) setDetailSheet({ kind: "player", row });
+            }}
+          />
+        ) : null}
+        {detailSheet?.kind === "titleHistory" ? (
+          <TitleHistorySheet titles={data.titles} identity={shareIdentity} onClose={() => setDetailSheet(null)} />
+        ) : null}
+        {detailSheet?.kind === "receipts" ? (
+          <ReceiptsSheet data={data} identity={shareIdentity} onClose={() => setDetailSheet(null)} />
+        ) : null}
+        {detailSheet?.kind === "records" ? (
+          <PersonalRecordsSheet
+            data={data}
+            identity={shareIdentity}
+            onClose={() => setDetailSheet(null)}
+            setFeedback={setFeedback}
+            showToast={showToast}
+            refresh={refresh}
+            onEnterDuel={(duelId) => {
+              setDetailSheet(null);
+              setTab("battle");
+              setFocusDuelId(duelId);
+            }}
+          />
+        ) : null}
+        {detailSheet?.kind === "briefing" ? (
+          <BriefingSheet
+            data={data}
+            dailyPick={dailyPick}
+            questState={questState.data ?? null}
+            seasonState={seasonState}
+            gauntletState={gauntletState}
+            powerData={powerData}
+            ordersCount={activeOrders.length}
+            priceAlertsCount={activeAlerts.length}
+            indicatorAlertsCount={activeIndAlerts.length}
+            hasBracket={activeBracket != null}
+            onClose={() => setDetailSheet(null)}
+            onOpenTrade={() => {
+              setDetailSheet(null);
+              go("trade");
+            }}
+            onOpenDailyPick={() => setDetailSheet({ kind: "dailypick" })}
+            onOpenQuests={() => setDetailSheet({ kind: "quests" })}
+            onOpenStreak={() => setDetailSheet({ kind: "streak" })}
+            onOpenSeason={() => setDetailSheet({ kind: "season" })}
+            onOpenGauntlet={() => setDetailSheet({ kind: "gauntlet" })}
+            onOpenPower={() => setDetailSheet({ kind: "power" })}
+            onOpenBattle={() => {
+              setDetailSheet(null);
+              go("battle");
+            }}
           />
         ) : null}
         {detailSheet?.kind === "duel" && duelSheetDuel ? (
           <DuelSheet
             duel={duelSheetDuel}
-            positions={data.positions}
-            trades={btcTrades}
+            duels={data.duels}
+            identity={shareIdentity}
             onClose={() => setDetailSheet(null)}
             setFeedback={setFeedback}
             showToast={showToast}
             refresh={refresh}
+            onEnterDuel={(duelId) => {
+              setTab("battle");
+              setFocusDuelId(duelId);
+            }}
           />
         ) : null}
 
@@ -5554,7 +12693,7 @@ export function App() {
           <div
             key={toast.id}
             role="status"
-            className="toast-in fixed bottom-24 left-1/2 z-50 flex w-[min(398px,calc(100vw-32px))] items-center gap-2.5 rounded-full bg-[var(--surface3)] py-3 pr-5 pl-3"
+            className="toast-in toast-host fixed left-1/2 z-50 flex w-[min(398px,calc(100vw-32px))] items-center gap-2.5 rounded-full bg-[var(--surface3)] py-3 pr-5 pl-3"
             style={{ boxShadow: "0 0 0 1px var(--border-strong), var(--shadow-pop)" }}
           >
             <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-[var(--accent-ink)]" aria-hidden>
@@ -5572,6 +12711,41 @@ export function App() {
           </div>
         ) : null}
 
+        {/* ===== COINS FLY TO THE WALLET — real gains only ===== */}
+        {coinFlight ? (
+          <div
+            key={coinFlight.id}
+            className="pointer-events-none fixed inset-0 z-[80]"
+            aria-hidden
+          >
+            {Array.from({ length: 10 }).map((_, i) => {
+              const spreadX = ((i * 37) % 41) - 20;
+              const spreadY = ((i * 23) % 25) - 12;
+              return (
+                <span
+                  key={i}
+                  className="coin-to-wallet absolute"
+                  style={
+                    {
+                      left: coinFlight.fromX + spreadX,
+                      top: coinFlight.fromY + spreadY,
+                      marginLeft: -10,
+                      marginTop: -10,
+                      animationDelay: `${i * 40}ms`,
+                      "--dx": `${coinFlight.toX - coinFlight.fromX - spreadX}px`,
+                      "--dy": `${coinFlight.toY - coinFlight.fromY - spreadY}px`,
+                    } as CSSProperties
+                  }
+                >
+                  <span className="coin-spin12" style={{ animationDelay: `${i * 40}ms` }}>
+                    <Coin size={20} />
+                  </span>
+                </span>
+              );
+            })}
+          </div>
+        ) : null}
+
         {/* ===== DUEL VS INTRO — ~1s face-off overlay when a duel goes live ===== */}
         {vsIntro ? (
           <VsIntroOverlay duel={vsIntro} youAvatarId={myAvatarId} youRing={myRingHex} youLevel={traderLevel?.level ?? null} />
@@ -5582,73 +12756,173 @@ export function App() {
           <LevelUpOverlay info={levelUp} avatarId={myAvatarId} ring={myRingHex} />
         ) : null}
 
-        {/* ===== BOTTOM TAB BAR ===== */}
+        {/* ===== TITLE CEREMONY — once per real title event (Phase 4) ===== */}
+        {activeCeremony ? (
+          <TitleCeremonyOverlay
+            ceremony={activeCeremony}
+            playerName={displayName}
+            defendPending={ceremonyDefendMut.isPending}
+            onDone={() => setActiveCeremony(null)}
+            onDefend={() => {
+              setActiveCeremony(null);
+              ceremonyDefendMut.mutate();
+            }}
+            onBackToBattle={() => {
+              setActiveCeremony(null);
+              setFocusDuelId(null);
+              go("battle");
+            }}
+            onViewLeague={() => {
+              setActiveCeremony(null);
+              setFocusDuelId(null);
+              go("league");
+            }}
+            onShare={shareCeremony}
+          />
+        ) : null}
+
+        {/* ===== BOTTOM TAB BAR — hidden inside a live duel (D7) =====
+            Massive Upgrade Phase 2: Home / Trade / BATTLE (raised
+            center: crossed swords in a 64px violet circle lifted
+            28px above the bar, lime ring) / League / Profile. Every
+            tab object stays full-color active and inactive; the
+            lime pill + lime label mark the active side tab, the
+            circle's glow marks Battle. Badges mean one real thing
+            each (see homeBadgeCount / defenseDue /
+            titleChangedBadge) and pop once when they appear. The
+            bar keeps the shell insets (.tab-bar-host) and sheets
+            (z-50) still cover it whole, raised circle included. */}
+        {focusDuelId == null ? (
         <nav
           aria-label="App tabs"
-          className="elev-pop fixed bottom-0 left-1/2 z-30 w-full max-w-[430px] -translate-x-1/2 border-t border-[var(--border)] bg-black"
-          style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
+          className="glass glass-hairline-t tab-bar-host fixed bottom-0 left-1/2 z-30 w-full max-w-[430px] -translate-x-1/2"
         >
-          <div className="grid grid-cols-5">
+          <div className="relative grid grid-cols-5">
+            {/* Active-tab pill — slides under the full-color side
+                objects; it fades out under Battle, whose raised
+                circle carries the active state itself. */}
+            <span
+              aria-hidden
+              className="tab-pill pointer-events-none absolute top-[7px] left-0 flex w-1/5 justify-center"
+              style={{
+                transform: `translateX(${Math.max(0, TAB_KEYS.indexOf(tab)) * 100}%)`,
+                opacity: tab === "battle" ? 0 : 1,
+              }}
+            >
+              <span className="block h-9 w-[54px] rounded-full" style={{ background: "rgba(198,241,53,0.18)", boxShadow: "inset 0 0 0 1px rgba(198,241,53,0.35)" }} />
+            </span>
             {(
               [
                 ["home", "home", "Home"],
-                ["battle", "battle", "Battle"],
                 ["trade", "trade", "Trade"],
+                ["battle", "battle", "Battle"],
                 ["league", "league", "League"],
                 ["more", "profile", "Profile"],
               ] as Array<[TabKey, TabIconName, string]>
-            ).map(([key, icon, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => go(key)}
-                aria-label={`${label} tab`}
-                aria-current={tab === key ? "page" : undefined}
-                className="relative flex min-h-[62px] flex-col items-center justify-center gap-1 py-2 transition-colors"
-                style={{ color: tab === key ? "var(--accent)" : "var(--dim)" }}
-              >
-                {tab === key ? (
-                  <span className="absolute top-0 h-[3px] w-11 rounded-full bg-[var(--accent)]" aria-hidden />
-                ) : null}
-                <span className="relative leading-none" aria-hidden>
-                  <TabIcon name={icon} size={27} />
-                  {key === "battle" && liveDuelCount > 0 ? (
-                    <span className="mono absolute -top-1.5 -right-3 grid h-4 min-w-4 place-items-center rounded-full bg-[var(--red)] px-0.5 text-[10px] font-bold text-white">
-                      {liveDuelCount}
-                    </span>
-                  ) : null}
-                </span>
-                <span
-                  className="text-[11px] tracking-wide"
-                  style={{ fontWeight: tab === key ? 800 : 600 }}
+            ).map(([key, icon, label]) => {
+              const badge =
+                key === "home" && homeBadgeCount > 0
+                  ? {
+                      text: String(homeBadgeCount),
+                      meaning: `${homeBadgeCount} waiting on Home: ${[
+                        dailyPick?.can_pick ? "today's Daily Pick is unpicked" : null,
+                        claimableQuestCount > 0
+                          ? `${claimableQuestCount} quest reward${claimableQuestCount === 1 ? "" : "s"} to claim`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(", ")}`,
+                    }
+                  : key === "battle" && defenseDue
+                    ? {
+                        text: "!",
+                        meaning: `your Champion Belt defense is due${data.titles.belt.challenger_name ? ` against ${data.titles.belt.challenger_name}` : ""}`,
+                      }
+                    : key === "more" && titleChangedBadge
+                      ? { text: "1", meaning: "a title changed hands since your last Profile view" }
+                      : null;
+              const active = tab === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => go(key)}
+                  aria-label={badge ? `${label} tab — ${badge.meaning}` : `${label} tab`}
+                  aria-current={active ? "page" : undefined}
+                  className="relative flex min-h-[68px] flex-col items-center justify-center gap-1 py-2"
                 >
-                  {label}
-                </span>
-              </button>
-            ))}
+                  {key === "battle" ? (
+                    <span
+                      className="tab-icon absolute top-0 left-1/2 grid h-16 w-16 place-items-center rounded-full"
+                      aria-hidden
+                      style={{
+                        transform: `translate(-50%, -28px) scale(${active ? 1.06 : 1})`,
+                        background:
+                          "radial-gradient(circle at 35% 28%, #3b2a7a 0%, #33206e 46%, #1a0f3d 100%)",
+                        border: "3px solid var(--accent)",
+                        boxShadow: active
+                          ? "0 12px 26px rgba(0,0,0,0.65), 0 0 0 3px #050507, 0 0 30px rgba(198,241,53,0.55)"
+                          : "0 10px 24px rgba(0,0,0,0.6), 0 0 0 3px #050507, 0 0 20px rgba(198,241,53,0.32)",
+                      }}
+                    >
+                      <TabIcon name="battle" size={42} />
+                      {badge ? (
+                        <span
+                          key={badge.text}
+                          className="tab-badge-pop mono absolute -top-1 -right-1 grid h-5 min-w-5 place-items-center rounded-full px-1 text-[11px] font-black text-white"
+                          style={{ background: "#ff3b30", boxShadow: "0 2px 8px rgba(0,0,0,0.55), 0 0 0 2px #050507" }}
+                        >
+                          {badge.text}
+                        </span>
+                      ) : null}
+                    </span>
+                  ) : (
+                    <span
+                      className="tab-icon relative leading-none"
+                      aria-hidden
+                      style={{
+                        transform: active ? "translateY(-3px) scale(1.12)" : "none",
+                        filter: "drop-shadow(0 3px 4px rgba(0,0,0,0.5))",
+                      }}
+                    >
+                      {key === "league" ? <Trophy3D size={34} /> : <TabIcon name={icon} size={34} />}
+                      {badge ? (
+                        <span
+                          key={badge.text}
+                          className="tab-badge-pop mono absolute -top-1.5 -right-2.5 grid h-5 min-w-5 place-items-center rounded-full px-1 text-[11px] font-black text-white"
+                          style={{ background: "#ff3b30", boxShadow: "0 2px 8px rgba(0,0,0,0.55), 0 0 0 2px #050507" }}
+                        >
+                          {badge.text}
+                        </span>
+                      ) : null}
+                    </span>
+                  )}
+                  <span
+                    className={`text-[11px] tracking-wide ${key === "battle" ? "mt-auto" : ""}`}
+                    style={{
+                      fontWeight: active ? 800 : 600,
+                      color: active ? "var(--accent)" : "var(--faint)",
+                    }}
+                  >
+                    {label}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </nav>
+        ) : null}
       </div>
     </div>
   );
 }
 
 // ---------- how duels work (Battle, collapsible) ----------
-// The old full rules card, shrunk to a one-line strip: tap to open
-// the scoring weights (the exact blueprint §6 weights the server
-// scores with), the escrow/pot math, and the house rules. The score
-// formula line folded in here is the one useful line from the old
-// Score Lab, which no longer sits on the player surface.
+// The full rules in plain words: points settle, named bets, fair
+// forfeit, escrow/pot, and the house rules.
 
 function HowDuelsWork() {
   const [open, setOpen] = useState(false);
-  const weights = [
-    { key: "R", label: "Returns", w: 40 },
-    { key: "K", label: "Risk control", w: 25 },
-    { key: "C", label: "Consistency", w: 15 },
-    { key: "A", label: "Activity", w: 10 },
-    { key: "B", label: "Badge bonus", w: 10 },
-  ];
   return (
     <section className="mt-5">
       <button
@@ -5659,7 +12933,7 @@ function HowDuelsWork() {
       >
         <Icon name="shield" size={18} className="shrink-0 text-[var(--accent)]" />
         <span className="font-display text-sm font-extrabold">How duels work</span>
-        <span className="mono ml-auto text-[11px] text-[var(--dim)]">scoring · escrow · pot</span>
+        <span className="mono ml-auto text-[11px] text-[var(--dim)]">points · pot · fair rules</span>
         <span
           className="shrink-0 text-[var(--dim)] transition-transform"
           style={{ transform: open ? "rotate(90deg)" : "none" }}
@@ -5670,30 +12944,27 @@ function HowDuelsWork() {
       </button>
       {open ? (
         <div className={`${cardCls} mt-2 p-4`}>
-          <p className="text-sm text-[var(--dim)]">
-            Your score comes from your real BTC/USD book — five components, weighted.
-            Nothing else counts.
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            Most points wins. Every duel is a 3-minute sprint: a 10-second secret
+            pick, then both sides bet Out / ¼ in / ½ in / All in on BTC with
+            identical buying power — your wallet and Trade-tab position never
+            count. Your points follow BTC while you're in, and the big number on
+            screen is the score that settles the pot.
           </p>
-          <div className="mt-3 space-y-2">
-            {weights.map((x) => (
-              <div key={x.key} className="flex items-center gap-2">
-                <span className="mono w-4 text-xs font-bold text-[var(--accent)]">{x.key}</span>
-                <span className="w-24 shrink-0 text-xs font-bold">{x.label}</span>
-                <div className="h-2.5 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface2)]">
-                  <div className="bar-anim h-full rounded-full bg-[var(--accent)]" style={{ width: `${x.w}%` }} />
-                </div>
-                <span className="mono w-9 text-right text-xs font-bold">{x.w}%</span>
-              </div>
-            ))}
-          </div>
-          <p className="mono mt-3 text-[11px] leading-relaxed text-[var(--dim)]">
-            Score = 0.40·R + 0.25·K + 0.15·C + 0.10·A + 0.10·B — the exact
-            weights the server scores live duels with.
-          </p>
-          <ul className="mono mt-2 space-y-1 text-[11px] leading-relaxed text-[var(--dim)]">
-            <li>· Escrow: your wager leaves your wallet when you create the room; the bot rival matches it on accept. Pot = 2× wager, winner takes all.</li>
-            <li>· A duel needs at least 3 trades on your record to auto-score — under 3, it voids and your wager is refunded. Risk control (K) is halved under 3 trades.</li>
-            <li>· House rules: max 5 duels and 60 trades per hour, and a 24h rematch cooldown against the same rival after a finished duel.</li>
+          <ul className="mono mt-3 space-y-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
+            <li>· Secret pick: your rival can't see it, and both sides fill at the same price when the cards flip. Change it until zero — no pick means Out.</li>
+            <li>· The chart line is your bet: thin grey while you're out, thicker lime the more you're in. Filled marks are buys, hollow marks are sells; your rival's violet diamonds reveal buy-or-sell 20 seconds after they move.</li>
+            <li>· Fair rules: never tap at all — no pick above Out and no bet change — and you forfeit. Pick a bet and hold it the whole duel and you settle on points like anyone else. Stopping trading never earns a refund. A duel only voids if neither side ever tapped, a dead tie, or the price feed stalls at the bell.</li>
+            <li>· Escrow: your wager leaves your wallet when you create the room; the bot rival matches it on accept. Pot = 2× wager, winner takes all. Coins on the duel screen mean one thing: what you can win or lose.</li>
+            <li>· Final bell: at 2:30 both bets peek face-up; at 2:50 orders lock; settlement uses the average BTC price over the final 10 seconds, so nobody snipes the last tick. Laps (leader at each 30-second mark) break a points tie and nothing else.</li>
+            <li>· After the bell: badges for returns, risk control, consistency, and activity — tap a score to see them. Badges never change who won; points did that. The turning-point replay redraws the duel and freezes where the lead last changed.</li>
+            <li>· Duels are best-of-3 series: Run it back starts the next game at the same stake, and game 3 at 1–1 is the gold Decider. House rules: max 5 duels/hour, 3 games per opponent per 24h, 60 trades/hour.</li>
+            <li>· Rivals have habits and a bank: Dip Buyer, Breakout Chaser, Holder, Closer — each trades its style and can lose at most 500 coins to you per day. Empty the bank and it rests until tomorrow (Bank Breaker title + badge).</li>
+            <li>· A 3+ win streak carries a bounty worth 20% of the wager, separate from the pot. Beating the holder pays it once per pair per day; if you carry it, it escrows with your wager and comes back when you defend it.</li>
+            <li>· Quarter rule: stake at most 25% of your wallet (50 needs 200, 100 needs 400, 250 needs 1,000). Under 200 coins the free Comeback room pays 25 a win, up to 4 paid wins a day, XP and quests count, MMR never moves.</li>
+            <li>· Rivalry: Rival at 3 meetings, Nemesis when they lead you by 2 (red ring, double XP for beating them), Solved when you lead by 3. Titles: Revenge, Comeback, Bank Breaker, Solved.</li>
+            <li>· Weekend Gauntlet: Fri–Sun Detroit, one entry per weekend. Quarterfinal, semifinal, and final Sprint duels up the Power Rankings seeds at a fixed 25-coin stake (quarter rule applies) — win takes the 50 pot, winning the final pays a one-time +50 house bonus and the dated Gauntlet Champion trophy. Lose once and the run ends; unfinished at Sunday midnight it expires. Only your path is played — the other seeded rivals await, no bot-vs-bot results.</li>
+            <li>· Champion Belt: earn a title shot with 3 straight wagered-duel wins against 2+ different rivals, or the #1 Power Ranking. The title fight is a free best-of-3 vs the holder — no wager escrowed either side, the belt is the prize, each game settles on points like any duel. Defenses are due 3 days after a title fight with 7 more days to play, or the belt returns to the house. Richest Crown: the biggest real stack (free coins + BTC at cost), checked only when a duel settles or a sale closes — ties stay with the holder, and no top-ups means it can never be bought.</li>
           </ul>
         </div>
       ) : null}
@@ -5703,93 +12974,813 @@ function HowDuelsWork() {
 
 
 
-// ---------- live duel scoreboard (Battle — pinned header) ----------
-// ESPN Fantasy matchup pattern: while any duel is open or live, the
-// Battle tab carries this scoreboard pinned inside the sticky app
-// bar, so it stays at the top while the tab scrolls. It shows the
-// matchup in COINS, not final scores: your live coin swing is your
-// BTC position's unrealized P/L in coins — qty × (live price − avg
-// cost), the same number Home's position line reports — marked at
-// the live Coinbase price (the latest real 24H candle close, the
-// same feed the Trade chart reads; the stored position price is the
-// fallback when Coinbase is unreachable). Bot rivals hold no BTC
-// position and no coin wallet in this edition, so their live coin
-// swing is 0 — labeled as such, never a simulated number; their duel
-// score stays hidden until the finish, exactly as the live room has
-// always shown it. The flip line is the exact whole-coin gap: the
-// trailing side needs floor(|gap|) + 1 coins of swing to move ahead.
-// Swipe or the arrow buttons move between your open/live duels;
-// tapping the board opens that duel's detail sheet.
+// ---------- sprint duel UI helpers ----------
+// Points are the live display unit (1 point = 0.01% return on the
+// identical 1,000-coin duel buying power); settlement still uses the
+// weighted league score at the bell. You are lime, the rival is
+// violet — red stays "loss" and never marks the rival's side.
 
-function useLiveBtcPrice(): number | null {
-  const q = useQuery({
-    queryKey: ["candles", "24H", 0],
-    queryFn: () => api.getBtcCandles({ range: "24H" }),
-    staleTime: 60_000,
-    refetchInterval: 30_000,
-  });
-  const candles: Candle[] = q.data?.ok ? q.data.candles : [];
-  const last = candles[candles.length - 1];
-  return last ? last.close : null;
+type SprintState = ApiResponse<typeof api, "getDuelSprint">;
+type SprintSide = NonNullable<SprintState["you"]> | NonNullable<SprintState["opp"]>;
+
+function fmtPoints(n: number): string {
+  const v = Math.round(n * 10) / 10;
+  return `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(1)}`;
 }
 
-function coinSwing(
-  positions: State["positions"],
-  livePrice: number | null,
-): { swing: number; retPct: number } {
-  let cost = 0;
-  let value = 0;
-  for (const p of positions) {
-    if (p.symbol.toUpperCase() !== "BTC") continue;
-    cost += p.qty * p.avg_cost;
-    value += p.qty * (livePrice ?? p.current_price);
+function duelSidePoints(duel: Duel, price: number | null, side: "you" | "opponent"): number {
+  if (price == null || duel.phase === "sealed" || duel.phase === "open" || duel.phase === "legacy") return 0;
+  const equity = side === "you" ? duel.your_cash + duel.your_btc * price : duel.opp_cash + duel.opp_btc * price;
+  const power = duel.buying_power || 1000;
+  return ((equity - power) / power) * 100 * 100;
+}
+
+// ---------- duel clarity: named bets + two sentences ----------
+// The four bets, named in the player's words. Every duel surface
+// speaks these names; percents stay under the hood.
+const BET_OPTIONS = [0, 25, 50, 100] as const;
+type BetPct = (typeof BET_OPTIONS)[number];
+
+function betName(pct: number): string {
+  return pct <= 0 ? "Out" : pct <= 25 ? "¼ in" : pct <= 50 ? "½ in" : "All in";
+}
+function betDeltaName(deltaPct: number): string {
+  const d = Math.abs(Math.round(deltaPct));
+  return d >= 100 ? "all" : d >= 75 ? "¾" : d >= 50 ? "½" : "¼";
+}
+// Live exposure drifts a hair with price; the bet is the nearest
+// named level.
+function nearestBet(exposurePct: number): BetPct {
+  if (exposurePct < 12.5) return 0;
+  if (exposurePct < 37.5) return 25;
+  if (exposurePct < 75) return 50;
+  return 100;
+}
+// Sentence 1, on the tug bar: who leads, by how much.
+function leadSentence(youPts: number, oppPts: number, oppName: string): string {
+  const diff = youPts - oppPts;
+  if (Math.abs(diff) < 0.05) return "Tied";
+  if (diff > 0) return `You lead by ${diff.toFixed(1)}`;
+  return `${oppName} leads by ${Math.abs(diff).toFixed(1)}`;
+}
+// Sentence 2, above the buttons: what your bet does.
+function exposureSentence(bet: BetPct): string {
+  switch (bet) {
+    case 0: return "You're out. Your points hold still.";
+    case 25: return "BTC up helps you. Small swings.";
+    case 50: return "BTC up helps you. Medium swings.";
+    case 100: return "BTC up helps you. Full swings.";
   }
+}
+// When both bets are public (opening flip, 2:30 peek): who a move
+// helps, head-to-head.
+function comparativeSentence(yourBet: number, oppBet: number): string {
+  if (yourBet > oppBet + 6) return "You're in more: a rise helps you against them.";
+  if (yourBet < oppBet - 6) return "You're in less: a fall helps you.";
+  return "Same bet: the gap barely moves.";
+}
+
+// The four named buttons (~83×64, 8px gaps at 390px). Current bet is
+// lime and pushed in; the rest sit raised on a lip. Sublabels say
+// what a tap does from here: Sell / Now / Buy.
+function ExposureButtons({
+  current,
+  onPick,
+  disabled = false,
+  locked = false,
+  showSublabels = true,
+  ringPct = null,
+  groupLabel,
+}: {
+  current: number | null;
+  onPick: (pct: BetPct) => void;
+  disabled?: boolean;
+  locked?: boolean;
+  showSublabels?: boolean;
+  ringPct?: number | null;
+  groupLabel: string;
+}) {
+  return (
+    <div className="grid grid-cols-4 gap-2" role="group" aria-label={groupLabel}>
+      {BET_OPTIONS.map((pct) => {
+        const isCurrent = current === pct;
+        const sub = current == null ? null : pct < current ? "Sell" : pct > current ? "Buy" : "Now";
+        return (
+          <button
+            key={pct}
+            type="button"
+            aria-pressed={isCurrent}
+            aria-label={showSublabels && sub ? `${betName(pct)} — ${sub === "Now" ? "your current bet" : sub.toLowerCase()}` : betName(pct)}
+            disabled={disabled || locked}
+            onClick={() => onPick(pct)}
+            className={`flex h-16 flex-col items-center justify-center rounded-2xl disabled:opacity-100 ${ringPct === pct && !locked ? "coach-ring" : ""}`}
+            style={
+              locked
+                ? {
+                    background: "var(--surface2)",
+                    color: "var(--faint)",
+                    transform: "translateY(2px)",
+                    boxShadow: "inset 0 2px 6px rgba(0,0,0,0.55), inset 0 0 0 1px var(--border)",
+                  }
+                : isCurrent
+                  ? {
+                      background: "var(--accent)",
+                      color: "var(--accent-ink)",
+                      transform: "translateY(3px)",
+                      boxShadow: "inset 0 3px 8px rgba(10,15,0,0.35), inset 0 0 0 1px rgba(10,15,0,0.25)",
+                    }
+                  : {
+                      background: "var(--surface3)",
+                      color: "var(--text)",
+                      boxShadow: "0 4px 0 #0a0d14, inset 0 1px 0 rgba(255,255,255,0.14), inset 0 0 0 1px var(--border-strong)",
+                    }
+            }
+          >
+            <span className="font-display text-[17px] leading-none font-black">{betName(pct)}</span>
+            {showSublabels && sub ? (
+              <span
+                className="mono mt-1 text-[10px] leading-none font-black tracking-[0.14em] uppercase"
+                style={{ color: locked ? "var(--faint)" : isCurrent ? "var(--accent-ink)" : sub === "Buy" ? "var(--accent)" : "#b79cff" }}
+              >
+                {sub}
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// The tap chip that arcs from the buttons to the chart.
+function FlyChip({ chip }: { chip: { text: string; key: number } | null }) {
+  if (!chip) return null;
+  return (
+    <span
+      key={chip.key}
+      role="status"
+      className="chip-fly pointer-events-none absolute -top-1 left-1/2 z-10 rounded-full px-3 py-1.5 font-display text-[13px] font-black whitespace-nowrap"
+      style={{ background: "var(--accent)", color: "var(--accent-ink)", boxShadow: "var(--shadow-pop)" }}
+    >
+      {chip.text}
+    </span>
+  );
+}
+
+// "?" in the duel header: the whole game in three lines.
+function DuelHelpSheet({ onClose }: { onClose: () => void }) {
+  return (
+    <BottomSheet label="How duels work" title="How duels work" subtitle="Three lines, then you're ready" onClose={onClose}>
+      <ol className="mt-4 space-y-3">
+        {[
+          "Most points wins. Your points follow BTC while you're in — the big number is the score.",
+          "Out, ¼ in, ½ in, All in: tap to change how much rides on BTC, any time before the lock.",
+          "Never tap and you forfeit. Pick a bet and hold it is fine. The last 10 seconds are averaged.",
+        ].map((line, i) => (
+          <li key={line} className="flex gap-3">
+            <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-[var(--accent)] font-display text-sm font-black text-[var(--accent-ink)]" aria-hidden>
+              {i + 1}
+            </span>
+            <span className="text-[15px] leading-snug font-semibold">{line}</span>
+          </li>
+        ))}
+      </ol>
+    </BottomSheet>
+  );
+}
+
+// One coach bubble at a time, above the sentence — never over the
+// buttons. Fixed height slot so the layout never jumps.
+function CoachBubble({ text }: { text: string | null }) {
+  return (
+    <div className="flex min-h-[44px] items-end justify-center" aria-live="polite">
+      {text ? (
+        <p
+          key={text}
+          role="status"
+          className="coach-in relative rounded-2xl px-4 py-2.5 text-center font-display text-[15px] font-black"
+          style={{ background: "var(--gold)", color: "#171100", boxShadow: "var(--shadow-pop)" }}
+        >
+          {text}
+          <span
+            aria-hidden
+            className="absolute -bottom-1.5 left-1/2 h-3 w-3 -translate-x-1/2 rotate-45"
+            style={{ background: "var(--gold)" }}
+          />
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function seriesInfo(duels: Duel[], duel: Duel) {
+  const games = duel.series_id
+    ? duels.filter((d) => d.series_id === duel.series_id)
+    : [duel];
+  const completed = games.filter((g) => g.status === "completed");
+  const yourWins = completed.filter((g) => g.winner === "you").length;
+  const oppWins = completed.length - yourWins;
+  const decided = yourWins >= 2 || oppWins >= 2;
   return {
-    swing: value - cost,
-    retPct: cost > 0 ? ((value - cost) / cost) * 100 : 0,
+    games,
+    yourWins,
+    oppWins,
+    decided,
+    seriesWinner: decided ? (yourWins >= 2 ? "you" : "opponent") : null,
+    nextGameNumber: decided ? 1 : completed.length + 1,
+    deciderNext: !decided && yourWins === 1 && oppWins === 1,
   };
 }
 
-function fmtSwing(swing: number): string {
-  const rounded = Math.round(swing);
-  return `${rounded > 0 ? "+" : rounded < 0 ? "−" : ""}${Math.abs(rounded).toLocaleString()}`;
+function SeriesDots({ duels, duel, showLabel = true }: { duels: Duel[]; duel: Duel; showLabel?: boolean }) {
+  if (duel.kind === "gauntlet") {
+    // A gauntlet round is a single bracket duel — never a series.
+    return (
+      <span className="inline-flex items-center gap-1.5" aria-label={`Weekend Gauntlet round vs ${duel.opponent} (BOT) — single duel, the bracket is the series.`}>
+        <Trophy3D size={16} />
+        {showLabel ? (
+          <span className="mono text-[10px] font-bold tracking-wide text-[var(--gold)] uppercase">
+            Weekend Gauntlet
+          </span>
+        ) : null}
+      </span>
+    );
+  }
+  const info = seriesInfo(duels, duel);
+  const byGame = new Map<number, Duel>();
+  for (const g of info.games) {
+    if (g.status === "completed") byGame.set(g.game_number, g);
+  }
+  const decider = info.yourWins === 1 && info.oppWins === 1;
+  return (
+    <span className="inline-flex items-center gap-1.5" aria-label={`Best-of-3 series: you ${info.yourWins}, ${duel.opponent} ${info.oppWins}. Game ${duel.game_number} of 3${decider ? ", the Decider" : ""}.`}>
+      <span className="inline-flex items-center gap-1" aria-hidden>
+        {[1, 2, 3].map((n) => {
+          const g = byGame.get(n);
+          const isCurrent = duel.game_number === n && duel.status !== "completed" && duel.status !== "void";
+          return (
+            <span
+              key={n}
+              className="block h-2.5 w-2.5 rounded-full"
+              style={{
+                background: g ? (g.winner === "you" ? "var(--accent)" : "var(--violet)") : "transparent",
+                boxShadow: `inset 0 0 0 ${n === 3 && decider ? 2 : 1.5}px ${n === 3 && decider ? "var(--gold)" : isCurrent ? "var(--text)" : "var(--border-strong)"}`,
+              }}
+            />
+          );
+        })}
+      </span>
+      {showLabel ? (
+        <span className="mono text-[10px] font-bold tracking-wide text-[var(--dim)] uppercase">
+          Series {info.yourWins}–{info.oppWins} · Game {duel.game_number}
+          {decider ? <span style={{ color: "var(--gold)" }}> · Decider</span> : null}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function CrownMark({ size = 26 }: { size?: number }) {
+  return <Crown3D size={size} />;
+}
+
+function TugBar({ youPts, oppPts, label, unit = "points" }: { youPts: number; oppPts: number; label?: string; unit?: "points" | "score" }) {
+  const reduced = usePrefersReducedMotion();
+  const diff = clamp(youPts - oppPts, -50, 50);
+  const youShare = 50 + diff / 2;
+  return (
+    <div
+      className={`relative flex w-full overflow-hidden rounded-full ${label ? "h-7" : "h-[10px]"}`}
+      style={{ background: "var(--violet)" }}
+      role="img"
+      aria-label={label ? `${label}. You ${unit === "score" ? youPts.toFixed(1) : fmtPoints(youPts)} ${unit}, rival ${unit === "score" ? oppPts.toFixed(1) : fmtPoints(oppPts)} ${unit}` : `Tug of war: you ${fmtPoints(youPts)} points, rival ${fmtPoints(oppPts)} points`}
+    >
+      <div
+        className="h-full shrink-0"
+        style={{
+          width: `${youShare}%`,
+          background: "var(--accent)",
+          transition: reduced ? "none" : "width 500ms cubic-bezier(0.32,0.72,0,1)",
+        }}
+      />
+      {label ? (
+        <span className="absolute inset-0 flex items-center justify-center" aria-hidden>
+          <span
+            className="rounded-full px-2.5 py-0.5 font-display text-[12px] font-black whitespace-nowrap"
+            style={{ background: "rgba(5,5,7,0.78)", color: "#ffffff" }}
+          >
+            {label}
+          </span>
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function useNowTick(active: boolean, intervalMs = 250): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const t = window.setInterval(() => setNow(Date.now()), intervalMs);
+    return () => window.clearInterval(t);
+  }, [active, intervalMs]);
+  return now;
+}
+
+function fmtClock(msLeft: number): string {
+  const sec = Math.max(0, Math.ceil(msLeft / 1000));
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+}
+
+// Seconds into the sprint as a duel clock: 0:40, 2:14.
+function fmtDuelClock(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+type SprintMarker = {
+  id: string;
+  tMs: number;
+  price: number;
+  side: "you" | "opponent";
+  // filled = buy, hollow = sell; unknown = rival move inside its
+  // 20s reveal delay (dashed diamond until the reveal fills/hollows it).
+  shape: "buy" | "sell" | "unknown";
+  label: string;
+};
+
+// Trade marks for the sprint line: your lime circles as they happen,
+// rival violet diamonds (kind hidden inside the 20-second anti-copy
+// delay, then the mark fills for a buy or hollows for a sell).
+function sprintMarkers(sprint: SprintState, oppName: string): SprintMarker[] {
+  const markers: SprintMarker[] = [];
+  const power = sprint.buying_power || 1000;
+  for (const t of sprint.your_trades) {
+    markers.push({
+      id: `you-${t.id}`,
+      tMs: new Date(t.created_at).getTime(),
+      price: t.price,
+      side: "you",
+      shape: t.kind === "sell" ? "sell" : "buy",
+      label:
+        t.kind === "sealed_open"
+          ? `Your secret pick filled: ${betName(nearestBet((t.coins / power) * 100))} at BTC $${fmtPrice(t.price)}`
+          : `You ${t.kind === "sell" ? "sold" : "bought"} at BTC $${fmtPrice(t.price)}`,
+    });
+  }
+  const done = sprint.status === "completed" || sprint.status === "void";
+  if (done && sprint.opp_trades.length > 0) {
+    for (const t of sprint.opp_trades) {
+      markers.push({
+        id: `opp-${t.id}`,
+        tMs: new Date(t.created_at).getTime(),
+        price: t.price,
+        side: "opponent",
+        shape: t.kind === "sell" ? "sell" : "buy",
+        label:
+          t.kind === "sealed_open"
+            ? `${oppName}'s secret pick filled: ${betName(nearestBet((t.coins / power) * 100))} at BTC $${fmtPrice(t.price)}`
+            : `${oppName} ${t.kind === "sell" ? "sold" : "bought"} at BTC $${fmtPrice(t.price)}`,
+      });
+    }
+  } else {
+    for (const m of sprint.opp_moves) {
+      markers.push({
+        id: `opp-${m.id}`,
+        tMs: new Date(m.created_at).getTime(),
+        price: m.price,
+        side: "opponent",
+        shape: m.kind == null ? "unknown" : m.kind === "sell" ? "sell" : "buy",
+        label:
+          m.kind == null
+            ? `${oppName} moved at BTC $${fmtPrice(m.price)} — buy or sell reveals 20 seconds after the move`
+            : `${oppName} ${m.kind === "sell" ? "sold" : "bought"} at BTC $${fmtPrice(m.price)}`,
+      });
+    }
+  }
+  return markers.sort((a, b) => a.tMs - b.tMs);
+}
+
+// The sprint line shows your bet: thin grey while Out, lime at
+// 2.5px (¼), 3.5px (½), 5px (All in) — past stretches keep the
+// thickness/color they had, so the chart tells your story. One
+// dashed line labeled "Start" is the shared fill price. Marks are
+// 10px: filled = buy, hollow = sell; yours lime circles, the
+// rival's violet diamonds. Real Coinbase ticks only; the vertical
+// span never zooms tighter than 0.1% of price.
+type SprintTradeLite = { kind: string; qty: number; created_at: string };
+const BET_LINE: Record<number, { stroke: string; width: number }> = {
+  0: { stroke: "#8d97ab", width: 1.5 },
+  25: { stroke: "#c6f135", width: 2.5 },
+  50: { stroke: "#c6f135", width: 3.5 },
+  100: { stroke: "#c6f135", width: 5 },
+};
+
+function SprintLine({ ticks, openingPrice, livePrice, markers = [], startMs = null, endMs = null, finalStretch = false, progress = null, highlightMs = null, height = 84, yourTrades = [], buyingPower = 1000 }: {
+  ticks: SprintState["ticks"];
+  openingPrice: number | null;
+  livePrice: number | null;
+  markers?: SprintMarker[];
+  startMs?: number | null;
+  endMs?: number | null;
+  finalStretch?: boolean;
+  // Replay redraw: 0..1 of the duel drawn so far.
+  progress?: number | null;
+  // Turning-point freeze: gold line + ring at this moment.
+  highlightMs?: number | null;
+  height?: number;
+  yourTrades?: SprintTradeLite[];
+  buyingPower?: number;
+}) {
+  const reduced = usePrefersReducedMotion();
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [wrapW, setWrapW] = useState(320);
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const measure = () => setWrapW(Math.max(200, Math.round(el.clientWidth)));
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const allPrices = ticks.map((t) => t.price);
+  const cutoffMs =
+    progress != null && startMs != null && endMs != null
+      ? startMs + progress * (endMs - startMs)
+      : null;
+  const drawnTicksRaw = cutoffMs != null
+    ? ticks.filter((t) => new Date(t.t).getTime() <= cutoffMs)
+    : ticks;
+  const drawnTicks =
+    drawnTicksRaw.length === 0 && ticks.length > 0 ? ticks.slice(0, 1) : drawnTicksRaw;
+  type Pt = { tMs: number; price: number };
+  const pts: Pt[] = drawnTicks.map((t) => ({ tMs: new Date(t.t).getTime(), price: t.price }));
+  if (progress == null && livePrice != null && (pts.length === 0 || pts[pts.length - 1]?.price !== livePrice)) {
+    pts.push({ tMs: endMs != null ? Math.min(Date.now(), endMs) : Date.now(), price: livePrice });
+  }
+  if (allPrices.length < 2 || pts.length === 0) {
+    return (
+      <div ref={wrapRef} className="grid place-items-center rounded-2xl bg-[var(--surface2)] px-4 text-center" style={{ height }}>
+        <p className="mono text-[11px] leading-relaxed text-[var(--dim)]">
+          {openingPrice
+            ? `Filled at BTC $${fmtPrice(openingPrice)} — the line draws from live Coinbase ticks. Thick lime means you're in.`
+            : "The line draws from live Coinbase ticks once the picks flip."}
+        </p>
+      </div>
+    );
+  }
+  const mid = allPrices.reduce((a, b) => a + b, 0) / allPrices.length;
+  const rawMin = Math.min(...allPrices, openingPrice ?? Infinity);
+  const rawMax = Math.max(...allPrices, openingPrice ?? -Infinity);
+  const span = Math.max(rawMax - rawMin, mid * 0.001);
+  const center = (rawMax + rawMin) / 2;
+  const lo = center - span / 2;
+  const hi = center + span / 2;
+  const W = wrapW;
+  const H = height;
+  const timed = startMs != null && endMs != null && endMs > startMs;
+  const xTime = (tMs: number) =>
+    timed ? 6 + clamp((tMs - (startMs as number)) / ((endMs as number) - (startMs as number)), 0, 1) * (W - 12) : 6;
+  const x = (i: number) =>
+    timed && pts[i]
+      ? xTime(pts[i].tMs)
+      : pts.length > 1
+        ? (i / (pts.length - 1)) * (W - 12) + 6
+        : 6;
+  const y = (price: number) => H - 8 - ((price - lo) / (hi - lo)) * (H - 16);
+  const last = pts[pts.length - 1]?.price ?? mid;
+  const movePct = openingPrice ? ((last - openingPrice) / openingPrice) * 100 : 0;
+  const up = movePct >= 0;
+  const shownMarkers = markers.filter((m) => cutoffMs == null || m.tMs <= cutoffMs);
+  // Your BTC quantity over time, from your real duel trades.
+  const qtyAt = (tMs: number) =>
+    yourTrades
+      .filter((t) => new Date(t.created_at).getTime() <= tMs)
+      .reduce((sum, t) => sum + (t.kind === "sell" ? -t.qty : t.qty), 0);
+  const betAt = (pt: Pt): BetPct =>
+    yourTrades.length === 0
+      ? 50
+      : nearestBet(clamp((Math.max(0, qtyAt(pt.tMs)) * pt.price) / buyingPower * 100, 0, 100));
+  const segments: Array<{ d: string; stroke: string; width: number }> = [];
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (!a || !b) continue;
+    const style = BET_LINE[betAt(a)] ?? BET_LINE[50];
+    if (!style) continue;
+    segments.push({
+      d: `M ${x(i).toFixed(1)} ${y(a.price).toFixed(1)} L ${x(i + 1).toFixed(1)} ${y(b.price).toFixed(1)}`,
+      stroke: style.stroke,
+      width: style.width,
+    });
+  }
+  const lastBet = pts.length > 0 ? betAt(pts[pts.length - 1] as Pt) : 0;
+  const markerShape = (m: SprintMarker) => {
+    const cx = timed ? xTime(m.tMs) : 6;
+    const cy = clamp(y(m.price), 8, H - 8);
+    const color = m.side === "you" ? "#c6f135" : "#a78bfa";
+    const filled = m.shape === "buy";
+    const fill = filled ? color : "var(--surface2)";
+    if (m.side === "you") {
+      return (
+        <circle key={m.id} cx={cx} cy={cy} r="5" fill={fill} stroke={color} strokeWidth="2">
+          <title>{m.label}</title>
+        </circle>
+      );
+    }
+    return (
+      <polygon
+        key={m.id}
+        points={`${cx},${cy - 5} ${cx + 5},${cy} ${cx},${cy + 5} ${cx - 5},${cy}`}
+        fill={fill}
+        stroke={color}
+        strokeWidth="2"
+        strokeDasharray={m.shape === "unknown" ? "3 2" : undefined}
+        className={m.shape === "unknown" && !reduced ? "blip-pulse" : undefined}
+      >
+        <title>{m.label}</title>
+      </polygon>
+    );
+  };
+  const highlightTick =
+    highlightMs != null && ticks.length > 0
+      ? ticks.reduce((best, t) =>
+          Math.abs(new Date(t.t).getTime() - highlightMs) <
+          Math.abs(new Date(best.t).getTime() - highlightMs)
+            ? t
+            : best,
+        )
+      : null;
+  const startY = openingPrice ? y(openingPrice) : null;
+  return (
+    <div ref={wrapRef}>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="block w-full rounded-2xl bg-[var(--surface2)]"
+        style={{ height: H, ...(finalStretch ? { boxShadow: "inset 0 0 0 1.5px rgba(255,201,60,0.65)" } : {}) }}
+        role="img"
+        aria-label={`BTC line: started at ${openingPrice ? `$${fmtPrice(openingPrice)}` : "the shared fill"}, now $${fmtPrice(last)}, ${up ? "up" : "down"} ${Math.abs(movePct).toFixed(3)} percent this duel. Line thickness is your bet: thin grey is Out, thick lime is All in.${shownMarkers.length > 0 ? ` ${shownMarkers.length} trade mark${shownMarkers.length === 1 ? "" : "s"}: filled is a buy, hollow is a sell.` : ""}`}
+      >
+        {finalStretch && timed && endMs != null && startMs != null ? (
+          <rect
+            x={xTime(endMs - 60_000)}
+            y="0"
+            width={Math.max(0, xTime(endMs) - xTime(endMs - 60_000))}
+            height={H}
+            fill="rgba(255,201,60,0.09)"
+          />
+        ) : null}
+        {openingPrice && startY != null ? (
+          <>
+            <line x1="0" x2={W} y1={startY} y2={startY} stroke="var(--dim)" strokeWidth="1" strokeDasharray="4 4" opacity="0.6" />
+            <text
+              x="8"
+              y={startY < 18 ? startY + 14 : startY - 5}
+              fill="var(--dim)"
+              fontSize="10"
+              fontWeight="700"
+            >
+              Start
+            </text>
+          </>
+        ) : null}
+        {highlightTick && timed ? (
+          <line
+            x1={xTime(new Date(highlightTick.t).getTime())}
+            x2={xTime(new Date(highlightTick.t).getTime())}
+            y1="0"
+            y2={H}
+            stroke="var(--gold)"
+            strokeWidth="1.5"
+            opacity="0.8"
+          />
+        ) : null}
+        {segments.map((seg, i) => (
+          <path key={i} d={seg.d} fill="none" stroke={seg.stroke} strokeWidth={seg.width} strokeLinejoin="round" strokeLinecap="round" />
+        ))}
+        {shownMarkers.map(markerShape)}
+        {highlightTick && timed ? (
+          <circle
+            cx={xTime(new Date(highlightTick.t).getTime())}
+            cy={clamp(y(highlightTick.price), 9, H - 9)}
+            r="8"
+            fill="none"
+            stroke="var(--gold)"
+            strokeWidth="2"
+            className={!reduced ? "freeze-ring" : undefined}
+          />
+        ) : null}
+        <circle cx={x(pts.length - 1)} cy={y(last)} r="4" fill={lastBet === 0 ? "#8d97ab" : "#c6f135"} stroke="#050507" strokeWidth="1.2" />
+      </svg>
+      <p className="mono mt-1.5 flex flex-wrap justify-between gap-x-3 gap-y-0.5 text-[10px] font-semibold text-[var(--dim)]">
+        <span>
+          {openingPrice ? `Start $${fmtPrice(openingPrice)}` : "Start"}
+          {" · "}
+          <span style={{ color: "#c6f135" }}>●</span> buy{" "}
+          <span style={{ color: "#c6f135" }}>○</span> sell{" "}
+          <span style={{ color: "#a78bfa" }}>◆</span> rival
+          {finalStretch ? " · gold = final minute" : ""}
+        </span>
+        <span style={{ color: up ? "var(--accent)" : "var(--red)" }}>
+          BTC ${fmtPrice(last)} · {up ? "+" : "−"}{Math.abs(movePct).toFixed(3)}% this duel
+        </span>
+      </p>
+    </div>
+  );
+}
+
+// Lap dots (result screen only — cut from the live screen): the
+// leader at each 30s mark takes the dot (6 across the sprint).
+// Laps break points ties only.
+function LapDots({ winners, side, oppName }: {
+  winners: Array<string | null>;
+  side: "you" | "opponent";
+  oppName: string;
+}) {
+  const mine = winners.filter((w) => w === side).length;
+  return (
+    <span
+      className="mt-1 flex items-center justify-center gap-1"
+      role="img"
+      aria-label={`${side === "you" ? "Your" : `${oppName}'s`} laps: ${mine} of ${winners.length} decided, 6 total. Laps break points ties only.`}
+    >
+      {[0, 1, 2, 3, 4, 5].map((i) => {
+        const w = winners[i];
+        const decided = i < winners.length;
+        return (
+          <span
+            key={i}
+            aria-hidden
+            className="block h-1.5 w-1.5 rounded-full"
+            style={{
+              background:
+                w === side
+                  ? side === "you"
+                    ? "var(--accent)"
+                    : "var(--violet)"
+                  : "transparent",
+              boxShadow: `inset 0 0 0 1px ${decided ? "var(--border-strong)" : "rgba(255,255,255,0.14)"}`,
+            }}
+          />
+        );
+      })}
+    </span>
+  );
+}
+
+// Tap-a-score breakdown: the 5-part badge score for one side, from
+// the server's own components. Badges only — points pick the winner.
+function ScoreBreakdownSheet({ name, side, points, onClose }: {
+  name: string;
+  side: SprintSide;
+  points: number;
+  onClose: () => void;
+}) {
+  return (
+    <BottomSheet
+      label={name === "You" ? "How your score is built" : `How ${name}'s score is built`}
+      title={`${name} — ${fmtPoints(points)} pts`}
+      subtitle="Most points wins · these 5 parts are result badges only"
+      onClose={onClose}
+    >
+      <div className="mt-4 space-y-2">
+        {side.parts.map((p) => (
+          <div key={p.key} className="flex items-center gap-2">
+            <span className="mono w-4 text-xs font-bold text-[var(--accent)]">{p.key}</span>
+            <span className="w-28 shrink-0 text-xs font-bold">{p.label}</span>
+            <div className="h-2.5 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface2)]">
+              <div className="bar-anim h-full rounded-full bg-[var(--accent)]" style={{ width: `${clamp(p.raw, 0, 100)}%` }} />
+            </div>
+            <span className="mono w-20 shrink-0 text-right text-xs">
+              {p.raw.toFixed(0)} × {Math.round(p.weight * 100)}% = {p.contribution.toFixed(1)}
+            </span>
+          </div>
+        ))}
+      </div>
+      <p className="mono mt-4 text-[12px] leading-relaxed text-[var(--dim)]">
+        Badge total before the winner bonus: <span className="font-bold text-[var(--text)]">{side.base_total.toFixed(1)}</span> ·
+        {side.taps} tap{side.taps === 1 ? "" : "s"} this duel.
+        Returns map points onto 0–100 (flat = 50); risk control falls with the
+        deepest dip; consistency is time spent green; activity is full at 3 taps
+        and flat after. None of it changes who won — points did that.
+      </p>
+    </BottomSheet>
+  );
+}
+
+
+// Result badges from the 5-part score + laps (tiebreak only). The
+// parts that cleared 70 wear gold; the rest stay quiet chips.
+function ResultBadges({ sprint, oppName }: { sprint: SprintState; oppName: string }) {
+  if (!sprint.you || !sprint.opp) return null;
+  const row = (name: string, side: SprintSide, color: string) => (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <span className="mono w-14 shrink-0 text-[10px] font-black tracking-wide uppercase" style={{ color }}>
+        {name}
+      </span>
+      {side.parts.map((part) => {
+        const earned = part.raw >= 70;
+        return (
+          <span
+            key={part.key}
+            className="mono rounded-full px-2 py-1 text-[10px] font-bold"
+            style={
+              earned
+                ? { background: "rgba(255,201,60,0.16)", color: "var(--gold)", boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.55)" }
+                : { background: "var(--surface2)", color: "var(--dim)", boxShadow: "inset 0 0 0 1px var(--border)" }
+            }
+          >
+            {part.label} {Math.round(part.raw)}
+          </span>
+        );
+      })}
+    </div>
+  );
+  return (
+    <div className="mt-3 space-y-2 rounded-2xl bg-[var(--surface2)] px-3.5 py-3">
+      <p className="mono text-[10px] font-black tracking-[0.16em] text-[var(--dim)] uppercase">
+        Badges — points picked the winner
+      </p>
+      {row("You", sprint.you, "var(--accent)")}
+      {row(oppName, sprint.opp, "#b79cff")}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+        <span className="mono flex items-center gap-1.5 text-[11px] font-bold text-[var(--dim)]">
+          Laps {sprint.laps.your_laps}–{sprint.laps.opp_laps} · tiebreak only
+        </span>
+        <LapDots winners={sprint.laps.winners} side="you" oppName={oppName} />
+        <LapDots winners={sprint.laps.winners} side="opponent" oppName={oppName} />
+      </div>
+    </div>
+  );
+}
+
+// ---------- live duel scoreboard (Battle — pinned header) ----------
+// Broadcast strip pinned inside the sticky app bar while a duel is
+// open or live: series dots, the clock, points facing each other,
+// the tug-of-war bar, and points-to-lead — the same numbers the live
+// room shows in full, marked at the live Coinbase spot (polled every
+// 2s; the duel portfolios are the server's stored rows). Tapping
+// opens that duel's detail sheet; swipe/arrows move between duels.
+
+function useLiveBtcPrice(): number | null {
+  const q = useQuery({
+    queryKey: ["btc-spot"],
+    queryFn: () => api.getBtcSpot({}),
+    staleTime: 0,
+    refetchInterval: 2000,
+  });
+  return q.data?.ok ? q.data.price : null;
 }
 
 function LiveDuelScoreboard({
   duels,
-  positions,
+  allDuels,
+  serverNow,
   youAvatarId,
   youRing,
   onOpenDuel,
 }: {
   duels: Duel[];
-  positions: State["positions"];
+  allDuels: Duel[];
+  serverNow: string;
   youAvatarId: string;
   youRing: string;
   onOpenDuel: (duelId: number) => void;
 }) {
   const livePrice = useLiveBtcPrice();
-  const { swing, retPct } = coinSwing(positions, livePrice);
   const [idx, setIdx] = useState(0);
   const touchX = useRef<number | null>(null);
   const swiped = useRef(false);
   const safeIdx = duels.length > 0 ? Math.min(Math.max(idx, 0), duels.length - 1) : 0;
   const duel = duels[safeIdx];
+  const now = useNowTick(duel != null && duel.status === "active", 500);
   if (!duel) return null;
 
   const multi = duels.length > 1;
   const goTo = (next: number) =>
     setIdx(((next % duels.length) + duels.length) % duels.length);
-  const youLead = swing > 0;
-  const rivalLead = swing < 0;
-  const flipCoins = Math.floor(Math.abs(swing)) + 1;
-  const flipLine = youLead
-    ? `Rival needs +${flipCoins.toLocaleString()} coins to flip you`
-    : rivalLead
-      ? `You need +${flipCoins.toLocaleString()} coins to flip ${duel.opponent}`
-      : "Dead even — the next coin of swing flips it";
-  const leadLabel = youLead ? "YOU LEAD" : rivalLead ? "RIVAL LEADS" : "TIED";
+  const youPts = duelSidePoints(duel, livePrice, "you");
+  const oppPts = duelSidePoints(duel, livePrice, "opponent");
+  const sealed = duel.phase === "sealed";
+  const open = duel.status === "open";
+  const endsAt = sealed ? duel.sealed_ends_at : duel.sprint_ends_at;
+  // Client clocks can skew: floor "now" with the server timestamp
+  // from getState and never display past the phase length.
+  const effectiveNow = Math.max(now, new Date(serverNow).getTime());
+  const msLeft = endsAt
+    ? Math.min(new Date(endsAt).getTime() - effectiveNow, sealed ? 11_200 : 180_000)
+    : null;
+  const clock = open
+    ? "Room open"
+    : sealed
+      ? `Secret pick · ${Math.min(10, Math.max(0, Math.ceil((msLeft ?? 0) / 1000)))}s`
+      : msLeft != null && msLeft > 0
+        ? fmtClock(Math.min(msLeft, 180_000))
+        : "Settling…";
   const pot = duel.wager + duel.opponent_escrow;
+  const info = seriesInfo(allDuels, duel);
 
   const arrowBtn =
     "grid w-8 shrink-0 place-items-center self-center rounded-full bg-[var(--surface2)] py-3 text-[var(--dim)]";
@@ -5814,8 +13805,12 @@ function LiveDuelScoreboard({
         <button
           type="button"
           className="min-w-0 flex-1 rounded-2xl px-3 py-2 text-left"
-          style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
-          aria-label={`Live duel scoreboard: you ${fmtSwing(swing)} coins, ${duel.opponent} 0 coins. ${flipLine}. Pot ${pot} coins. Open duel details.`}
+          style={{
+            boxShadow: info.deciderNext
+              ? "inset 0 0 0 1.5px var(--gold)"
+              : "inset 0 0 0 1px var(--border)",
+          }}
+          aria-label={duel.kind === "title" ? `Live title fight, game ${duel.game_number} of 3: you ${fmtPoints(youPts)} points, ${duel.opponent} (BOT) ${fmtPoints(oppPts)} points. ${clock}. Free, no pot — the belt is the prize. Enter the duel.` : `Live duel: you ${fmtPoints(youPts)} points, ${duel.opponent} ${fmtPoints(oppPts)} points. ${clock}. ${duel.kind === "comeback" ? "Free Comeback room, win pays 25 coins." : `Pot ${pot} coins.`} Enter the duel.`}
           onPointerDown={(e) => {
             touchX.current = e.clientX;
             swiped.current = false;
@@ -5841,60 +13836,47 @@ function LiveDuelScoreboard({
           }}
         >
           <span key={duel.id} className="tab-enter block">
-            <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <span className="live-dot h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]" aria-hidden />
-              <span className="mono text-[10px] font-bold tracking-[0.16em] text-[var(--accent)] uppercase">
-                Live scoreboard
+              <SeriesDots duels={allDuels} duel={duel} />
+              <span
+                className="mono ml-auto shrink-0 text-[12px] font-black"
+                style={{ color: !open && !sealed && msLeft != null && msLeft <= 60_000 ? "var(--gold)" : "var(--text)" }}
+              >
+                {clock}
               </span>
-              <span className="mono rounded-full bg-[var(--surface2)] px-1.5 py-0.5 text-[9px] font-bold tracking-wide text-[var(--dim)] uppercase">
-                {duel.status === "active" ? "Live duel" : "Room open"} · {duel.duration_label}
-              </span>
-              <span className="mono ml-auto shrink-0 text-[10px] font-bold text-[var(--dim)]">
-                Pot {pot.toLocaleString()}
-                {multi ? ` · ${safeIdx + 1} / ${duels.length}` : ""}
+              <span className="mono flex shrink-0 items-center gap-1 text-[11px] font-black" style={{ color: "var(--gold)" }}>
+                {duel.kind === "title" ? <Belt3D size={30} /> : <Coin size={13} />}{duel.kind === "title" ? "Title fight" : duel.kind === "comeback" ? "win +25" : `Pot ${pot.toLocaleString()}`}{multi ? ` · ${safeIdx + 1}/${duels.length}` : ""}
               </span>
             </span>
             <span className="mt-1.5 grid grid-cols-[1fr_auto_1fr] items-center gap-2">
-              <span className="flex min-w-0 flex-col items-center gap-0.5 text-center">
-                <AvatarFace avatarId={youAvatarId} ring={youRing} size={28} />
-                <span className="font-display block text-[11px] leading-tight font-black">YOU</span>
-                <span
-                  className="mono font-display block text-xl leading-none font-black"
-                  style={{ color: swing >= 0 ? "var(--accent)" : "var(--red)" }}
-                >
-                  {fmtSwing(swing)}
-                </span>
-                <span className="mono block text-[9px] leading-tight text-[var(--dim)]">
-                  coin swing · {retPct >= 0 ? "+" : ""}{retPct.toFixed(1)}%
+              <span className="flex min-w-0 items-center justify-center gap-1.5">
+                <AvatarFace avatarId={youAvatarId} ring={youRing} size={30} />
+                <span className="score-number font-display text-[22px] leading-none" style={{ color: "var(--accent)" }}>
+                  {sealed || open ? "—" : fmtPoints(youPts)}
                 </span>
               </span>
-              <span
-                className="mono shrink-0 rounded-full px-2 py-1 text-[9px] font-black tracking-wider uppercase"
-                style={{
-                  background: youLead ? "var(--accent)" : rivalLead ? "var(--red)" : "var(--surface3)",
-                  color: youLead ? "var(--accent-ink)" : rivalLead ? "#ffffff" : "var(--dim)",
-                }}
-              >
-                {leadLabel}
-              </span>
-              <span className="flex min-w-0 flex-col items-center gap-0.5 text-center">
-                <AvatarFace avatarId={botAvatarId(duel.opponent)} ring={botRingHex(duel.opponent)} size={28} />
-                <span className="font-display block text-[11px] leading-tight font-black break-words">
-                  {duel.opponent.toUpperCase()}
+              <span className="unit mono shrink-0 font-black tracking-wider uppercase" style={{ fontSize: 12 }}>pts</span>
+              <span className="flex min-w-0 items-center justify-center gap-1.5">
+                <span className="score-number font-display text-[22px] leading-none" style={{ color: "#b79cff" }}>
+                  {sealed || open ? "—" : fmtPoints(oppPts)}
                 </span>
-                <span className="mono font-display block text-xl leading-none font-black text-[var(--text)]">
-                  0
-                </span>
-                <span className="mono block text-[9px] leading-tight text-[var(--dim)]">
-                  coin swing · bot, no BTC
-                </span>
+                <AvatarFace avatarId={botAvatarId(duel.opponent)} ring={botRingHex(duel.opponent)} size={30} />
               </span>
             </span>
-            <span
-              className="mono mt-1.5 block text-center text-[11px] leading-tight font-bold break-words"
-              style={{ color: youLead ? "var(--accent)" : rivalLead ? "var(--red)" : "var(--dim)" }}
-            >
-              {flipLine}
+            <span className="mt-1.5 block">
+              <TugBar
+                youPts={sealed || open ? 0 : youPts}
+                oppPts={sealed || open ? 0 : oppPts}
+                label={sealed || open ? undefined : leadSentence(youPts, oppPts, duel.opponent)}
+              />
+            </span>
+            <span className="mono mt-1 block text-center text-[10px] leading-tight font-bold break-words text-[var(--dim)]">
+              {open
+                ? `${duel.opponent} (bot) accepts to start the secret pick`
+                : sealed
+                  ? "Secret pick — Out / ¼ in / ½ in / All in · tap to enter"
+                  : "Most points wins · tap to enter the duel"}
             </span>
           </span>
         </button>
@@ -5920,11 +13902,12 @@ function LiveDuelScoreboard({
 // active, → completed) and fires each moment exactly once per duel;
 // both are skipped entirely under prefers-reduced-motion.
 
-// The VS face-off: both avatars slide in from opposite sides (the
-// .vs-you / .vs-opp / .vs-pop treatments the live room already uses),
-// the stakes chip pops in the middle, and the whole overlay fades
-// out into the live duel after ~1.15s (.vs-life). Pointer-events are
-// off — it never blocks a tap; the live room is live underneath.
+// The arena entry (A5.1): the room opens into an arena — both
+// avatars land on a lit floor with contact shadows, coins spin
+// into the pot stack between them, and the whole overlay fades
+// out into the secret pick after ~1.15s (.vs-life). Pointer-events
+// are off — it never blocks a tap; the secret-pick clock and cards
+// underneath keep their stage-1 timing exactly.
 function VsIntroOverlay({
   duel,
   youAvatarId,
@@ -5941,36 +13924,87 @@ function VsIntroOverlay({
     <div
       className="vs-life pointer-events-none fixed inset-0 z-[70] flex items-center justify-center px-4"
       role="status"
-      aria-label={`Duel started — you versus ${duel.opponent}. ${duel.wager} coins each, pot ${pot} coins.`}
+      aria-label={duel.kind === "title" ? `Title fight started — you versus ${duel.opponent} (BOT), game ${duel.game_number} of 3. Free best-of-3, no wager, no pot — the Champion Belt is the prize.` : duel.kind === "comeback" ? `Comeback duel started — you versus ${duel.opponent}. Free entry, win pays 25 coins.` : duel.kind === "gauntlet" ? `Weekend Gauntlet round started — you versus ${duel.opponent} (BOT). ${duel.wager} coins each, pot ${pot} coins. Win and the bracket advances; lose and the run ends.` : `Duel started — you versus ${duel.opponent}. ${duel.wager} coins each, pot ${pot} coins${duel.bounty_coins > 0 ? `, plus a ${duel.bounty_coins}-coin bounty on ${duel.bounty_holder === "you" ? "you" : duel.opponent}` : ""}.`}
     >
-      <div className="absolute inset-0 bg-black/85" aria-hidden />
-      <div className="relative grid w-full max-w-[398px] grid-cols-[1fr_auto_1fr] items-center gap-3" aria-hidden>
-        <div className="vs-you min-w-0 text-center">
-          <span className="flex justify-center">
-            <AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={76} level={youLevel} />
-          </span>
-          <p className="font-display mt-2 text-sm font-black tracking-wide">YOU</p>
+      <div className="absolute inset-0 bg-black/88" aria-hidden />
+      {/* The arena (A5.1): both fighters stand on a lit floor —
+          one ellipse of violet light, contact shadows under each
+          avatar, the pot stack between them on the floor. This
+          replaces the flat VS card; secret-pick cards and timing
+          underneath are unchanged. */}
+      <div className="relative w-full max-w-[398px]" aria-hidden>
+        <div
+          className="pointer-events-none absolute left-1/2 -translate-x-1/2"
+          style={{
+            top: -120,
+            width: 340,
+            height: 300,
+            background:
+              "radial-gradient(ellipse at 50% 0%, rgba(167,139,250,0.28) 0%, rgba(124,92,255,0.10) 45%, transparent 72%)",
+          }}
+        />
+        <div className="relative grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-end gap-2">
+          <div className="vs-you min-w-0 text-center">
+            <span className="arena-land flex justify-center">
+              <AvatarBreak shadowWidth={64}>
+                <AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={84} level={youLevel} />
+              </AvatarBreak>
+            </span>
+            <p className="font-display mt-3 text-sm font-black tracking-wide">YOU</p>
+          </div>
+          <div className="relative pb-1 text-center">
+            <span className="coin-fly-left absolute -top-3 left-1/2 -ml-[11px]" aria-hidden>
+              <span className="coin-spin12">
+                <Coin size={22} />
+              </span>
+            </span>
+            <span className="coin-fly-right absolute -top-3 left-1/2 -ml-[11px]" aria-hidden>
+              <span className="coin-spin12">
+                <Coin size={22} />
+              </span>
+            </span>
+            <p className="vs-pop font-display text-4xl font-black">VS</p>
+            <span className="mt-2 flex justify-center">
+              {duel.kind === "title" ? <Belt3D size={84} /> : <CoinStack wager={duel.kind === "comeback" ? 50 : duel.wager} size={30} />}
+            </span>
+            <p
+              className="vs-stake mono mt-2 inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-black whitespace-nowrap"
+              style={{ background: "var(--gold)", color: "#171100" }}
+            >
+              {duel.kind === "title" ? <Belt3D size={34} /> : <Coin size={15} />}
+              {duel.kind === "title" ? `Title fight · Game ${duel.game_number} of 3 · free` : duel.kind === "comeback" ? "Free · win +25" : duel.kind === "gauntlet" ? `Gauntlet · ${duel.wager} each · Pot ${pot}` : `${duel.wager} each · Pot ${pot}`}
+            </p>
+          </div>
+          <div className="vs-opp min-w-0 text-center">
+            <span className="arena-land-late flex justify-center">
+              <AvatarBreak shadowWidth={64}>
+                <AvatarFace avatarId={botAvatarId(duel.opponent)} ring={botRingHex(duel.opponent)} size={84} />
+              </AvatarBreak>
+            </span>
+            <p className="font-display mt-3 truncate text-xs font-black tracking-wide">
+              {duel.opponent.toUpperCase()}{" "}
+              <span className="mono rounded px-1 py-px align-middle text-[9px] font-black" style={{ background: "var(--violet)", color: "#ffffff" }}>
+                BOT
+              </span>
+            </p>
+          </div>
         </div>
-        <div className="text-center">
-          <p className="vs-pop font-display text-4xl font-black">VS</p>
-          <p
-            className="vs-stake mono mt-2 inline-block rounded-full px-3 py-1.5 text-xs font-bold whitespace-nowrap"
-            style={{ background: "var(--gold)", color: "#171100" }}
-          >
-            {duel.wager} each · Pot {pot}
+        <div
+          className="arena-floor-in pointer-events-none mx-auto -mt-9 h-[54px] w-[92%] rounded-[50%]"
+          style={{
+            background:
+              "radial-gradient(ellipse at 50% 42%, rgba(198,241,53,0.20) 0%, rgba(124,92,255,0.30) 42%, rgba(124,92,255,0.08) 68%, transparent 78%)",
+            boxShadow: "inset 0 0 0 1px rgba(167,139,250,0.35)",
+          }}
+        />
+        {duel.bounty_coins > 0 ? (
+          <p className="mono mt-3 text-center text-[11px] font-black tracking-wide uppercase" style={{ color: "var(--gold)" }}>
+            Bounty {duel.bounty_coins} on {duel.bounty_holder === "you" ? "you" : duel.opponent}
           </p>
-          <p className="mono mt-2 text-[10px] tracking-[0.18em] text-[var(--dim)] uppercase">
-            BTC/USD · {duel.duration_label}
-          </p>
-        </div>
-        <div className="vs-opp min-w-0 text-center">
-          <span className="flex justify-center">
-            <AvatarFace avatarId={botAvatarId(duel.opponent)} ring={botRingHex(duel.opponent)} size={76} />
-          </span>
-          <p className="font-display mt-2 text-sm font-black tracking-wide break-words">
-            {duel.opponent.toUpperCase()}
-          </p>
-        </div>
+        ) : null}
+        <p className="mono mx-auto mt-2 text-center text-[10px] leading-relaxed tracking-[0.14em] text-[var(--dim)] uppercase">
+          BTC/USD · {duel.duration_label} · {duel.kind === "gauntlet" ? "Weekend Gauntlet" : `Game ${duel.game_number} of 3`}
+        </p>
       </div>
     </div>
   );
@@ -6026,7 +14060,7 @@ function LevelUpOverlay({
             Unlocked: {rung.unlock_item_name} — free
           </p>
         ) : null}
-        <p className="mono mt-3 text-[10px] tracking-[0.16em] text-[#b7a6ff] uppercase">
+        <p className="mono mt-3 text-[10px] tracking-[0.16em] text-[#c4b5fd] uppercase">
           Equip it in Profile · Customize
         </p>
       </div>
@@ -6099,129 +14133,1999 @@ function VictoryBurst() {
   );
 }
 
-// ---------- live battle room (VS screen) ----------
+// ---------- turning-point replay (result) ----------
+// After the bell: result + margin for 2s, then the duel redraws in
+// ~4s with both sides' trades marked, freezing on the moment the
+// lead last changed with a plain fact caption and ONE true fact
+// about the player's duel — all computed from the stored tick/trade
+// record. Tap to skip. Reduced motion (or an old result reopened
+// later): static final frame + captions, with a Replay button.
 
-function BattleScreen({ duels, trades, positions, setFeedback, showToast, refresh, youAvatarId, youRing, youLevel }: {
+function replayFacts(duel: Duel, sprint: SprintState): { caption: string; fact: string; highlightMs: number | null } {
+  const startMs = sprint.sprint_started_at ? new Date(sprint.sprint_started_at).getTime() : null;
+  const ticks = sprint.ticks.map((t) => ({
+    tMs: new Date(t.t).getTime(),
+    price: t.price,
+    yourEquity: t.your_equity,
+    oppEquity: t.opp_equity,
+  }));
+  const clock = (tMs: number) => (startMs != null ? fmtDuelClock((tMs - startMs) / 1000) : "—");
+  const change = lastLeadChange(ticks);
+  const prices = ticks.map((t) => t.price);
+  const lo = prices.length ? Math.min(...prices) : 0;
+  const hi = prices.length ? Math.max(...prices) : 0;
+  const rangePos = (p: number) => (hi > lo ? (p - lo) / (hi - lo) : 0.5);
+
+  let caption: string;
+  let highlightMs: number | null = null;
+  if (change) {
+    highlightMs = change.tMs;
+    // Nearest real trade to the turn (sealed opens excluded — they
+    // sit at 0:00 and explain nothing about a later lead change).
+    const allTrades = [
+      ...sprint.your_trades.filter((t) => t.kind !== "sealed_open").map((t) => ({ ...t, side: "you" as const })),
+      ...sprint.opp_trades.filter((t) => t.kind !== "sealed_open").map((t) => ({ ...t, side: "opponent" as const })),
+    ];
+    let nearest: (typeof allTrades)[number] | null = null;
+    for (const t of allTrades) {
+      const dt = Math.abs(new Date(t.created_at).getTime() - change.tMs);
+      if (dt > 25_000) continue;
+      if (!nearest || dt < Math.abs(new Date(nearest.created_at).getTime() - change.tMs)) nearest = t;
+    }
+    const leaderName = change.leader === "you" ? "You took" : `${duel.opponent} took`;
+    if (nearest) {
+      const who = nearest.side === "you" ? "You" : duel.opponent;
+      const did = nearest.kind === "sell" ? "sold" : "bought";
+      const pos = rangePos(nearest.price);
+      const where = pos >= 0.85 ? "near the duel high" : pos <= 0.15 ? "near the duel low" : `at $${fmtPrice(nearest.price)}`;
+      caption = `${clock(change.tMs)} — ${who} ${did} ${where}; ${leaderName.toLowerCase()} the lead for the last time.`;
+    } else {
+      caption = `${clock(change.tMs)} — ${leaderName} the lead for the last time, BTC $${fmtPrice(change.price)}.`;
+    }
+  } else {
+    const diffs = ticks.map((t) => t.yourEquity - t.oppEquity);
+    const everLed = diffs.some((d) => Math.abs(d) >= 0.01);
+    const youLed = diffs.some((d) => d >= 0.01);
+    caption = !everLed
+      ? "Dead even on the tick record — laps or the tie rule decided it."
+      : youLed
+        ? "Wire to wire — you led from the first tick to the bell."
+        : `Wire to wire — ${duel.opponent} led from the first tick to the bell.`;
+  }
+
+  // One true fact about the player's duel, from their real trades.
+  const power = sprint.buying_power || 1000;
+  const settle = sprint.settlement_price ?? duel.settlement_price ?? (prices.length ? prices[prices.length - 1] : null);
+  const yourTrades = sprint.your_trades;
+  const qtyAt = (tMs: number) =>
+    yourTrades
+      .filter((t) => new Date(t.created_at).getTime() <= tMs)
+      .reduce((s, t) => s + (t.kind === "sell" ? -1 : 1) * (t.price > 0 ? t.coins / t.price : 0), 0);
+  let fact = "";
+  // Held cash through the rise: share of upward price movement that
+  // happened while exposure sat under 25%.
+  if (sprint.opening_price && settle && settle > sprint.opening_price && ticks.length > 2) {
+    let upTotal = 0;
+    let upInCash = 0;
+    for (let i = 1; i < ticks.length; i++) {
+      const prev = ticks[i - 1];
+      const cur = ticks[i];
+      if (!prev || !cur) continue;
+      const delta = cur.price - prev.price;
+      if (delta <= 0) continue;
+      upTotal += delta;
+      const exposure = (Math.max(0, qtyAt(cur.tMs)) * cur.price) / power * 100;
+      if (exposure < 25) upInCash += delta;
+    }
+    if (upTotal > 0 && upInCash / upTotal >= 0.4) {
+      fact = `You held cash (under 25% in BTC) through ${Math.round((upInCash / upTotal) * 100)}% of the rise.`;
+    }
+  }
+  // Best trade, valued honestly against holding it to the bell.
+  if (!fact && settle && yourTrades.length > 0) {
+    let best: { pts: number; kind: string } | null = null;
+    for (const t of yourTrades) {
+      if (t.price <= 0) continue;
+      const gainCoins = t.kind === "sell"
+        ? t.coins * (1 - settle / t.price)
+        : t.coins * (settle / t.price - 1);
+      const pts = (gainCoins / power) * 10000;
+      if (!best || pts > best.pts) best = { pts, kind: t.kind };
+    }
+    if (best && Math.abs(best.pts) >= 1) {
+      fact = best.pts > 0
+        ? `Your best trade (${best.kind === "sealed_open" ? "your secret pick" : best.kind}) was worth ${fmtPoints(best.pts)} pts held to the bell.`
+        : `Even your best trade (${best.kind === "sealed_open" ? "your secret pick" : best.kind}) finished ${fmtPoints(best.pts)} pts against the bell — a flat-market duel.`;
+    }
+  }
+  if (!fact) {
+    if (ticks.length > 0) {
+      const inBtc = ticks.filter((t) => (Math.max(0, qtyAt(t.tMs)) * t.price) / power * 100 > 50).length;
+      fact = `You were over 50% in BTC for ${Math.round((inBtc / ticks.length) * 100)}% of the duel's ticks.`;
+    } else {
+      fact = `You tapped ${yourTrades.length} time${yourTrades.length === 1 ? "" : "s"} in this duel.`;
+    }
+  }
+  return { caption, fact, highlightMs };
+}
+
+function TurningPointReplay({ duel, sprint }: { duel: Duel; sprint: SprintState }) {
+  const reduced = usePrefersReducedMotion();
+  const startMs = sprint.sprint_started_at ? new Date(sprint.sprint_started_at).getTime() : null;
+  const endMs = sprint.sprint_ends_at ? new Date(sprint.sprint_ends_at).getTime() : null;
+  // Auto-play only for a fresh result; reopening an old one shows the
+  // frozen frame with a Replay button instead of hijacking the card.
+  const fresh =
+    duel.completed_at != null &&
+    Date.now() - new Date(duel.completed_at).getTime() < 10 * 60_000;
+  const [phase, setPhase] = useState<"result" | "drawing" | "frozen">(
+    reduced || !fresh ? "frozen" : "result",
+  );
+  const [progress, setProgress] = useState(0);
+  const [runId, setRunId] = useState(0);
+
+  useEffect(() => {
+    if (reduced) {
+      setPhase("frozen");
+      return;
+    }
+    if (runId === 0 && !fresh) return;
+    setPhase("result");
+    setProgress(0);
+    const toDraw = window.setTimeout(() => setPhase("drawing"), 2000);
+    return () => window.clearTimeout(toDraw);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [duel.id, runId, reduced]);
+
+  useEffect(() => {
+    if (phase !== "drawing") return;
+    const started = Date.now();
+    const t = window.setInterval(() => {
+      const p = Math.min(1, (Date.now() - started) / 4000);
+      setProgress(p);
+      if (p >= 1) {
+        window.clearInterval(t);
+        setPhase("frozen");
+      }
+    }, 50);
+    return () => window.clearInterval(t);
+  }, [phase]);
+
+  if (sprint.ticks.length < 2 || startMs == null || endMs == null) return null;
+  const { caption, fact, highlightMs } = replayFacts(duel, sprint);
+  const margin =
+    duel.your_points != null && duel.opp_points != null
+      ? Math.abs(duel.your_points - duel.opp_points)
+      : duel.your_score != null && duel.opp_score != null
+        ? Math.abs(duel.your_score - duel.opp_score)
+        : null;
+  const markers = sprintMarkers(sprint, duel.opponent);
+
+  return (
+    <div className="mt-3 rounded-2xl bg-[var(--surface2)] px-3.5 py-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <p className="font-display text-[13px] font-black tracking-wide uppercase">
+          Turning point
+        </p>
+        {phase === "frozen" && !reduced ? (
+          <button
+            type="button"
+            className="mono rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold"
+            aria-label="Replay the turning point redraw"
+            onClick={() => setRunId((n) => n + 1)}
+          >
+            Replay
+          </button>
+        ) : null}
+      </div>
+      {phase === "result" ? (
+        <button
+          type="button"
+          className="mt-2 block w-full py-4 text-center"
+          aria-label="Skip to the turning point"
+          onClick={() => setPhase("frozen")}
+        >
+          <span className="score-number font-display block text-[30px] leading-none">
+            {duel.your_points != null ? fmtPoints(duel.your_points) : (duel.your_score?.toFixed(1) ?? "—")} –{" "}
+            {duel.opp_points != null ? fmtPoints(duel.opp_points) : (duel.opp_score?.toFixed(1) ?? "—")}
+            {duel.your_points != null ? <Unit>pts</Unit> : ""}
+          </span>
+          <span className="mono mt-1.5 block text-[11px] font-semibold text-[var(--dim)]">
+            {duel.status === "void"
+              ? duel.result_reason === "void_feed_stall"
+                ? "Void — feed stalled in the final stretch, wager refunded"
+                : "Void — wager refunded"
+              : `${duel.winner === "you" ? "Victory" : "Defeat"}${margin != null ? ` by ${margin.toFixed(1)}` : ""} · you ${fmtPoints(sprint.you?.points ?? 0)} pts, ${duel.opponent} ${fmtPoints(sprint.opp?.points ?? 0)} pts`}
+            {" · tap to skip"}
+          </span>
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="mt-2 block w-full text-left"
+          aria-label={phase === "drawing" ? "Skip the replay redraw" : "Turning point replay, frozen frame"}
+          onClick={() => phase === "drawing" && setPhase("frozen")}
+        >
+          <SprintLine
+            ticks={sprint.ticks}
+            openingPrice={sprint.opening_price}
+            livePrice={null}
+            markers={markers}
+            startMs={startMs}
+            endMs={endMs}
+            finalStretch
+            progress={phase === "drawing" ? progress : null}
+            highlightMs={phase === "frozen" ? highlightMs : null}
+            yourTrades={sprint.your_trades}
+            buyingPower={sprint.buying_power}
+          />
+        </button>
+      )}
+      {phase === "frozen" ? (
+        <>
+          <p className="mono mt-2 text-[12px] leading-relaxed font-bold" style={{ color: "var(--gold)" }}>
+            {caption}
+          </p>
+          <p className="mono mt-1 text-[12px] leading-relaxed text-[var(--dim)]">{fact}</p>
+          {(sprint.settlement_price ?? duel.settlement_price) != null ? (
+            <p className="mono mt-1 text-[11px] leading-relaxed text-[var(--dim)]">
+              Settled at BTC ${fmtPrice((sprint.settlement_price ?? duel.settlement_price) as number)} — average of{" "}
+              {sprint.settlement_tick_count ?? duel.settlement_tick_count ?? "the"} ticks over the final 10 seconds.
+              Laps {sprint.laps.your_laps}–{sprint.laps.opp_laps} (tiebreak only).
+            </p>
+          ) : null}
+        </>
+      ) : phase === "drawing" ? (
+        <p className="mono mt-2 text-[11px] font-semibold text-[var(--dim)]">
+          Redrawing the duel — tap to skip to the turning point.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+// ---------- sealed pick cards (D5) ----------
+// Two cards face each other: yours shows your pick with a small
+// lock; the rival's sits face-down "Locked in" (bot locks at once,
+// BOT tag visible, no pretend thinking). At zero both flip together
+// and the shared fill price drops between them.
+function SealedCards({
+  myPick,
+  oppPick,
+  flipped,
+  openingPrice,
+  opponent,
+  youAvatarId,
+  youRing,
+  youLevel,
+}: {
+  myPick: number | null;
+  oppPick: number | null;
+  flipped: boolean;
+  openingPrice: number | null;
+  opponent: string;
+  youAvatarId: string;
+  youRing: string;
+  youLevel: number | null;
+}) {
+  const cardBase =
+    "relative flex min-h-[148px] flex-col items-center justify-center rounded-[var(--radius)] px-3 py-4 text-center";
+  return (
+    <div className="relative">
+      <div className="grid grid-cols-2 gap-3">
+        <div
+          className={`${cardBase} ${flipped ? "card-flip" : ""}`}
+          style={{
+            background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)",
+            boxShadow: "inset 0 0 0 1.5px rgba(198,241,53,0.55), inset 0 1px 0 rgba(255,255,255,0.1)",
+          }}
+          aria-label={myPick != null ? `Your secret pick: ${betName(myPick)}` : "Your secret pick: none yet — no pick means Out"}
+        >
+          <AvatarBreak>
+            <AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={52} level={youLevel} />
+          </AvatarBreak>
+          <p className="font-display mt-2.5 text-[12px] font-black tracking-[0.14em] uppercase">You</p>
+          <p className="font-display mt-1 flex items-center gap-1.5 text-[22px] leading-none font-black" style={{ color: "var(--accent)" }}>
+            {myPick != null ? betName(myPick) : "No pick yet"}
+            <Lock3D size={17} />
+          </p>
+          <p className="mono mt-1.5 text-[10px] font-bold text-[var(--dim)]">
+            {flipped ? "flipped" : "only you can see this"}
+          </p>
+        </div>
+        {flipped && oppPick != null ? (
+          <div
+            className={`${cardBase} card-flip`}
+            style={{
+              background: "linear-gradient(160deg, #2a1a5e 0%, #1d1245 100%)",
+              boxShadow: "inset 0 0 0 1.5px rgba(167,139,250,0.6), inset 0 1px 0 rgba(255,255,255,0.1)",
+            }}
+            aria-label={`${opponent}'s pick: ${betName(oppPick)}`}
+          >
+            <AvatarBreak>
+              <AvatarFace avatarId={botAvatarId(opponent)} ring={botRingHex(opponent)} size={52} />
+            </AvatarBreak>
+            <p className="font-display mt-2.5 max-w-full truncate text-[12px] font-black tracking-[0.14em] uppercase">
+              {opponent}{" "}
+              <span className="mono rounded px-1 py-px text-[9px] font-black" style={{ background: "var(--violet)", color: "#ffffff" }}>
+                BOT
+              </span>
+            </p>
+            <p className="font-display mt-1 text-[22px] leading-none font-black" style={{ color: "#b79cff" }}>
+              {betName(oppPick)}
+            </p>
+            <p className="mono mt-1.5 text-[10px] font-bold text-[var(--dim)]">flipped</p>
+          </div>
+        ) : (
+          <div
+            className={cardBase}
+            style={{
+              background:
+                "repeating-linear-gradient(45deg, #241552 0 10px, #1d1245 10px 20px)",
+              boxShadow: "inset 0 0 0 1.5px rgba(167,139,250,0.45), inset 0 1px 0 rgba(255,255,255,0.1)",
+            }}
+            aria-label={`${opponent} (bot rival) is locked in — pick hidden until the flip`}
+          >
+            <span
+              className="grid h-[52px] w-[52px] place-items-center rounded-full"
+              style={{ background: "rgba(124,92,255,0.25)", boxShadow: "inset 0 0 0 1.5px rgba(167,139,250,0.6)" }}
+              aria-hidden
+            >
+              <Lock3D size={30} />
+            </span>
+            <p className="font-display mt-2 max-w-full truncate text-[12px] font-black tracking-[0.14em] uppercase">
+              {opponent}{" "}
+              <span className="mono rounded px-1 py-px text-[9px] font-black" style={{ background: "var(--violet)", color: "#ffffff" }}>
+                BOT
+              </span>
+            </p>
+            <p className="font-display mt-1 text-[22px] leading-none font-black" style={{ color: "#b79cff" }}>
+              Locked in
+            </p>
+            <p className="mono mt-1.5 text-[10px] font-bold text-[var(--dim)]">face-down until zero</p>
+          </div>
+        )}
+      </div>
+      {flipped && openingPrice ? (
+        <p
+          className="price-drop mono absolute top-1/2 left-1/2 z-10 -translate-x-1/2 -translate-y-1/2 rounded-full px-3 py-1.5 text-[12px] font-black whitespace-nowrap"
+          style={{ background: "var(--gold)", color: "#171100", boxShadow: "var(--shadow-pop)" }}
+          role="status"
+        >
+          Both filled @ ${fmtPrice(openingPrice)}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function voidReasonText(duel: Duel): string {
+  const refund =
+    duel.wager > 0 ? "wager refunded" : "free entry, nothing to refund";
+  switch (duel.result_reason) {
+    case "cancelled":
+      return `Room cancelled — ${refund}`;
+    case "void_feed_stall":
+      return `Void — price feed stalled in the final stretch, ${refund}`;
+    case "void_neither_tapped":
+      return `Void — neither side ever tapped, ${refund}`;
+    case "void_dead_tie":
+      return `Void — dead tie on points, ${refund}`;
+    default:
+      return `Void — ${refund}`;
+  }
+}
+
+// ---------- live battle room (sprint duel) ----------
+// Full-screen duel (D7): entering a live duel hides the tab bar and
+// gives the duel the whole screen — score line, tug bar with the
+// lead sentence, chart that shows your bet, exposure sentence,
+// named buttons. Leaving via the close control doesn't forfeit;
+// the duel keeps running and can be re-entered from Battle or the
+// pinned scoreboard. With no live duel, Battle shows the practice
+// offer (until coached/skipped), the latest result, or the rooms.
+
+function BattleScreen({
+  duels,
+  balance,
+  meta,
+  youName,
+  setFeedback,
+  showToast,
+  refresh,
+  youAvatarId,
+  youRing,
+  youLevel,
+  identity,
+  focusDuelId,
+  onEnterDuel,
+  onExitDuel,
+  coachState,
+  onPlayFor50,
+  onOpenGauntlet,
+}: {
   duels: State["duels"];
-  trades: number;
-  positions: State["positions"];
+  balance: number;
+  meta: DuelMeta;
+  youName: string;
   setFeedback: (s: string) => void;
   showToast: (s: string) => void;
   refresh: () => void;
   youAvatarId: string;
   youRing: string;
   youLevel: number | null;
+  identity: ShareIdentity;
+  focusDuelId: number | null;
+  onEnterDuel: (duelId: number) => void;
+  onExitDuel: () => void;
+  coachState: string;
+  onPlayFor50: () => void;
+  onOpenGauntlet: () => void;
 }) {
-  // Only a genuinely live room (open or active) takes over this screen.
-  // A finished or voided duel must never be presented as the live room —
-  // with no live duel, the room shows its honest empty state instead.
   const featured = duels.find((d) => d.status === "active") ?? duels.find((d) => d.status === "open");
-  // Duels are scored on BTC/USD only — legacy holdings never count.
-  const btcPositions = positions.filter((p) => p.symbol.toUpperCase() === "BTC");
-  const cost = btcPositions.reduce((s, p) => s + p.qty * p.avg_cost, 0);
-  const value = btcPositions.reduce((s, p) => s + p.qty * p.current_price, 0);
-  const retPct = cost > 0 ? ((value - cost) / cost) * 100 : 0;
-  const winPos = btcPositions.filter((p) => p.current_price > p.avg_cost).length;
-  const preview = computeScore({ returnsPct: retPct, sharpe: 1, winRate: btcPositions.length ? (winPos / btcPositions.length) * 100 : 50, trades, winner: false });
-  const isLive = featured != null && (featured.status === "open" || featured.status === "active");
+  const result = !featured
+    ? [...duels]
+        .filter((d) => d.status === "completed" || d.status === "void")
+        .sort((a, b) => b.id - a.id)[0]
+    : undefined;
+  const focusDuel = focusDuelId != null ? duels.find((d) => d.id === focusDuelId) : undefined;
+  const duel = focusDuel ?? featured ?? result;
+  const reduced = usePrefersReducedMotion();
+  const [breakdown, setBreakdown] = useState<{ name: string; side: SprintSide; points: number } | null>(null);
+  const [localPick, setLocalPick] = useState<{ duelId: number; pct: number } | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [practiceOpen, setPracticeOpen] = useState(false);
+  const [flyChip, setFlyChip] = useState<{ text: string; key: number } | null>(null);
+  const chipTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (chipTimer.current) window.clearTimeout(chipTimer.current);
+    },
+    [],
+  );
+  const showChip = (text: string) => {
+    if (chipTimer.current) window.clearTimeout(chipTimer.current);
+    setFlyChip({ text, key: Date.now() });
+    chipTimer.current = window.setTimeout(() => setFlyChip(null), 420);
+  };
+
+  const sprintQ = useQuery({
+    queryKey: ["duel-sprint", duel?.id ?? 0],
+    queryFn: () => api.getDuelSprint({ duelId: duel?.id ?? 0 }),
+    enabled: duel != null && duel.phase !== "legacy" && duel.phase !== "open",
+    refetchInterval: duel != null && duel.status === "active" ? 1000 : false,
+    staleTime: 0,
+  });
+  const sprint = sprintQ.data?.ok ? sprintQ.data : null;
+  const livePrice = useLiveBtcPrice();
+  const price = sprint?.price ?? livePrice;
+
+  const isLive = duel != null && duel.status === "active";
+  const now = useNowTick(isLive, 250);
+
+  const prevPhaseRef = useRef<{ id: number; phase: string } | null>(null);
+  const settleAttemptRef = useRef<{ id: number; at: number } | null>(null);
+  useEffect(() => {
+    if (!duel) return;
+    const prev = prevPhaseRef.current;
+    if (
+      prev &&
+      prev.id === duel.id &&
+      prev.phase === "sealed" &&
+      duel.phase === "live" &&
+      focusDuelId !== duel.id
+    ) {
+      showToast(
+        `Cards flipped — you ${betName(duel.your_pick_pct ?? 0)}, ${duel.opponent} ${betName(duel.opp_pick_pct ?? 0)}${duel.opening_price ? `, both filled at BTC $${fmtPrice(duel.opening_price)}` : ""}. Most points wins.`,
+      );
+    }
+    prevPhaseRef.current = { id: duel.id, phase: duel.phase };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [duel?.id, duel?.phase]);
+
+  const settleMut = useMutation({
+    mutationFn: (id: number) => api.autoCompleteDuel({ id }),
+    onSuccess: (r) => {
+      if (r.ok) showToast(r.message);
+      else setFeedback(r.message);
+      refresh();
+      void sprintQ.refetch();
+    },
+    onError: () => setFeedback("Settling didn't go through — the duel stays live, try again."),
+  });
+
+  // The bell: settle automatically when the sprint clock runs out
+  // (retrying every few seconds if Coinbase is unreachable). Runs
+  // for the displayed duel, focused or not — leaving never stalls it.
+  useEffect(() => {
+    if (!duel || duel.phase !== "live" || !duel.sprint_ends_at || duel.status !== "active") return;
+    const serverNow = sprint ? new Date(sprint.server_now).getTime() : 0;
+    if (Math.max(now, serverNow) < new Date(duel.sprint_ends_at).getTime()) return;
+    const last = settleAttemptRef.current;
+    if (last && last.id === duel.id && now - last.at < 5000) return;
+    settleAttemptRef.current = { id: duel.id, at: now };
+    settleMut.mutate(duel.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [now, duel?.id, duel?.phase, duel?.sprint_ends_at, duel?.status, sprint?.server_now]);
+
+  const pickMut = useMutation({
+    mutationFn: (args: { duelId: number; pct: BetPct }) => api.submitSealedPick(args),
+    onSuccess: (r) => {
+      if (!r.ok) setFeedback(r.message);
+      refresh();
+    },
+    onError: () => setFeedback("That pick didn't go through — try again before zero."),
+  });
+  const tradeMut = useMutation({
+    mutationFn: (args: { duelId: number; targetPct: BetPct }) => api.duelTrade(args),
+    onSuccess: (r) => {
+      if (!r.ok) setFeedback(r.message);
+      refresh();
+      void sprintQ.refetch();
+    },
+    onError: () => setFeedback("That bet change didn't go through — nothing moved."),
+  });
+  const rematchMut = useMutation({
+    mutationFn: (duelId: number) => api.rematchDuel({ duelId }),
+    onSuccess: (r) => {
+      if (r.ok) {
+        showToast(r.message);
+        if (r.duelId != null) onEnterDuel(r.duelId);
+      } else {
+        setFeedback(r.message);
+      }
+      refresh();
+    },
+    onError: () => setFeedback("Run it back didn't go through — no coins moved. Try again."),
+  });
+  const skipCoachMut = useMutation({
+    mutationFn: () => api.skipCoachDuel({}),
+    onSuccess: (r) => {
+      showToast(r.message);
+      refresh();
+    },
+    onError: () => setFeedback("Skip didn't go through — try again."),
+  });
+
+  if (practiceOpen) {
+    return (
+      <PracticeDuel
+        youAvatarId={youAvatarId}
+        youRing={youRing}
+        youLevel={youLevel}
+        refresh={refresh}
+        onClose={() => setPracticeOpen(false)}
+        onPlayFor50={() => {
+          setPracticeOpen(false);
+          onPlayFor50();
+        }}
+      />
+    );
+  }
+
+  const practiceOffer =
+    coachState === "pending" && !featured ? (
+      <section className="mb-5">
+        <div className="purple-card overflow-hidden rounded-[var(--radius)] p-4">
+          <p className="mono text-[11px] font-black tracking-[0.18em] uppercase" style={{ color: "var(--gold)" }}>
+            First duel · free practice
+          </p>
+          <p className="font-display mt-1.5 text-[22px] leading-tight font-black">
+            First duel. Free. Most points wins.
+          </p>
+          <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
+            A 90-second coached duel vs Practice Bot (BOT) on real BTC prices.
+            No coins at stake, no rating, no forfeit — bubbles teach each piece
+            as it happens, then never again.
+          </p>
+          <div className="mt-3.5 flex gap-2">
+            <button
+              type="button"
+              className="btn-lip flex-1"
+              onClick={() => setPracticeOpen(true)}
+              aria-label="Start the 90-second free practice duel"
+            >
+              Start practice duel
+            </button>
+            <button
+              type="button"
+              className={ghostBtn}
+              disabled={skipCoachMut.isPending}
+              onClick={() => skipCoachMut.mutate()}
+              aria-label="Skip coaching forever"
+            >
+              Skip
+            </button>
+          </div>
+        </div>
+      </section>
+    ) : null;
+
+  if (!duel) {
+    return (
+      <>
+        {practiceOffer}
+        <section>
+          <SectionTitle right="3-minute sprints · best-of-3 series">Live room</SectionTitle>
+          <div className={`${cardCls} flex items-center gap-3 px-4 py-3.5`}>
+            <Icon name="swords" size={20} className="shrink-0 text-[var(--dim)]" />
+            <p className="text-sm text-[var(--dim)]">
+              <span className="font-display font-bold text-[var(--text)]">No duel live.</span>{" "}
+              Pick a room below — secret pick, 3-minute sprint, most points wins.
+            </p>
+          </div>
+        </section>
+      </>
+    );
+  }
+
+  const info = seriesInfo(duels, duel);
+  const deciderFrame = info.deciderNext && duel.status !== "completed";
+  const effPhase = sprint?.phase ?? duel.phase;
+  const sealed = effPhase === "sealed";
+  const open = duel.status === "open";
+  const finished = duel.status === "completed" || duel.status === "void";
+  const youPts = sprint?.you?.points ?? duel.your_points ?? duelSidePoints(duel, price, "you");
+  const oppPts = sprint?.opp?.points ?? duel.opp_points ?? duelSidePoints(duel, price, "opponent");
+  const youLead = !sealed && !open && youPts > oppPts + 0.05;
+  const oppLead = !sealed && !open && oppPts > youPts + 0.05;
+  const endsAt = sealed ? (sprint?.sealed_ends_at ?? duel.sealed_ends_at) : (sprint?.sprint_ends_at ?? duel.sprint_ends_at);
+  const serverNowMs = sprint ? new Date(sprint.server_now).getTime() : 0;
+  const effectiveNow = Math.max(now, serverNowMs);
+  const msLeft = endsAt
+    ? Math.min(new Date(endsAt).getTime() - effectiveNow, sealed ? 11_200 : 180_000)
+    : null;
+  const sealedSec = Math.min(10, Math.max(0, Math.ceil((msLeft ?? 0) / 1000)));
+  const finalMinute = !sealed && !open && !finished && msLeft != null && msLeft <= 60_000 && msLeft > 0;
+  const finalTen = !sealed && !open && !finished && msLeft != null && msLeft <= 10_500 && msLeft > 0;
+  const sprintStartMs = sprint?.sprint_started_at
+    ? new Date(sprint.sprint_started_at).getTime()
+    : duel.sprint_started_at
+      ? new Date(duel.sprint_started_at).getTime()
+      : null;
+  const sprintEndMs = sprint?.sprint_ends_at
+    ? new Date(sprint.sprint_ends_at).getTime()
+    : duel.sprint_ends_at
+      ? new Date(duel.sprint_ends_at).getTime()
+      : null;
+  const flipping =
+    !sealed && !open && !finished && sprintStartMs != null && effectiveNow < sprintStartMs;
+  const clockLabel = open
+    ? "OPEN"
+    : finished
+      ? "FINAL"
+      : sealed
+        ? `${sealedSec}s`
+        : flipping
+          ? "3:00"
+          : msLeft != null && msLeft > 0
+            ? fmtClock(msLeft)
+            : "0:00";
+  const clockSub = sealed
+    ? "to the flip"
+    : open
+      ? "waiting"
+      : finished
+        ? "bell"
+        : flipping
+          ? "starting"
+          : finalMinute
+            ? "Final minute"
+            : "left";
+  const myPick = localPick && localPick.duelId === duel.id ? localPick.pct : duel.your_pick_pct;
+  const oppPick = sprint?.opp_pick_pct ?? duel.opp_pick_pct;
+  const exposure = sprint?.you ? sprint.you.exposure_pct : null;
+  const currentBet: BetPct = exposure != null ? nearestBet(exposure) : nearestBet(myPick ?? 0);
+  const pot = duel.wager + duel.opponent_escrow;
+  const elapsedSec =
+    sprintStartMs != null && !sealed && !open
+      ? Math.max(0, (effectiveNow - sprintStartMs) / 1000)
+      : null;
+  const ordersLocked =
+    (sprint?.orders_locked ?? false) ||
+    (isLive && effPhase === "live" && elapsedSec != null && elapsedSec >= 170);
+  const latestOppMove =
+    sprint && sprint.opp_moves.length > 0
+      ? sprint.opp_moves[sprint.opp_moves.length - 1]
+      : null;
+  const tapped = sprint?.you?.tapped ?? null;
+  // Sentence 2: comparative while both bets are public (the opening
+  // flip window and the 2:30 peek), exposure sentence otherwise.
+  const publicOppBet =
+    sprint?.snapshot && (isLive || finished)
+      ? sprint.snapshot.opp_exposure_pct
+      : elapsedSec != null && elapsedSec < 20 && oppPick != null
+        ? oppPick
+        : null;
+  const sentence2 =
+    publicOppBet != null
+      ? comparativeSentence(currentBet, publicOppBet)
+      : exposureSentence(currentBet);
+
+  const onBetPick = (pct: BetPct) => {
+    if (pct === currentBet) {
+      showChip(`Already ${betName(pct)}`);
+      return;
+    }
+    showChip(
+      `${pct > currentBet ? "Bought" : "Sold"} ${betDeltaName(pct - currentBet)}, now ${betName(pct)}`,
+    );
+    tradeMut.mutate({ duelId: duel.id, targetPct: pct });
+  };
+
+  // Title dressing (Phase 4, Board 4): the shipped controls stay
+  // exactly as they are; around them, a gold TITLE FIGHT pill with
+  // the game number and names on dark outlined pills (rival two-
+  // line: name · BOT / style). No fake pot — the fight is free and
+  // the belt is the prize, stated plainly.
+  const isTitleDuel = duel.kind === "title";
+  const oppStyle =
+    rivalMeta(meta, duel.opponent)?.style ??
+    RIVALS.find((r) => r.name === duel.opponent)?.style ??
+    null;
+  const scoreHeader = (
+    <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-2">
+      <div className="min-w-0 text-center">
+        <span className="relative inline-flex justify-center pt-3">
+          {youLead ? (
+            <span className="absolute top-0 left-1/2 -translate-x-1/2" aria-label="Leading">
+              <CrownMark />
+            </span>
+          ) : null}
+          <AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={52} level={youLevel} />
+        </span>
+        {isTitleDuel ? (
+          <p className="mx-auto mt-1.5 w-fit max-w-full rounded-full px-3 py-1" style={{ background: "#0a0a10", boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.28)" }}>
+            <span className="font-display block text-[13px] leading-tight font-black break-words">{youName}</span>
+            <span className="mono block text-[9px] font-bold tracking-wider text-[var(--dim)] uppercase">
+              {duel.title_kind === "defense" ? "Champion · defending" : "Challenger"}
+            </span>
+          </p>
+        ) : (
+          <p className="font-display mt-1 text-[13px] leading-tight font-black">You</p>
+        )}
+        <button
+          type="button"
+          disabled={!sprint?.you}
+          onClick={() => sprint?.you && setBreakdown({ name: "You", side: sprint.you, points: youPts })}
+          aria-label={sprint?.you ? `You ${fmtPoints(youPts)} points — tap for your badges` : "Your points pending"}
+          className="score-number font-display block w-full text-[36px] leading-none disabled:opacity-100"
+          style={{ color: "var(--accent)" }}
+        >
+          {sealed || open ? "—" : fmtPoints(youPts)}
+        </button>
+      </div>
+      <div className="pt-7 text-center">
+        <p
+          key={finalTen ? Math.ceil((msLeft ?? 0) / 1000) : "clock"}
+          className={`score-number font-display text-[28px] leading-none ${finalTen && !reduced ? "timer-pulse" : ""}`}
+          style={{ color: finalMinute || sealed ? "var(--gold)" : "var(--text)" }}
+          aria-label={sealed ? `Secret pick, ${sealedSec} seconds to the flip` : finished ? "Final" : `${clockLabel} ${clockSub}`}
+        >
+          {clockLabel}
+        </p>
+        <p
+          className="mono mt-1 text-[10px] font-black tracking-[0.14em] uppercase"
+          style={{ color: finalMinute ? "var(--gold)" : "var(--dim)" }}
+        >
+          {clockSub}
+        </p>
+      </div>
+      <div className="min-w-0 text-center">
+        <span className="relative inline-flex justify-center pt-3">
+          {oppLead ? (
+            <span className="absolute top-0 left-1/2 -translate-x-1/2" aria-label="Leading">
+              <CrownMark />
+            </span>
+          ) : null}
+          <span
+            className="rounded-full"
+            style={rivalMeta(meta, duel.opponent)?.rivalry === "nemesis" ? { boxShadow: "0 0 0 3px var(--red), 0 0 16px rgba(255,82,82,0.55)" } : undefined}
+          >
+            <AvatarFace
+              avatarId={botAvatarId(duel.opponent)}
+              ring={rivalMeta(meta, duel.opponent)?.rivalry === "nemesis" ? "#ff5252" : botRingHex(duel.opponent)}
+              size={52}
+            />
+          </span>
+        </span>
+        {isTitleDuel ? (
+          <p className="mx-auto mt-1.5 w-fit max-w-full rounded-full px-3 py-1" style={{ background: "#0a0a10", boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.28)" }}>
+            <span className="font-display block truncate text-[13px] leading-tight font-black whitespace-nowrap">
+              {duel.opponent} · BOT
+            </span>
+            <span className="mono block text-[9px] leading-snug font-bold tracking-wider break-words text-[var(--dim)] uppercase">
+              {duel.title_kind === "defense" ? "Challenger" : "House Champion"}{oppStyle ? ` · ${oppStyle}` : ""}
+            </span>
+          </p>
+        ) : (
+          <p className="font-display mt-1 truncate text-[13px] leading-tight font-black">
+            {duel.opponent}{" "}
+            <span className="mono rounded px-1 py-px align-middle text-[9px] font-black" style={{ background: "var(--violet)", color: "#ffffff" }}>
+              BOT
+            </span>
+          </p>
+        )}
+        <button
+          type="button"
+          disabled={!sprint?.opp}
+          onClick={() => sprint?.opp && setBreakdown({ name: duel.opponent, side: sprint.opp, points: oppPts })}
+          aria-label={sprint?.opp ? `${duel.opponent} ${fmtPoints(oppPts)} points — tap for their badges` : "Rival points pending"}
+          className="score-number font-display block w-full text-[36px] leading-none disabled:opacity-100"
+          style={{ color: "#b79cff" }}
+        >
+          {sealed || open ? "—" : fmtPoints(oppPts)}
+        </button>
+      </div>
+    </div>
+  );
+
+  const potPill = isTitleDuel ? (
+    <span
+      className="mono flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-black tracking-[0.14em] whitespace-nowrap uppercase"
+      style={{ background: "var(--gold)", color: "#171100", boxShadow: "0 3px 0 #9a7200, inset 0 1px 0 rgba(255,255,255,0.5)" }}
+      aria-label={`Title fight, game ${duel.game_number} of 3, free entry, no wager and no pot — the Champion Belt is the prize`}
+    >
+      <Belt3D size={36} />
+      Title fight · Game {duel.game_number} of 3
+    </span>
+  ) : (
+    <span
+      className="mono flex items-center gap-1.5 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-[11px] font-black tracking-wide uppercase"
+      style={{ color: "var(--gold)", boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.55)" }}
+      aria-label={duel.kind === "comeback" ? "Comeback room, free entry, win pays 25 coins" : duel.kind === "gauntlet" ? `Weekend Gauntlet round, 25 coins each, pot ${pot} coins` : `Pot ${pot} coins`}
+    >
+      <Coin size={15} />
+      {duel.kind === "comeback" ? "Comeback · win +25" : duel.kind === "gauntlet" ? `Gauntlet · Pot ${pot}` : `Pot ${pot}`}
+    </span>
+  );
+  const titleFreeLine = isTitleDuel ? (
+    <p className="mono mt-1.5 text-center text-[11px] font-bold" style={{ color: "var(--gold)" }}>
+      Free title fight — no wager, no pot. The belt is the prize.
+      {info.deciderNext && !finished ? " Series tied 1–1: this is the Decider." : ""}
+    </p>
+  ) : null;
+
+  const resultLine = finished ? (
+    duel.status === "void" ? (
+      voidReasonText(duel)
+    ) : duel.winner === "you" ? (
+      `Victory ${fmtPoints(youPts)} – ${fmtPoints(oppPts)} pts — ${duelWinPhrase(duel)}`
+    ) : (
+      `Defeat ${fmtPoints(youPts)} – ${fmtPoints(oppPts)} pts — ${duelLossPhrase(duel)}`
+    )
+  ) : null;
+
+  const resultExtras = finished ? (
+    <>
+      {duel.result_reason === "forfeit_you" ? (
+        <p className="mono mt-1 text-center text-[11px] font-bold text-[var(--red)]">
+          Forfeit — you never tapped
+        </p>
+      ) : duel.result_reason === "forfeit_opponent" ? (
+        <p className="mono mt-1 text-center text-[11px] font-bold" style={{ color: "var(--gold)" }}>
+          {duel.opponent} forfeited — never tapped
+        </p>
+      ) : null}
+      {duel.bank_broken ? (
+        <p className="bank-broken-pop font-display mt-2 flex items-center justify-center gap-2 text-center text-base font-black tracking-wide uppercase" style={{ color: "var(--gold)" }} role="status">
+          <Coin size={20} /> Bank broken — {duel.opponent} rests until tomorrow
+        </p>
+      ) : null}
+      {duel.earned_titles || duel.xp_bonus > 0 ? (
+        <p className="mono mt-1.5 text-center text-[12px] font-black text-[var(--accent)]" role="status">
+          {duel.earned_titles ? `Title earned: ${duel.earned_titles.split(",").map((t) => TITLE_LABELS[t] ?? t).join(", ")}` : ""}
+          {duel.xp_bonus > 0 ? `${duel.earned_titles ? " · " : ""}Nemesis double XP (+${25 + duel.xp_bonus})` : ""}
+        </p>
+      ) : null}
+      {info.decided ? (
+        <p className="font-display mt-1.5 text-center text-sm font-black" style={{ color: info.seriesWinner === "you" ? "var(--gold)" : "#b79cff" }}>
+          {info.seriesWinner === "you" ? "You win the series" : `${duel.opponent} wins the series`} {info.yourWins}–{info.oppWins}
+        </p>
+      ) : null}
+      {sprint && duel.phase !== "legacy" ? <ResultBadges sprint={sprint} oppName={duel.opponent} /> : null}
+      {sprint && duel.phase !== "legacy" ? (
+        <div className="mt-3.5">
+          <TurningPointReplay duel={duel} sprint={sprint} />
+        </div>
+      ) : null}
+      {duel.kind === "gauntlet" ? (
+        <>
+          <button
+            type="button"
+            onClick={onOpenGauntlet}
+            aria-label="Back to the Weekend Gauntlet bracket — the next round, your trophy, or where the run ended"
+            className="btn-lip mt-3.5 w-full"
+          >
+            Back to the bracket
+          </button>
+          <p className="mono mt-2 text-center text-[11px] leading-relaxed text-[var(--dim)]">
+            {duel.status === "void"
+              ? "Gauntlet round voided and refunded — replay it from the bracket before Sunday midnight Detroit."
+              : duel.winner === "you"
+                ? "Gauntlet round won — the next round (or your champion trophy) is in the bracket. Rounds don't run it back; the bracket is the series."
+                : "Gauntlet run ended here — the bracket shows where it ended. One entry per weekend; the next gauntlet opens Friday."}
+          </p>
+        </>
+      ) : isTitleDuel && info.decided ? (
+        <p className="mono mt-3.5 text-center text-[12px] leading-relaxed font-bold" style={{ color: "var(--gold)" }} role="status">
+          {info.seriesWinner === "you"
+            ? duel.title_kind === "defense"
+              ? `Belt defended ${info.yourWins}–${info.oppWins} — the next challenger and due date are on your Battle title path.`
+              : `Belt won ${info.yourWins}–${info.oppWins} — your first defense is dated on the Battle title path.`
+            : duel.title_kind === "defense"
+              ? `Belt lost ${info.yourWins}–${info.oppWins} — earn another shot: 3 straight wins vs 2+ rivals, or #1 Power Ranking.`
+              : `${duel.opponent} (BOT) keeps the belt ${info.oppWins}–${info.yourWins} — earn another shot: 3 straight wins vs 2+ rivals, or #1 Power Ranking.`}
+        </p>
+      ) : (
+        <>
+          <button
+            type="button"
+            disabled={rematchMut.isPending}
+            onClick={() => rematchMut.mutate(duel.id)}
+            aria-label={isTitleDuel ? `Run it back against ${duel.opponent} (BOT) — title fight game ${info.nextGameNumber} of 3, free${info.deciderNext ? ", the gold Decider" : ""}.` : duel.kind === "comeback" ? `Run it back against ${duel.opponent} — free Comeback room${info.deciderNext ? ", the Decider" : ""}.` : `Run it back against ${duel.opponent} — ${duel.wager} coins${info.deciderNext ? ", the Decider" : ""}. Only the new stake is charged.`}
+            className="btn-lip mt-3.5 w-full disabled:opacity-40"
+            style={info.deciderNext ? { background: "var(--gold)", boxShadow: "0 4px 0 #9a7200, inset 0 1px 0 rgba(255,255,255,0.45)" } : undefined}
+          >
+            {rematchMut.isPending
+              ? "Opening the next game…"
+              : isTitleDuel
+                ? info.deciderNext
+                  ? "Run it back · the Decider · free"
+                  : `Run it back · game ${info.nextGameNumber} · free`
+                : duel.kind === "comeback"
+                  ? "Run it back · free"
+                  : `Run it back · ${duel.wager}`}
+          </button>
+          <p className="mono mt-2 text-center text-[11px] leading-relaxed text-[var(--dim)]">
+            {isTitleDuel
+              ? info.deciderNext
+                ? `Title series tied ${info.yourWins}–${info.oppWins} — next game is the gold Decider. Free, secret pick first, belt is the prize.`
+                : `Title series: you ${info.yourWins}, ${duel.opponent} ${info.oppWins} — game ${info.nextGameNumber} is free, secret pick first.`
+              : info.decided
+                ? `Series decided ${info.yourWins}–${info.oppWins} — this opens a fresh best-of-3 vs ${duel.opponent}. Balance ${balance.toLocaleString()} coins${duel.kind === "comeback" ? "; the Comeback room is free." : `; only the new ${duel.wager}-coin stake escrows.`}`
+                : info.deciderNext
+                  ? `Series tied ${info.yourWins}–${info.oppWins} — next game is the gold Decider. Balance ${balance.toLocaleString()} coins${duel.kind === "comeback" ? "; the Comeback room is free." : `; only the new ${duel.wager}-coin stake escrows.`}`
+                  : `Series game ${info.nextGameNumber} vs ${duel.opponent} — same stake, secret pick first. Balance ${balance.toLocaleString()} coins${duel.kind === "comeback" ? "; the Comeback room is free." : `; only the new ${duel.wager}-coin stake escrows.`}`}
+          </p>
+        </>
+      )}
+      <ShareResultButton
+        className="mt-3 w-full"
+        ariaLabel={`Share this result — opens your result card vs ${duel.opponent} (BOT) with a copy-text version. Nothing posts itself.`}
+        onClick={() => setShareOpen(true)}
+      />
+    </>
+  ) : null;
+
+  const chartBlock = !open && !sealed && duel.phase !== "legacy" ? (
+    <div className="mt-3">
+      <SprintLine
+        ticks={sprint?.ticks ?? []}
+        openingPrice={sprint?.opening_price ?? duel.opening_price}
+        livePrice={finished ? null : price}
+        markers={sprint ? sprintMarkers(sprint, duel.opponent) : []}
+        startMs={sprintStartMs}
+        endMs={sprintEndMs}
+        finalStretch={finalMinute || ordersLocked}
+        height={focusDuel ? 150 : 110}
+        yourTrades={sprint?.your_trades ?? []}
+        buyingPower={sprint?.buying_power ?? duel.buying_power}
+      />
+      {isLive && latestOppMove && sprintStartMs != null ? (
+        <p className="mono mt-1.5 text-center text-[11px] leading-relaxed font-bold" style={{ color: "#b79cff" }} role="status">
+          {latestOppMove.kind == null
+            ? `${duel.opponent} moved at ${fmtDuelClock((new Date(latestOppMove.created_at).getTime() - sprintStartMs) / 1000)} — buy or sell reveals in ${Math.max(0, Math.ceil((new Date(latestOppMove.reveal_at).getTime() - effectiveNow) / 1000))}s`
+            : `${duel.opponent} ${latestOppMove.kind === "sell" ? "sold" : "bought"} at ${fmtDuelClock((new Date(latestOppMove.created_at).getTime() - sprintStartMs) / 1000)} (revealed after 20s)`}
+        </p>
+      ) : null}
+      {sprint?.snapshot && (isLive || finished) ? (
+        <div key={`snap-${duel.id}`} className={`${reduced ? "" : "snapshot-flip"} mt-2.5 rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5`}>
+          <p className="mono text-center text-[10px] font-black tracking-[0.16em] uppercase" style={{ color: "var(--gold)" }}>
+            2:30 peek — both bets face-up
+          </p>
+          <div className="mono mt-1.5 grid grid-cols-2 gap-2 text-center text-[13px] font-black">
+            <span style={{ color: "var(--accent)" }}>
+              You {betName(nearestBet(sprint.snapshot.your_exposure_pct))}
+            </span>
+            <span style={{ color: "#b79cff" }}>
+              {duel.opponent} {betName(nearestBet(sprint.snapshot.opp_exposure_pct))}
+            </span>
+          </div>
+        </div>
+      ) : isLive && elapsedSec != null && elapsedSec >= 160 && sprint && !sprint.snapshot ? (
+        <p className="mono mt-2 text-center text-[11px] font-semibold text-[var(--dim)]">
+          2:30 peek missed — no price tick landed near the mark.
+        </p>
+      ) : null}
+    </div>
+  ) : null;
+
+  const sheets = (
+    <>
+      {breakdown ? (
+        <ScoreBreakdownSheet name={breakdown.name} side={breakdown.side} points={breakdown.points} onClose={() => setBreakdown(null)} />
+      ) : null}
+      {helpOpen ? <DuelHelpSheet onClose={() => setHelpOpen(false)} /> : null}
+      {shareOpen && finished ? (
+        <ResultCardSheet
+          card={duelShareCard(duel, identity.name, info)}
+          identity={identity}
+          onClose={() => setShareOpen(false)}
+        />
+      ) : null}
+    </>
+  );
+
+  // ---------- full-screen duel ----------
+  if (focusDuel) {
+    return (
+      <div className="fixed inset-0 z-40 overflow-y-auto bg-[var(--bg)]" role="dialog" aria-label={`Duel vs ${duel.opponent}`}>
+        <div className="fullscreen-host mx-auto flex min-h-full w-full max-w-[430px] flex-col px-4">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onExitDuel}
+              aria-label={finished ? "Done — back to Battle" : "Leave duel — it keeps running and you can re-enter"}
+              className="flex items-center gap-1 rounded-full bg-[var(--surface2)] py-2 pr-3 pl-2 font-display text-[13px] font-black"
+              style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+            >
+              <Icon name="x" size={16} /> {finished ? "Done" : "Leave"}
+            </button>
+            <span className="mx-auto">
+              <SeriesDots duels={duels} duel={duel} />
+            </span>
+            <button
+              type="button"
+              onClick={() => setHelpOpen(true)}
+              aria-label="How duels work"
+              className="grid h-9 w-9 place-items-center rounded-full bg-[var(--surface2)] font-display text-[16px] font-black"
+              style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+            >
+              ?
+            </button>
+          </div>
+          <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+            {isLive ? <span className="live-dot h-2 w-2 rounded-full bg-[var(--accent)]" aria-hidden /> : null}
+            {potPill}
+            {duel.bounty_coins > 0 ? (
+              <span className="mono rounded-full px-2 py-0.5 text-[10px] font-black tracking-wide uppercase" style={{ background: "var(--gold)", color: "#171100" }}>
+                Bounty {duel.bounty_coins} on {duel.bounty_holder === "you" ? "you" : duel.opponent}
+              </span>
+            ) : null}
+            {rivalMeta(meta, duel.opponent)?.rivalry === "nemesis" && !finished ? (
+              <span className="mono rounded-full px-2 py-0.5 text-[10px] font-black tracking-wide uppercase" style={{ background: "rgba(255,82,82,0.16)", color: "var(--red)", boxShadow: "inset 0 0 0 1px var(--red)" }}>
+                Nemesis — win pays double XP
+              </span>
+            ) : null}
+          </div>
+          {deciderFrame ? (
+            <p className="font-display mt-1.5 text-center text-[13px] font-black tracking-[0.22em] uppercase" style={{ color: "var(--gold)" }}>
+              The Decider
+            </p>
+          ) : null}
+          {titleFreeLine}
+
+          {sealed ? (
+            <div className="mt-4">
+              <h2 className="font-display text-center text-[28px] leading-none font-black">Secret pick</h2>
+              <p className="mt-1.5 text-center text-sm font-semibold text-[var(--dim)]">
+                Your rival can't see it. You both get the same price.
+              </p>
+              <p
+                className="score-number font-display mt-3 text-center text-[44px] leading-none"
+                style={{ color: "var(--gold)" }}
+                aria-label={`${sealedSec} seconds to the flip`}
+              >
+                {sealedSec}
+              </p>
+              <div className="mt-3">
+                <SealedCards
+                  myPick={myPick}
+                  oppPick={null}
+                  flipped={false}
+                  openingPrice={null}
+                  opponent={duel.opponent}
+                  youAvatarId={youAvatarId}
+                  youRing={youRing}
+                  youLevel={youLevel}
+                />
+              </div>
+              <p className="font-display mt-5 text-center text-[17px] font-black">How much rides on BTC?</p>
+              <div className="mt-2.5">
+                <ExposureButtons
+                  current={myPick}
+                  showSublabels={false}
+                  disabled={pickMut.isPending || sealedSec <= 0}
+                  groupLabel="Secret pick — how much rides on BTC"
+                  onPick={(pct) => {
+                    setLocalPick({ duelId: duel.id, pct });
+                    pickMut.mutate({ duelId: duel.id, pct });
+                  }}
+                />
+              </div>
+              <p className="mono mt-3 text-center text-[12px] font-bold text-[var(--dim)]">
+                Change until zero. No pick means Out.
+              </p>
+            </div>
+          ) : flipping ? (
+            <div className="mt-4">
+              <h2 className="font-display text-center text-[28px] leading-none font-black">Cards flipped</h2>
+              <p className="mt-1.5 text-center text-sm font-semibold text-[var(--dim)]">
+                Same price for both. Most points wins.
+              </p>
+              <div className="mt-4">
+                <SealedCards
+                  myPick={myPick ?? 0}
+                  oppPick={oppPick ?? 0}
+                  flipped
+                  openingPrice={sprint?.opening_price ?? duel.opening_price}
+                  opponent={duel.opponent}
+                  youAvatarId={youAvatarId}
+                  youRing={youRing}
+                  youLevel={youLevel}
+                />
+              </div>
+              <p className="mono mt-4 text-center text-[12px] font-bold" style={{ color: "var(--gold)" }} role="status">
+                Duel starts in a moment — 3:00 on the clock.
+              </p>
+            </div>
+          ) : open ? (
+            <div className="mt-6">
+              {scoreHeader}
+              <p className="mono mt-3 text-center text-[12px] font-bold text-[var(--dim)]">
+                {duel.opponent} (bot rival) accepts to start the secret pick.
+              </p>
+              <div className="mt-4 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className="btn-lip flex-1"
+                  onClick={() => api.startDuel({ id: duel.id }).then((r) => { setFeedback(r.message); refresh(); })}
+                >
+                  {duel.opponent} (bot) accepts — secret pick
+                </button>
+                <button
+                  type="button"
+                  className={ghostBtn}
+                  onClick={() => api.voidDuel({ id: duel.id }).then((r) => { setFeedback(r.message); refresh(); onExitDuel(); })}
+                >
+                  Cancel room (refund)
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="mt-2">
+              {scoreHeader}
+              <div className="mt-2">
+                <TugBar
+                  youPts={youPts}
+                  oppPts={oppPts}
+                  label={finished ? leadSentence(youPts, oppPts, duel.opponent) : leadSentence(youPts, oppPts, duel.opponent)}
+                />
+              </div>
+              {finished ? (
+                <p
+                  className="font-display mt-2.5 text-center text-[17px] leading-snug font-black"
+                  style={{ color: duel.status === "void" ? "var(--dim)" : duel.winner === "you" ? "var(--gold)" : "var(--red)" }}
+                  role="status"
+                >
+                  {resultLine}
+                </p>
+              ) : null}
+              {chartBlock}
+              {isLive && effPhase === "live" ? (
+                <div className="relative mt-3">
+                  <FlyChip chip={flyChip} />
+                  <p className="text-center font-display text-[16px] font-black" role="status">
+                    {sentence2}
+                  </p>
+                  <p className="font-display mt-3 text-center text-[15px] font-black text-[var(--dim)]">
+                    How much rides on BTC?
+                  </p>
+                  <div className="mt-2">
+                    <ExposureButtons
+                      current={currentBet}
+                      locked={ordersLocked}
+                      disabled={tradeMut.isPending || (msLeft != null && msLeft <= 0)}
+                      groupLabel="How much rides on BTC"
+                      onPick={onBetPick}
+                    />
+                  </div>
+                  {ordersLocked ? (
+                    <p className="mono mt-3 flex items-center justify-center gap-1.5 text-center text-[12px] font-black" style={{ color: "var(--gold)" }} role="status">
+                      <Lock3D size={16} /> Locked. Last 10s averaged.
+                      {tapped === false ? (
+                        <span style={{ color: "var(--red)" }}>You never tapped — that's a forfeit.</span>
+                      ) : null}
+                    </p>
+                  ) : tapped === false ? (
+                    <p className="mono mt-3 text-center text-[12px] font-black" style={{ color: "var(--gold)" }} role="status">
+                      You haven't tapped yet — tap a bet before the lock or you forfeit.
+                    </p>
+                  ) : (
+                    <p className="mono mt-3 text-center text-[11px] font-semibold text-[var(--dim)]">
+                      Most points wins · leaving doesn't forfeit
+                    </p>
+                  )}
+                  {msLeft != null && msLeft <= 0 ? (
+                    <button
+                      type="button"
+                      className={`${primaryBtn} mt-3 w-full`}
+                      disabled={settleMut.isPending}
+                      onClick={() => settleMut.mutate(duel.id)}
+                    >
+                      {settleMut.isPending ? "Settling at the final-10s average…" : "Settle at the bell"}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              {duel.phase === "legacy" && isLive ? (
+                <div className="mt-3">
+                  <p className="mono text-[12px] leading-relaxed text-[var(--dim)]">
+                    This duel opened before sprint duels. It settles on points from
+                    the old record — never trading at all forfeits.
+                  </p>
+                  <button
+                    type="button"
+                    className={`${primaryBtn} mt-2`}
+                    disabled={settleMut.isPending}
+                    onClick={() => settleMut.mutate(duel.id)}
+                  >
+                    Settle this duel
+                  </button>
+                </div>
+              ) : null}
+              {resultExtras}
+              {finished ? (
+                <button type="button" className={`${ghostBtn} mt-3 w-full`} onClick={onExitDuel}>
+                  Done — back to Battle
+                </button>
+              ) : null}
+            </div>
+          )}
+        </div>
+        {sheets}
+      </div>
+    );
+  }
+
+  // ---------- Battle tab (not inside the duel) ----------
+  return (
+    <>
+      {practiceOffer}
+      <section>
+        <SectionTitle right={finished ? "latest result" : "most points wins"}>
+          {finished ? "Result" : "Live room"}
+        </SectionTitle>
+        <div
+          className={`card-lit overflow-hidden rounded-[var(--radius)] bg-[var(--surface)] ${deciderFrame ? "hero-glow-gold" : "hero-glow-teal"}`}
+        >
+          <div className="px-4 pt-3.5 pb-4">
+            <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
+              {isLive ? <span className="live-dot h-2 w-2 rounded-full bg-[var(--accent)]" aria-hidden /> : null}
+              <SeriesDots duels={duels} duel={duel} />
+              {potPill}
+              <button
+                type="button"
+                onClick={() => setHelpOpen(true)}
+                aria-label="How duels work"
+                className="grid h-7 w-7 place-items-center rounded-full bg-[var(--surface2)] font-display text-[14px] font-black"
+                style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+              >
+                ?
+              </button>
+            </div>
+            {deciderFrame ? (
+              <p className="font-display mt-1.5 text-center text-[13px] font-black tracking-[0.22em] uppercase" style={{ color: "var(--gold)" }}>
+                The Decider
+              </p>
+            ) : null}
+            {titleFreeLine}
+            <div className="mt-1">{scoreHeader}</div>
+            <div className="mt-2">
+              <TugBar
+                youPts={sealed || open ? 0 : youPts}
+                oppPts={sealed || open ? 0 : oppPts}
+                label={sealed || open ? undefined : leadSentence(youPts, oppPts, duel.opponent)}
+              />
+            </div>
+            {finished ? (
+              <p
+                className="font-display mt-2.5 text-center text-[16px] leading-snug font-black"
+                style={{ color: duel.status === "void" ? "var(--dim)" : duel.winner === "you" ? "var(--gold)" : "var(--red)" }}
+                role="status"
+              >
+                {resultLine}
+              </p>
+            ) : null}
+            {chartBlock}
+            {isLive ? (
+              <div className="mt-3.5">
+                <button
+                  type="button"
+                  className="btn-lip w-full"
+                  onClick={() => onEnterDuel(duel.id)}
+                  aria-label={`Enter the duel vs ${duel.opponent}`}
+                >
+                  {sealed ? "Enter — make your secret pick" : "Enter the duel"}
+                </button>
+                <p className="mono mt-2 text-center text-[11px] font-semibold text-[var(--dim)]">
+                  The duel keeps running while you're out here. Leaving never forfeits.
+                </p>
+              </div>
+            ) : null}
+            {open ? (
+              <div className="mt-3.5 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className="btn-lip flex-1"
+                  onClick={() => api.startDuel({ id: duel.id }).then((r) => { setFeedback(r.message); refresh(); })}
+                >
+                  {duel.opponent} (bot) accepts — secret pick
+                </button>
+                <button
+                  type="button"
+                  className={ghostBtn}
+                  onClick={() => api.voidDuel({ id: duel.id }).then((r) => { setFeedback(r.message); refresh(); })}
+                >
+                  Cancel room (refund)
+                </button>
+              </div>
+            ) : null}
+            {resultExtras}
+          </div>
+        </div>
+      </section>
+      {sheets}
+    </>
+  );
+}
+
+// ---------- coached first duel (D6) ----------
+// One-time 90-second free practice vs a labeled practice bot with a
+// stated habit, on real Coinbase spot prices. No rating, no
+// forfeit, no coins at stake — so it runs client-side and only the
+// completion state persists server-side (skip/complete end coaching
+// forever). Coach bubbles follow the clock and your taps: one at a
+// time, never over the buttons, gone on the action or after 4s.
+const PRACTICE_BOT = "Practice Bot";
+const PRACTICE_SPRINT_SEC = 90;
+const PRACTICE_PEEK_SEC = 62;
+const PRACTICE_LOCK_SEC = 80;
+
+type PracticeTrade = {
+  id: number;
+  side: "you" | "opponent";
+  kind: "sealed_open" | "buy" | "sell";
+  qty: number;
+  coins: number;
+  price: number;
+  tMs: number;
+  revealMs: number;
+};
+
+function PracticeDuel({
+  youAvatarId,
+  youRing,
+  youLevel,
+  refresh,
+  onClose,
+  onPlayFor50,
+}: {
+  youAvatarId: string;
+  youRing: string;
+  youLevel: number | null;
+  refresh: () => void;
+  onClose: () => void;
+  onPlayFor50: () => void;
+}) {
+  const reduced = usePrefersReducedMotion();
+  const [phase, setPhase] = useState<"intro" | "pick" | "countdown" | "flip" | "live" | "done">("intro");
+  const [myPick, setMyPick] = useState<number | null>(null);
+  // Countdown/flip deadlines as timestamps: the clock derives from
+  // practiceNow() on every render (price polls re-render each second),
+  // so a backgrounded tab or throttled timers can never strand the
+  // pick phase — the flip lands on the first render past zero.
+  const [countdownEndsAt, setCountdownEndsAt] = useState<number | null>(null);
+  const [flipEndsAt, setFlipEndsAt] = useState<number | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [coach, setCoach] = useState<string | null>(null);
+  const [flyChip, setFlyChip] = useState<{ text: string; key: number } | null>(null);
+  const [ticks, setTicks] = useState<Array<{ tMs: number; price: number }>>([]);
+  const [trades, setTrades] = useState<PracticeTrade[]>([]);
+  const [snapshot, setSnapshot] = useState<{ yourPct: number; oppPct: number } | null>(null);
+  const [result, setResult] = useState<{
+    yourPoints: number;
+    oppPoints: number;
+    settlePrice: number;
+    tickCount: number;
+    reason: string;
+  } | null>(null);
+  const [version, setVersion] = useState(0);
+
+  const spotQ = useQuery({
+    queryKey: ["practice-spot"],
+    queryFn: () => api.getBtcSpot({}),
+    refetchInterval: 1000,
+    staleTime: 0,
+  });
+  const price = spotQ.data?.ok ? spotQ.data.price : null;
+  const priceRef = useRef<number | null>(null);
+  priceRef.current = price;
+  // Practice clock anchored to server time (each spot poll carries
+  // server_now): immune to device-clock skew and throttled timers.
+  // practiceNow() = local clock + the latest server offset; every
+  // poll (1s) and every tap re-anchors it.
+  const serverOffsetRef = useRef(0);
+  if (spotQ.data?.server_now) {
+    const serverMs = Date.parse(spotQ.data.server_now);
+    if (Number.isFinite(serverMs)) {
+      serverOffsetRef.current = serverMs - Date.now();
+    }
+  }
+  const practiceNow = () => Date.now() + serverOffsetRef.current;
+
+  // Portfolios live in a ref (the clock loop mutates them); version
+  // bumps re-render. Identical 1,000 buying power, like a real duel.
+  const book = useRef({
+    yourCash: 1000,
+    yourBtc: 0,
+    oppCash: 1000,
+    oppBtc: 0,
+    openingPrice: null as number | null,
+    liveStartMs: 0,
+    botMovesDone: 0,
+    completed: false,
+  });
+  const coachTimer = useRef<number | null>(null);
+  const chipTimer = useRef<number | null>(null);
+  const flags = useRef({ line: false, tap: false, bar: false, bot: false, peek: false, lock: false, tapped: false });
+  const now = useNowTick(phase === "live" || phase === "countdown" || phase === "flip", 200);
+
+  const showCoach = useCallback((text: string | null) => {
+    if (coachTimer.current) window.clearTimeout(coachTimer.current);
+    setCoach(text);
+    if (text) {
+      coachTimer.current = window.setTimeout(() => setCoach(null), 4000);
+    }
+  }, []);
+  useEffect(
+    () => () => {
+      if (coachTimer.current) window.clearTimeout(coachTimer.current);
+      if (chipTimer.current) window.clearTimeout(chipTimer.current);
+    },
+    [],
+  );
+  const showChip = (text: string) => {
+    if (chipTimer.current) window.clearTimeout(chipTimer.current);
+    setFlyChip({ text, key: practiceNow() });
+    chipTimer.current = window.setTimeout(() => setFlyChip(null), 420);
+  };
+
+  const applyBet = useCallback(
+    (side: "you" | "opponent", pct: number, atPrice: number, kind: PracticeTrade["kind"]) => {
+      const b = book.current;
+      const cash = side === "you" ? b.yourCash : b.oppCash;
+      const btc = side === "you" ? b.yourBtc : b.oppBtc;
+      const targetValue = (pct / 100) * 1000;
+      const currentValue = btc * atPrice;
+      let coins = 0;
+      let qty = 0;
+      let tradeKind = kind;
+      if (targetValue > currentValue + 0.01) {
+        coins = Math.min(targetValue - currentValue, cash);
+        if (coins <= 0.01) return 0;
+        qty = coins / atPrice;
+        if (kind !== "sealed_open") tradeKind = "buy";
+        if (side === "you") { b.yourCash = cash - coins; b.yourBtc = btc + qty; }
+        else { b.oppCash = cash - coins; b.oppBtc = btc + qty; }
+      } else if (currentValue > targetValue + 0.01) {
+        coins = Math.min(currentValue - targetValue, currentValue);
+        qty = coins / atPrice;
+        if (kind !== "sealed_open") tradeKind = "sell";
+        if (side === "you") { b.yourCash = cash + coins; b.yourBtc = Math.max(0, btc - qty); }
+        else { b.oppCash = cash + coins; b.oppBtc = Math.max(0, btc - qty); }
+      } else {
+        return 0;
+      }
+      const tMs = practiceNow();
+      setTrades((prev) => [
+        ...prev,
+        {
+          id: prev.length + 1,
+          side,
+          kind: tradeKind,
+          qty,
+          coins,
+          price: atPrice,
+          tMs,
+          revealMs: tMs + 20_000,
+        },
+      ]);
+      setVersion((v) => v + 1);
+      return coins;
+    },
+    [],
+  );
+
+  // Sample real spot ticks while the sprint runs (the line + the
+  // final-10s average are built from these, nothing invented).
+  useEffect(() => {
+    if (phase !== "live" || price == null) return;
+    setTicks((prev) => {
+      const lastTick = prev[prev.length - 1];
+      if (lastTick && practiceNow() - lastTick.tMs < 800) return prev;
+      return [...prev, { tMs: practiceNow(), price }];
+    });
+  }, [phase, price, now]);
+
+  const elapsed = phase === "live" || phase === "done"
+    ? Math.max(0, (practiceNow() - book.current.liveStartMs) / 1000)
+    : 0;
+  void now;
+  const locked = phase === "live" && elapsed >= PRACTICE_LOCK_SEC;
+  const finalMinute = phase === "live" && elapsed >= PRACTICE_SPRINT_SEC - 60 && elapsed < PRACTICE_SPRINT_SEC;
+
+  // Clock-driven coach + bot + peek/lock/bell.
+  useEffect(() => {
+    if (phase !== "live") return;
+    const b = book.current;
+    const p = priceRef.current;
+    // Bot habit, stated up front: starts ½ in; adds if BTC rises,
+    // trims if it falls. Moves at 12s and 38s.
+    const botMoveAt = [12, 38];
+    while (b.botMovesDone < botMoveAt.length && elapsed >= (botMoveAt[b.botMovesDone] ?? 0)) {
+      if (p != null && b.openingPrice) {
+        const up = p >= b.openingPrice;
+        const target = b.botMovesDone === 0 ? (up ? 100 : 25) : up ? 100 : 0;
+        const before = (b.oppBtc * p) / 10;
+        if (Math.abs(target - before) >= 12.5) applyBet("opponent", target, p, "buy");
+        if (!flags.current.bot) {
+          flags.current.bot = true;
+          showCoach("Rival moved. You'll see how soon.");
+        }
+      }
+      b.botMovesDone += 1;
+    }
+    if (!flags.current.line && elapsed >= 0.4) {
+      flags.current.line = true;
+      const bet = p != null ? nearestBet((b.yourBtc * p) / 10) : 0;
+      showCoach(bet === 0 ? "Grey means you're out." : "Thick lime means you're in.");
+    } else if (!flags.current.tap && elapsed >= 5) {
+      flags.current.tap = true;
+      showCoach("Tap to change your bet.");
+    } else if (!flags.current.bar && elapsed >= 10) {
+      flags.current.bar = true;
+      showCoach("This shows who's ahead.");
+    }
+    if (!flags.current.peek && elapsed >= PRACTICE_PEEK_SEC) {
+      flags.current.peek = true;
+      if (p != null) {
+        setSnapshot({
+          yourPct: clamp((b.yourBtc * p) / 10, 0, 100),
+          oppPct: clamp((b.oppBtc * p) / 10, 0, 100),
+        });
+      }
+      showCoach("Now you see both bets.");
+    }
+    if (!flags.current.lock && elapsed >= PRACTICE_LOCK_SEC) {
+      flags.current.lock = true;
+      showCoach("Locked. The last 10 seconds are averaged.");
+    }
+    if (elapsed >= PRACTICE_SPRINT_SEC && !b.completed) {
+      const windowTicks = ticks.filter(
+        (t) => t.tMs >= b.liveStartMs + PRACTICE_LOCK_SEC * 1000,
+      );
+      // Never settle on a guess: wait for real closing ticks.
+      if (windowTicks.length < 4 && elapsed < PRACTICE_SPRINT_SEC + 15) return;
+      b.completed = true;
+      const settlePrice =
+        windowTicks.length > 0
+          ? windowTicks.reduce((sum, t) => sum + t.price, 0) / windowTicks.length
+          : (p ?? b.openingPrice ?? 0);
+      const yourEquity = b.yourCash + b.yourBtc * settlePrice;
+      const oppEquity = b.oppCash + b.oppBtc * settlePrice;
+      const yourPoints = ((yourEquity - 1000) / 1000) * 10000;
+      const oppPoints = ((oppEquity - 1000) / 1000) * 10000;
+      const open = b.openingPrice ?? settlePrice;
+      const movePct = open > 0 ? ((settlePrice - open) / open) * 100 : 0;
+      const avgPct = (side: "you" | "opponent") => {
+        if (ticks.length === 0) return 0;
+        const qtyAt = (tMs: number) =>
+          trades
+            .filter((t) => t.side === side && t.tMs <= tMs)
+            .reduce((sum, t) => sum + (t.kind === "sell" ? -t.qty : t.qty), 0);
+        return (
+          ticks.reduce((sum, t) => sum + clamp((Math.max(0, qtyAt(t.tMs)) * t.price) / 10, 0, 100), 0) /
+          ticks.length
+        );
+      };
+      const reason = `BTC ${movePct >= 0 ? "rose" : "fell"} ${Math.abs(movePct).toFixed(3)}% while you averaged ${Math.round(avgPct("you"))}% in and ${PRACTICE_BOT} averaged ${Math.round(avgPct("opponent"))}% in.`;
+      setResult({ yourPoints, oppPoints, settlePrice, tickCount: windowTicks.length, reason });
+      setPhase("done");
+      showCoach(null);
+      void api.completeCoachDuel({}).then(() => refresh());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, elapsed]);
+
+  // Pick phase waits for the first tap, then 3-2-1. Advance checks
+  // run on every render past the deadline (price polls + clock tick
+  // re-render constantly); no live price = hold at zero, never fill
+  // on air.
+  const countdown =
+    countdownEndsAt != null
+      ? Math.max(0, Math.min(3, Math.ceil((countdownEndsAt - practiceNow()) / 1000)))
+      : 3;
+  useEffect(() => {
+    if (phase === "countdown" && countdownEndsAt != null && practiceNow() >= countdownEndsAt) {
+      const p = priceRef.current;
+      if (p == null) return;
+      const b = book.current;
+      b.openingPrice = p;
+      applyBet("you", myPick ?? 0, p, "sealed_open");
+      applyBet("opponent", 50, p, "sealed_open");
+      setTicks([{ tMs: practiceNow(), price: p }]);
+      setFlipEndsAt(practiceNow() + (reduced ? 400 : 2000));
+      setPhase("flip");
+      showCoach("Same price for both.");
+    } else if (phase === "flip" && flipEndsAt != null && practiceNow() >= flipEndsAt) {
+      book.current.liveStartMs = flipEndsAt;
+      setPhase("live");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, now, price, countdownEndsAt, flipEndsAt, myPick, spotQ.dataUpdatedAt]);
+
+  const b = book.current;
+  void version;
+  const markPrice = result?.settlePrice ?? price ?? b.openingPrice;
+  const yourEquity = markPrice != null ? b.yourCash + b.yourBtc * markPrice : 1000;
+  const oppEquity = markPrice != null ? b.oppCash + b.oppBtc * markPrice : 1000;
+  const youPts = ((yourEquity - 1000) / 1000) * 10000;
+  const oppPts = ((oppEquity - 1000) / 1000) * 10000;
+  const exposure = markPrice != null ? (b.yourBtc * markPrice) / 10 : (myPick ?? 0);
+  const currentBet = nearestBet(exposure);
+  const msLeft = Math.max(0, (PRACTICE_SPRINT_SEC - elapsed) * 1000);
+  const clockLabel =
+    phase === "done" ? "FINAL" : phase === "live" ? fmtClock(msLeft) : phase === "flip" ? "1:30" : "—";
+  const youLead = youPts > oppPts + 0.05;
+  const oppLead = oppPts > youPts + 0.05;
+
+  const sprintTicks = ticks.map((t) => ({
+    t: new Date(t.tMs).toISOString(),
+    price: t.price,
+    your_equity: 1000,
+    opp_equity: 1000,
+  }));
+  const markers: SprintMarker[] = trades.map((t) => ({
+    id: `practice-${t.id}`,
+    tMs: t.tMs,
+    price: t.price,
+    side: t.side,
+    shape:
+      t.side === "opponent" && phase !== "done" && practiceNow() < t.revealMs && t.kind !== "sealed_open"
+        ? "unknown"
+        : t.kind === "sell"
+          ? "sell"
+          : "buy",
+    label:
+      t.side === "you"
+        ? `You ${t.kind === "sealed_open" ? `opened ${betName(nearestBet(t.coins / 10))}` : t.kind === "sell" ? "sold" : "bought"} at BTC $${fmtPrice(t.price)}`
+        : t.kind === "sealed_open"
+          ? `${PRACTICE_BOT} opened ${betName(nearestBet(t.coins / 10))} at BTC $${fmtPrice(t.price)}`
+          : practiceNow() < t.revealMs && phase !== "done"
+            ? `${PRACTICE_BOT} moved — buy or sell reveals 20 seconds after the move`
+            : `${PRACTICE_BOT} ${t.kind === "sell" ? "sold" : "bought"} at BTC $${fmtPrice(t.price)}`,
+  }));
+  const latestOppMove = [...trades].reverse().find((t) => t.side === "opponent" && t.kind !== "sealed_open");
+
+  const onLivePick = (pct: BetPct) => {
+    void spotQ.refetch();
+    if (pct === currentBet) {
+      showChip(`Already ${betName(pct)}`);
+      return;
+    }
+    if (price == null) return;
+    showChip(`${pct > currentBet ? "Bought" : "Sold"} ${betDeltaName(pct - currentBet)}, now ${betName(pct)}`);
+    applyBet("you", pct, price, "buy");
+    if (!flags.current.tapped) {
+      flags.current.tapped = true;
+      if (coach === "Tap to change your bet.") showCoach(null);
+    }
+  };
+
+  const scoreHeader = (
+    <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-2">
+      <div className="min-w-0 text-center">
+        <span className="relative inline-flex justify-center pt-3">
+          {youLead && phase !== "pick" && phase !== "countdown" ? (
+            <span className="absolute top-0 left-1/2 -translate-x-1/2" aria-label="Leading">
+              <CrownMark />
+            </span>
+          ) : null}
+          <AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={52} level={youLevel} />
+        </span>
+        <p className="font-display mt-1 text-[13px] leading-tight font-black">You</p>
+        <p className="score-number font-display text-[36px] leading-none" style={{ color: "var(--accent)" }}>
+          {phase === "pick" || phase === "countdown" || phase === "intro" ? "—" : fmtPoints(youPts)}
+        </p>
+      </div>
+      <div className="pt-7 text-center">
+        <p
+          className="score-number font-display text-[28px] leading-none"
+          style={{ color: finalMinute ? "var(--gold)" : "var(--text)" }}
+          aria-label={phase === "done" ? "Final" : `${clockLabel} left`}
+        >
+          {clockLabel}
+        </p>
+        <p className="mono mt-1 text-[10px] font-black tracking-[0.14em] uppercase" style={{ color: finalMinute ? "var(--gold)" : "var(--dim)" }}>
+          {phase === "done" ? "bell" : finalMinute ? "Final minute" : "left"}
+        </p>
+      </div>
+      <div className="min-w-0 text-center">
+        <span className="relative inline-flex justify-center pt-3">
+          {oppLead && phase !== "pick" && phase !== "countdown" ? (
+            <span className="absolute top-0 left-1/2 -translate-x-1/2" aria-label="Leading">
+              <CrownMark />
+            </span>
+          ) : null}
+          <AvatarFace avatarId={botAvatarId(PRACTICE_BOT)} ring={botRingHex(PRACTICE_BOT)} size={52} />
+        </span>
+        <p className="font-display mt-1 truncate text-[13px] leading-tight font-black">
+          {PRACTICE_BOT}{" "}
+          <span className="mono rounded px-1 py-px align-middle text-[9px] font-black" style={{ background: "var(--violet)", color: "#ffffff" }}>
+            BOT
+          </span>
+        </p>
+        <p className="score-number font-display text-[36px] leading-none" style={{ color: "#b79cff" }}>
+          {phase === "pick" || phase === "countdown" || phase === "intro" ? "—" : fmtPoints(oppPts)}
+        </p>
+      </div>
+    </div>
+  );
 
   return (
-    <section>
-      <SectionTitle right="refreshes every 15s">Live room</SectionTitle>
-      {!featured ? (
-        <div className={`${cardCls} flex items-center gap-3 px-4 py-3.5`}>
-          <Icon name="swords" size={20} className="shrink-0 text-[var(--dim)]" />
-          <p className="text-sm text-[var(--dim)]">
-            <span className="font-display font-bold text-[var(--text)]">No duel live.</span>{" "}
-            Pick a room below — when a duel is open or live, it takes over this spot.
-          </p>
+    <div className="fixed inset-0 z-40 overflow-y-auto bg-[var(--bg)]" role="dialog" aria-label="Coached practice duel">
+      <div className="fullscreen-host mx-auto flex min-h-full w-full max-w-[430px] flex-col px-4">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={phase === "done" ? "Done — back to Battle" : "Leave practice — coaching stays available"}
+            className="flex items-center gap-1 rounded-full bg-[var(--surface2)] py-2 pr-3 pl-2 font-display text-[13px] font-black"
+            style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+          >
+            <Icon name="x" size={16} /> {phase === "done" ? "Done" : "Leave"}
+          </button>
+          <span
+            className="mono mx-auto rounded-full px-2.5 py-1 text-[11px] font-black tracking-wide uppercase"
+            style={{ background: "rgba(255,201,60,0.16)", color: "var(--gold)", boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.55)" }}
+          >
+            Practice · free · no rating
+          </span>
+          <button
+            type="button"
+            onClick={() => setHelpOpen(true)}
+            aria-label="How duels work"
+            className="grid h-9 w-9 place-items-center rounded-full bg-[var(--surface2)] font-display text-[16px] font-black"
+            style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+          >
+            ?
+          </button>
         </div>
-      ) : (
-        <div className="glow-teal overflow-hidden rounded-[var(--radius)] bg-[var(--surface)]">
-          <div className="relative px-4 pt-4 pb-3">
-            <div className="flex items-center justify-center gap-2">
-              {isLive ? <span className="live-dot h-2 w-2 rounded-full bg-[var(--accent)]" aria-hidden /> : null}
-              <p className="mono text-[11px] font-bold tracking-[0.2em] uppercase" style={{ color: isLive ? "var(--accent)" : "var(--dim)" }}>
-                {featured.status === "active" ? "Live duel" : featured.status === "open" ? "Room open — waiting on accept" : featured.status}
+
+        {phase === "intro" ? (
+          <div className="mt-8">
+            <CoachBubble text="First duel. Free. Most points wins." />
+            <div className="purple-card mt-2 rounded-[var(--radius)] p-5 text-center">
+              <div className="flex items-center justify-center gap-4">
+                <AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={64} level={youLevel} />
+                <span className="font-display text-2xl font-black">VS</span>
+                <AvatarFace avatarId={botAvatarId(PRACTICE_BOT)} ring={botRingHex(PRACTICE_BOT)} size={64} />
+              </div>
+              <p className="font-display mt-3 text-lg font-black">
+                You vs {PRACTICE_BOT}{" "}
+                <span className="mono rounded px-1 py-px align-middle text-[9px] font-black" style={{ background: "var(--violet)", color: "#ffffff" }}>
+                  BOT
+                </span>
               </p>
-              <span className="mono rounded-full bg-[var(--surface2)] px-2 py-0.5 text-[10px] font-bold tracking-wide text-[var(--dim)] uppercase">
-                BTC/USD · {featured.duration_label}
-              </span>
-            </div>
-            <div key={featured.id} className="mt-3 grid grid-cols-[1fr_auto_1fr] items-center gap-2 sm:gap-4">
-              <div className="vs-you min-w-0 text-center">
-                <span className="flex justify-center"><AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={56} level={youLevel} /></span>
-                <p className="font-display mt-1 break-words font-black">YOU</p>
-                <p className="mono text-xs text-[var(--dim)]">{trades} trades · {retPct >= 0 ? "+" : ""}{retPct.toFixed(1)}% P/L</p>
-                <p className="mono font-display mt-1 text-4xl font-black text-[var(--accent)]"><ScoreCountUp value={featured.your_score != null ? featured.your_score : preview.total} /></p>
-                <p className="mono text-[11px] text-[var(--dim)]">{featured.your_score != null ? "final score" : "live projected score"}</p>
-              </div>
-              <div className="vs-pop text-center">
-                <p className="font-display text-3xl font-black sm:text-4xl">VS</p>
-              </div>
-              <div className="vs-opp min-w-0 text-center">
-                <span className="flex justify-center"><AvatarFace avatarId={botAvatarId(featured.opponent)} ring={botRingHex(featured.opponent)} size={56} /></span>
-                <p className="font-display mt-1 break-words font-black">{featured.opponent.toUpperCase()}</p>
-                <p className="mono text-xs text-[var(--dim)]">bot rival</p>
-                <p className="mono font-display mt-1 text-4xl font-black" style={{ color: "var(--red)" }}>{featured.opp_score != null ? <ScoreCountUp value={featured.opp_score} /> : "?"}</p>
-                <p className="mono text-[11px] text-[var(--dim)]">{featured.opp_score != null ? "final score" : "revealed at the finish"}</p>
-              </div>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+                Its habit: starts ½ in, adds if BTC rises, trims if it falls.
+                90 seconds on real BTC prices. No coins at stake, no rating,
+                no forfeit — just learn the buttons.
+              </p>
+              <p className="mono mt-3 text-[12px] font-bold" style={{ color: price != null ? "var(--accent)" : "var(--gold)" }} role="status">
+                {price != null ? `BTC $${fmtPrice(price)} live from Coinbase` : "Waiting for the live BTC price…"}
+              </p>
+              <button
+                type="button"
+                className="btn-lip mt-4 w-full"
+                disabled={price == null}
+                onClick={() => {
+                  setPhase("pick");
+                  showCoach("Pick in secret. Try ½ in.");
+                }}
+              >
+                Start practice duel
+              </button>
             </div>
           </div>
-          <div className="grid grid-cols-3 gap-px border-t border-[var(--border)] bg-[var(--border)] text-center">
-            <div className="bg-[var(--surface)] px-2 py-2.5">
-              <p className="text-[10px] font-semibold tracking-wide text-[var(--dim)] uppercase">Your escrow</p>
-              <p className="mono mt-0.5 text-sm font-bold">{featured.wager} coins</p>
+        ) : phase === "pick" || phase === "countdown" ? (
+          <div className="mt-4">
+            <h2 className="font-display text-center text-[28px] leading-none font-black">Secret pick</h2>
+            <p className="mt-1.5 text-center text-sm font-semibold text-[var(--dim)]">
+              Your rival can't see it. You both get the same price.
+            </p>
+            <p
+              className="score-number font-display mt-3 text-center text-[44px] leading-none"
+              style={{ color: "var(--gold)" }}
+              aria-label={phase === "countdown" ? `${countdown} seconds to the flip` : "Waiting for your first tap"}
+            >
+              {phase === "countdown" ? countdown : "·"}
+            </p>
+            <div className="mt-3">
+              <SealedCards
+                myPick={myPick}
+                oppPick={null}
+                flipped={false}
+                openingPrice={null}
+                opponent={PRACTICE_BOT}
+                youAvatarId={youAvatarId}
+                youRing={youRing}
+                youLevel={youLevel}
+              />
             </div>
-            <div className="bg-[var(--surface)] px-2 py-2.5">
-              <p className="text-[10px] font-semibold tracking-wide text-[var(--dim)] uppercase">Pot</p>
-              <p className="mono mt-0.5 text-sm font-bold text-[var(--accent)]">
-                {featured.wager + featured.opponent_escrow} coins
-              </p>
+            <CoachBubble text={coach} />
+            <p className="font-display text-center text-[17px] font-black">How much rides on BTC?</p>
+            <div className="mt-2.5">
+              <ExposureButtons
+                current={myPick}
+                showSublabels={false}
+                ringPct={phase === "pick" ? 50 : null}
+                groupLabel="Secret pick — how much rides on BTC"
+                onPick={(pct) => {
+                  void spotQ.refetch();
+                  setMyPick(pct);
+                  if (phase === "pick") {
+                    showCoach(null);
+                    setCountdownEndsAt(practiceNow() + 3000);
+                    setPhase("countdown");
+                  }
+                }}
+              />
             </div>
-            <div className="bg-[var(--surface)] px-2 py-2.5">
-              <p className="text-[10px] font-semibold tracking-wide text-[var(--dim)] uppercase">{featured.opponent} (bot) escrow</p>
-              <p className="mono mt-0.5 text-sm font-bold">
-                {featured.opponent_escrow > 0 ? `${featured.opponent_escrow} coins` : "pending"}
-              </p>
-            </div>
+            <p className="mono mt-3 text-center text-[12px] font-bold text-[var(--dim)]">
+              {phase === "pick" ? "Tap a bet to start the 3-2-1. No pick means Out." : "Change until zero. No pick means Out."}
+            </p>
           </div>
-          <div className="border-t border-[var(--border)] px-4 py-3 sm:px-5">
-            <p className="mb-1 text-xs font-semibold tracking-wide text-[var(--dim)] uppercase">Your score build-up — the five league components</p>
-            <div className="space-y-1.5">
-              {preview.parts.map((p) => (
-                <div key={p.key} className="flex items-center gap-2">
-                  <span className="mono w-4 text-xs font-bold">{p.key}</span>
-                  <span className="w-24 shrink-0 break-words text-[11px] text-[var(--dim)]">{p.label}</span>
-                  <div className="h-2.5 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface2)]">
-                    <div className="bar-anim h-full bg-[var(--accent)]" style={{ width: `${clamp(p.raw, 0, 100)}%` }} />
-                  </div>
-                  <span className="mono w-10 text-right text-xs">{p.raw.toFixed(0)}</span>
-                </div>
-              ))}
+        ) : phase === "flip" ? (
+          <div className="mt-4">
+            <h2 className="font-display text-center text-[28px] leading-none font-black">Cards flipped</h2>
+            <p className="mt-1.5 text-center text-sm font-semibold text-[var(--dim)]">
+              Same price for both. Most points wins.
+            </p>
+            <div className="mt-4">
+              <SealedCards
+                myPick={myPick ?? 0}
+                oppPick={50}
+                flipped
+                openingPrice={b.openingPrice}
+                opponent={PRACTICE_BOT}
+                youAvatarId={youAvatarId}
+                youRing={youRing}
+                youLevel={youLevel}
+              />
             </div>
-            {featured.status === "open" ? (
-              <p className="mono mt-3 text-xs text-[var(--dim)]">Your {featured.wager} coins are escrowed. When {featured.opponent} (bot rival) accepts, it matches {featured.wager} coins on the game side — never from your wallet — and the battle goes live.</p>
+            <CoachBubble text={coach} />
+          </div>
+        ) : (
+          <div className="mt-2">
+            {scoreHeader}
+            <div className="mt-2">
+              <TugBar youPts={youPts} oppPts={oppPts} label={leadSentence(youPts, oppPts, PRACTICE_BOT)} />
+            </div>
+            {phase === "done" && result ? (
+              <div className="mt-3 text-center" role="status">
+                <p
+                  className="font-display text-[22px] leading-tight font-black"
+                  style={{ color: result.yourPoints >= result.oppPoints ? "var(--gold)" : "var(--red)" }}
+                >
+                  {result.yourPoints > result.oppPoints + 0.05
+                    ? `You win ${fmtPoints(result.yourPoints)} – ${fmtPoints(result.oppPoints)} pts`
+                    : result.oppPoints > result.yourPoints + 0.05
+                      ? `${PRACTICE_BOT} wins ${fmtPoints(result.yourPoints)} – ${fmtPoints(result.oppPoints)} pts`
+                      : `Dead even ${fmtPoints(result.yourPoints)} – ${fmtPoints(result.oppPoints)} pts`}
+                </p>
+                <p className="mx-auto mt-1.5 max-w-[340px] text-sm leading-relaxed font-semibold text-[var(--dim)]">
+                  {result.reason} Settled at BTC ${fmtPrice(result.settlePrice)} — average of{" "}
+                  {result.tickCount} ticks over the last 10 seconds. Practice stakes
+                  nothing, so no coins or rating moved.
+                </p>
+              </div>
             ) : null}
-            {featured.status === "open" || featured.status === "active" ? (
-              <div className="mt-3 flex flex-wrap gap-2">
-                {featured.status === "open" ? (
-                  <button type="button" className={primaryBtn} onClick={() => api.startDuel({ id: featured.id }).then((r) => { setFeedback(r.message); refresh(); })}>{featured.opponent} (bot) accepts &amp; matches escrow</button>
-                ) : null}
-                <button type="button" className={`${primaryBtn} inline-flex items-center gap-1.5`} onClick={() => api.autoCompleteDuel({ id: featured.id }).then((r) => { if (r.ok) showToast(r.message); else setFeedback(r.message); refresh(); })}><Icon name="bolt" size={15} strokeWidth={2} /> Auto-score &amp; finish</button>
-                <button type="button" className={ghostBtn} onClick={() => api.voidDuel({ id: featured.id }).then((r) => { setFeedback(r.message); refresh(); })}>Void (refund)</button>
+            <div className="mt-3">
+              <SprintLine
+                ticks={sprintTicks}
+                openingPrice={b.openingPrice}
+                livePrice={phase === "done" ? null : price}
+                markers={markers}
+                startMs={b.liveStartMs || null}
+                endMs={b.liveStartMs ? b.liveStartMs + PRACTICE_SPRINT_SEC * 1000 : null}
+                finalStretch={finalMinute || locked}
+                height={140}
+                yourTrades={trades
+                  .filter((t) => t.side === "you")
+                  .map((t) => ({ kind: t.kind, qty: t.qty, created_at: new Date(t.tMs).toISOString() }))}
+                buyingPower={1000}
+              />
+              {phase === "live" && latestOppMove ? (
+                <p className="mono mt-1.5 text-center text-[11px] font-bold" style={{ color: "#b79cff" }} role="status">
+                  {practiceNow() < latestOppMove.revealMs
+                    ? `${PRACTICE_BOT} moved — buy or sell reveals in ${Math.max(0, Math.ceil((latestOppMove.revealMs - practiceNow()) / 1000))}s`
+                    : `${PRACTICE_BOT} ${latestOppMove.kind === "sell" ? "sold" : "bought"} (revealed after 20s)`}
+                </p>
+              ) : null}
+              {snapshot ? (
+                <div className={`${reduced ? "" : "snapshot-flip"} mt-2.5 rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5`}>
+                  <p className="mono text-center text-[10px] font-black tracking-[0.16em] uppercase" style={{ color: "var(--gold)" }}>
+                    Peek — both bets face-up
+                  </p>
+                  <div className="mono mt-1.5 grid grid-cols-2 gap-2 text-center text-[13px] font-black">
+                    <span style={{ color: "var(--accent)" }}>You {betName(nearestBet(snapshot.yourPct))}</span>
+                    <span style={{ color: "#b79cff" }}>
+                      {PRACTICE_BOT} {betName(nearestBet(snapshot.oppPct))}
+                    </span>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+            {phase === "live" ? (
+              <div className="relative mt-1">
+                <FlyChip chip={flyChip} />
+                <CoachBubble text={coach} />
+                <p className="text-center font-display text-[16px] font-black" role="status">
+                  {snapshot
+                    ? comparativeSentence(currentBet, snapshot.oppPct)
+                    : exposureSentence(currentBet)}
+                </p>
+                <p className="font-display mt-3 text-center text-[15px] font-black text-[var(--dim)]">
+                  How much rides on BTC?
+                </p>
+                <div className="mt-2">
+                  <ExposureButtons
+                    current={currentBet}
+                    locked={locked}
+                    ringPct={coach === "Tap to change your bet." ? (currentBet === 100 ? 50 : 100) : null}
+                    groupLabel="How much rides on BTC"
+                    onPick={onLivePick}
+                  />
+                </div>
+                {locked ? (
+                  <p className="mono mt-3 flex items-center justify-center gap-1.5 text-center text-[12px] font-black" style={{ color: "var(--gold)" }} role="status">
+                    <Lock3D size={16} /> Locked. Last 10s averaged.
+                  </p>
+                ) : (
+                  <p className="mono mt-3 text-center text-[11px] font-semibold text-[var(--dim)]">
+                    Most points wins · practice never forfeits
+                  </p>
+                )}
               </div>
-            ) : featured.status === "completed" ? (
-              <p className="mono mt-3 text-sm font-semibold" style={{ color: featured.winner === "you" ? "var(--gold)" : "var(--red)" }}>
-                {featured.winner === "you" ? `Victory — you took the ${featured.wager * 2}-coin pot.` : `Defeat — ${featured.opponent} took the pot. Rematch from the rooms below.`}
-              </p>
             ) : (
-              <p className="mono mt-3 text-sm text-[var(--dim)]">This duel was voided and the wager refunded.</p>
+              <div className="mt-4">
+                <button type="button" className="btn-lip w-full" onClick={onPlayFor50}>
+                  Play for 50 coins
+                </button>
+                <button type="button" className={`${ghostBtn} mt-2.5 w-full`} onClick={onClose}>
+                  Done — back to Battle
+                </button>
+              </div>
             )}
           </div>
-        </div>
-      )}
-    </section>
+        )}
+      </div>
+      {helpOpen ? <DuelHelpSheet onClose={() => setHelpOpen(false)} /> : null}
+    </div>
   );
 }
 
@@ -6267,7 +16171,7 @@ function GameCharts({ positions, txns, wins, losses }: {
               </div>
             </>
           )}
-          <p className="font-display mt-4 flex items-center gap-2 font-bold"><Icon name="trophy" size={17} className="text-[var(--gold)]" /> Duel record</p>
+          <p className="font-display mt-4 flex items-center gap-2 font-bold"><Trophy3D size={22} /> Duel record</p>
           {totalDuels === 0 ? <p className="mt-1 text-sm text-[var(--dim)]">No finished duels yet — your win bar starts with your first result.</p> : (
             <>
               <div className="mt-2 flex h-5 w-full overflow-hidden rounded-full" role="img" aria-label={`${wins} wins and ${losses} losses`}>
@@ -6279,7 +16183,7 @@ function GameCharts({ positions, txns, wins, losses }: {
           )}
         </div>
         <div className={`min-w-0 ${cardCls} p-4`}>
-          <p className="font-display flex items-center gap-2 font-bold"><Icon name="coin" size={17} className="text-[var(--gold)]" /> Coin balance journey</p>
+          <p className="font-display flex items-center gap-2 font-bold"><Coin size={17} /> Coin balance journey</p>
           {walk.length > 1 ? (
             <>
               <svg viewBox="0 0 100 38" className="mt-2 w-full" role="img" aria-label={`Coin balance over ${walk.length} ledger entries, ending at ${walk[walk.length - 1]} coins`} preserveAspectRatio="none" style={{ height: 90 }}>
@@ -6294,7 +16198,7 @@ function GameCharts({ positions, txns, wins, losses }: {
   );
 }
 
-// ---------- league standings: podium, table, compare ----------
+// ---------- league standings: showcase, table, compare ----------
 
 // One standings table, built the same way everywhere it is read:
 // the bot league's published cards plus your live row, sorted by
@@ -6332,30 +16236,91 @@ function standingsRows(s: {
     .map((r, i) => ({ ...r, rank: i + 1 }));
 }
 
-function LeagueSection({ wins, losses, mmr, duels, winRate, btcTrades, youAvatarId, youRing, youPlate, youLevel, onOpenPlayer }: {
+function LeagueSection({ wins, losses, mmr, duels, meta, titles, winRate, btcTrades, youAvatarId, youRing, youPlate, youLevel, division, onOpenPlayer, onOpenScout, onBelt }: {
   wins: number;
   losses: number;
   mmr: number;
   duels: State["duels"];
+  meta: DuelMeta;
+  titles: Titles;
   winRate: number;
   btcTrades: number;
   youAvatarId: string;
   youRing: string;
   youPlate: string;
   youLevel: number | null;
+  division: string | null;
   onOpenPlayer: (row: StandingRow) => void;
+  onOpenScout: (name: string) => void;
+  onBelt: () => void;
 }) {
   const rows = standingsRows({ wins, losses, mmr, winRate, youAvatarId, youRing, youPlate });
+  // Board 7 standings: by REAL coin stack (player stack = free +
+  // BTC at cost; bot stacks from duel_meta), biggest first. MMR
+  // stays on the row as the skill number, second.
+  const stackOf = (r: StandingRow) =>
+    r.you ? titles.crown.player_stack : (rivalMeta(meta, r.name)?.stack ?? 0);
+  const stackRows = [...rows].sort((a, b) => stackOf(b) - stackOf(a) || b.mmr - a.mmr);
+  const reducedMotion = usePrefersReducedMotion();
   const completed = duels.filter((d) => d.status === "completed").length;
   const [compareName, setCompareName] = useState(RIVALS[0]?.name ?? "Nova");
   const rival = RIVALS.find((r) => r.name === compareName) ?? RIVALS[0];
-  const yourRank = rows.findIndex((r) => r.you) + 1;
-  const podium = rows.slice(0, 3);
-  const podiumOrder = [podium[1], podium[0], podium[2]].filter(
-    (x): x is (typeof rows)[number] => x != null,
-  );
-  const heights: Record<number, number> = { 0: 74, 1: 52, 2: 40 };
-
+  const yourRank = stackRows.findIndex((r) => r.you) + 1;
+  // Rank slide (A5.3): your row lifts and slides from its old rank
+  // to the new one — only on a REAL rank change since the last
+  // League view (persisted marker) or while watching. Unchanged
+  // rank: no animation, no pill, nothing. Reduced motion: the
+  // "from #N" pill states the move with no slide.
+  const [rankSlide, setRankSlide] = useState<{
+    from: number;
+    offset: number;
+    phase: "start" | "go" | "done";
+  } | null>(null);
+  const yourRowRef = useRef<HTMLButtonElement | null>(null);
+  const prevRankRef = useRef<number | null>(null);
+  useEffect(() => {
+    let from: number | null = null;
+    if (prevRankRef.current == null) {
+      try {
+        const raw = window.localStorage.getItem(LAST_RANK_KEY);
+        if (raw != null) {
+          const n = Number(raw);
+          if (Number.isFinite(n) && n >= 1) from = Math.floor(n);
+        }
+        window.localStorage.setItem(LAST_RANK_KEY, String(yourRank));
+      } catch {
+        // Storage unavailable: no marker, no slide — never invent one.
+      }
+    } else if (prevRankRef.current !== yourRank) {
+      from = prevRankRef.current;
+      try {
+        window.localStorage.setItem(LAST_RANK_KEY, String(yourRank));
+      } catch {
+        // Marker update is best-effort; the slide still plays once.
+      }
+    }
+    prevRankRef.current = yourRank;
+    if (from == null || from === yourRank) return;
+    if (reducedMotion) {
+      setRankSlide({ from, offset: 0, phase: "done" });
+      return;
+    }
+    const rowH = yourRowRef.current?.offsetHeight ?? 52;
+    setRankSlide({ from, offset: (from - yourRank) * rowH, phase: "start" });
+    const raf = requestAnimationFrame(() =>
+      requestAnimationFrame(() =>
+        setRankSlide((cur) => (cur ? { ...cur, phase: "go" } : cur)),
+      ),
+    );
+    const t = window.setTimeout(
+      () => setRankSlide((cur) => (cur ? { ...cur, phase: "done" } : cur)),
+      860,
+    );
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(t);
+    };
+  }, [yourRank, reducedMotion]);
   const compareRows: Array<{ label: string; you: number; opp: number; youText: string; oppText: string; max: number }> = rival
     ? [
         { label: "MMR", you: mmr, opp: rival.mmr, youText: `${mmr}`, oppText: `${rival.mmr}`, max: Math.max(mmr, rival.mmr, 1) },
@@ -6366,82 +16331,110 @@ function LeagueSection({ wins, losses, mmr, duels, winRate, btcTrades, youAvatar
 
   return (
     <section>
-      <SectionTitle num="01" right="season 1 · bot league + you">Standings</SectionTitle>
-
-      {/* Podium — top 3 by MMR, champion in gold */}
-      <div className={`${cardCls} elev px-4 pt-4 pb-0`}>
-        <div className="flex items-end justify-center gap-3">
-          {podiumOrder.map((r) => {
-            const rank = rows.indexOf(r);
-            const isFirst = rank === 0;
-            return (
-              <button
-                key={r.name}
-                type="button"
-                onClick={() => onOpenPlayer(r)}
-                className="flex w-[31%] flex-col items-center"
-                aria-label={`#${r.rank} ${r.you ? "You" : r.name}, MMR ${r.mmr}. Opens the player card.`}
-              >
-                {r.you ? (
-                  <AvatarWithLevel avatarId={r.avatarId} ring={r.ring} size={isFirst ? 52 : 42} gold={isFirst} level={youLevel} />
-                ) : (
-                  <AvatarFace avatarId={r.avatarId} ring={r.ring} size={isFirst ? 52 : 42} gold={isFirst} />
-                )}
-                <p className="font-display mt-1.5 max-w-full break-words text-[13px] font-extrabold" style={nameplateStyle(r.plate)}>
-                  {r.you ? "You" : r.name}
-                </p>
-                <p className="mono text-[11px]" style={{ color: isFirst ? "var(--gold)" : "var(--dim)" }}>
-                  MMR {r.mmr}
-                </p>
-                <div
-                  className="mt-2 grid w-full place-items-start justify-center rounded-t-2xl pt-1.5"
-                  style={{
-                    height: heights[rank] ?? 40,
-                    background: isFirst
-                      ? "linear-gradient(180deg, rgba(255,201,60,0.28), rgba(255,201,60,0.06))"
-                      : "var(--surface2)",
-                    borderTop: `2px solid ${isFirst ? "var(--gold)" : "var(--border-strong)"}`,
-                  }}
-                >
-                  <span className="font-display text-lg font-black" style={{ color: isFirst ? "var(--gold)" : "var(--dim)" }}>
-                    {rank + 1}
-                  </span>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      <LeagueTitles
+        titles={titles}
+        youAvatarId={youAvatarId}
+        youRing={youRing}
+        onBelt={onBelt}
+        onCrownHolder={() => {
+          if (titles.crown.holder_is_you) {
+            const me = rows.find((r) => r.you);
+            if (me) onOpenPlayer(me);
+          } else {
+            onOpenScout(titles.crown.holder_name);
+          }
+        }}
+      />
+      <SectionTitle num="01" right="by real coin stack · season 1 · bot league + you">Standings</SectionTitle>
 
       {/* Full table */}
-      <div className={`mt-3 overflow-hidden ${cardCls}`} style={{ borderRadius: "var(--radius)" }}>
-        {rows.map((r, i) => (
+      <div className={`relative mt-3 ${cardCls}`} style={{ borderRadius: "var(--radius)" }}>
+        {stackRows.map((r, i) => (
           <button
             key={r.name}
+            ref={r.you ? yourRowRef : undefined}
             type="button"
-            onClick={() => onOpenPlayer(r)}
-            className={`flex w-full items-center gap-3 px-4 py-2.5 text-left ${i > 0 ? "border-t border-[var(--border)]" : ""} ${r.you ? "glow-lime bg-[var(--surface2)]" : "bg-[var(--surface)]"}`}
-            aria-label={`#${r.rank} ${r.you ? "You" : r.name} — ${r.w} wins, ${r.l} losses, MMR ${r.mmr}. Opens the player card.`}
+            onClick={() => (r.you ? onOpenPlayer(r) : onOpenScout(r.name))}
+            className={`flex w-full items-center gap-3 px-4 py-2.5 text-left first:rounded-t-[20px] last:rounded-b-[20px] ${i > 0 ? "border-t border-[var(--border)]" : ""} ${r.you ? "glow-lime bg-[rgba(198,241,53,0.08)] shadow-[inset_0_0_0_1.5px_var(--accent)]" : "bg-[var(--surface)]"} ${r.you && rankSlide && rankSlide.phase !== "done" ? "rank-row-lifted" : ""}`}
+            style={
+              r.you && rankSlide && rankSlide.phase !== "done"
+                ? {
+                    transform: `translateY(${rankSlide.phase === "start" ? rankSlide.offset : 0}px) scale(1.02)`,
+                    transition:
+                      rankSlide.phase === "go"
+                        ? "transform 760ms cubic-bezier(0.32, 0.72, 0, 1)"
+                        : "none",
+                  }
+                : undefined
+            }
+            aria-label={
+              r.you
+                ? `#${i + 1} You${division ? `, ${division} division` : ""}${rankSlide ? `, moved from #${rankSlide.from}` : ""} — stack ${stackOf(r).toLocaleString()} coins, ${r.w} win${r.w === 1 ? "" : "s"}, ${r.l} loss${r.l === 1 ? "" : "es"}, MMR ${r.mmr}. Opens your player card.`
+                : `#${i + 1} ${r.name} (BOT) — stack ${stackOf(r).toLocaleString()} coins, ${r.w} win${r.w === 1 ? "" : "s"}, ${r.l} loss${r.l === 1 ? "" : "es"}, MMR ${r.mmr}. Opens the scouting report.`
+            }
           >
             <span className="mono w-6 shrink-0 text-sm font-bold" style={{ color: i === 0 ? "var(--gold)" : "var(--dim)" }}>#{i + 1}</span>
             {r.you ? (
               <AvatarWithLevel avatarId={r.avatarId} ring={r.ring} size={30} level={youLevel} />
             ) : (
-              <AvatarFace avatarId={r.avatarId} ring={r.ring} size={30} gold={i === 0 && !r.you} />
+              <span className="shrink-0 rounded-full" style={rivalMeta(meta, r.name)?.rivalry === "nemesis" ? { boxShadow: "0 0 0 2.5px var(--red)" } : undefined}>
+                <AvatarFace avatarId={r.avatarId} ring={rivalMeta(meta, r.name)?.rivalry === "nemesis" ? "#ff5252" : r.ring} size={30} gold={i === 0 && !r.you} />
+              </span>
             )}
             <span className="min-w-0 flex-1 break-words font-display font-bold" style={nameplateStyle(r.plate)} title={r.you ? "You — that's you" : r.name}>
               {r.name}
+              {(r.you ? titles.crown.holder_is_you : titles.crown.holder_name === r.name) ? (
+                <span className="ml-1.5 inline-flex align-middle" role="img" aria-label="Richest Crown holder" title="Richest Crown holder">
+                  <RichestCrown3D size={24} />
+                </span>
+              ) : null}
+              {(r.you ? titles.belt.holder_is_you : titles.belt.holder_name === r.name) ? (
+                <span className="ml-1.5 inline-flex align-middle" role="img" aria-label="Champion Belt holder" title="Champion Belt holder">
+                  <Belt3D size={36} />
+                </span>
+              ) : null}
+              {r.you && division ? (
+                <span className="ml-1.5 inline-flex align-middle" role="img" aria-label={`${division} division`} title={`${division} division`}>
+                  <DivisionMedallion3D division={division} size={22} />
+                </span>
+              ) : null}
+              {!r.you ? <BotTag /> : null}
               {r.you ? (
-                <span className="mono ml-2 rounded-full bg-[var(--accent)] px-1.5 py-0.5 align-middle text-[9px] font-bold text-[var(--accent-ink)] uppercase">you</span>
+                <>
+                  <span className="mono ml-2 rounded-full bg-[var(--accent)] px-1.5 py-0.5 align-middle text-[9px] font-bold text-[var(--accent-ink)] uppercase">you</span>
+                  {rankSlide ? (
+                    <span
+                      className="mono ml-1.5 rounded-full px-1.5 py-0.5 align-middle text-[9px] font-black uppercase"
+                      style={
+                        rankSlide.from > yourRank
+                          ? { background: "rgba(198,241,53,0.18)", color: "var(--accent)", boxShadow: "inset 0 0 0 1px var(--accent)" }
+                          : { background: "rgba(255,82,82,0.16)", color: "var(--red)", boxShadow: "inset 0 0 0 1px var(--red)" }
+                      }
+                    >
+                      {rankSlide.from > yourRank ? "▲" : "▼"} from #{rankSlide.from}
+                    </span>
+                  ) : null}
+                </>
+              ) : rivalMeta(meta, r.name) ? (
+                <RivalryChip meta={rivalMeta(meta, r.name) as RivalMeta} />
               ) : null}
             </span>
-            <span className="mono shrink-0 text-xs">{r.w}W–{r.l}L</span>
-            <span className="mono shrink-0 text-right text-[13px] font-semibold">MMR {r.mmr}</span>
+            <span className="mono shrink-0 text-right">
+              <span className="flex items-center justify-end gap-1 text-[15px] font-black" style={{ color: "var(--gold)" }}>
+                <Coin size={14} />
+                {stackOf(r).toLocaleString()}
+              </span>
+              <span className="block text-[11px] font-semibold text-[var(--dim)]">
+                {r.w}W–{r.l}L · MMR {r.mmr}
+              </span>
+            </span>
           </button>
         ))}
       </div>
       <p className="mono mt-2 text-xs text-[var(--dim)]">
-        You're #{yourRank} of {rows.length} in this room. Your row is live from your real duels ({completed} completed). Rival rows are the game's bot league cards — in the shipped app these become real players. Tap any row for the full player card.
+        You're #{yourRank} of {stackRows.length} by coin stack. Stacks are real and finite — bot escrow comes out of them and winnings settle back in, no top-ups; your stack counts BTC at cost.{" "}
+        <span className="inline-flex align-middle" aria-hidden><RichestCrown3D size={18} /></span> Richest Crown ·{" "}
+        <span className="inline-flex align-middle" aria-hidden><Belt3D size={28} /></span> Champion Belt. Tap a rival for their scouting report; tap your row for your player card.
       </p>
 
       {/* Compare — you vs any rival, stat bars head-to-head */}
@@ -6529,6 +16522,15 @@ function acquireSheetLock() {
       "[data-generated-space-root]",
     );
     sheetLockScrollTop = container?.scrollTop ?? 0;
+    // Depth (A3): the screen behind the sheet shrinks to 0.94
+    // around the viewport centre under the 60% black frame. The
+    // origin rides in a CSS var because the screen is taller than
+    // the viewport — its centre is not the viewport's centre.
+    document.documentElement.style.setProperty(
+      "--sheet-origin-y",
+      `${sheetLockScrollTop + window.innerHeight / 2}px`,
+    );
+    document.documentElement.classList.add("sheet-open");
     const els = [document.body, document.documentElement, container].filter(
       (el): el is HTMLElement => el != null,
     );
@@ -6550,6 +16552,7 @@ function releaseSheetLock() {
     el.style.overflow = overflow;
   }
   sheetLockSaved = null;
+  document.documentElement.classList.remove("sheet-open");
   // Overflow clipping can reset the container's scroll position in
   // some engines — put the page back exactly where the player left
   // it, so closing a sheet never moves the page behind it.
@@ -6599,6 +16602,188 @@ function useSheetScrollLock() {
     };
   }, []);
 }
+
+// Focus the sheet panel on open so keyboard scroll (PageDown /
+// arrows / space) and assistive tech land INSIDE the sheet —
+// without it focus stayed on the page behind and the scroll lock
+// swallowed those keys, so a keyboard player could not scroll a
+// sheet at all. preventScroll keeps the entrance untouched.
+function useSheetFocus(panelRef: { current: HTMLDivElement | null }) {
+  useEffect(() => {
+    panelRef.current?.focus({ preventScroll: true });
+    // Mount-only: focus moves once, when the sheet opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+}
+
+// Premium sheet exit: dismissal (backdrop, Escape, close button,
+// drag-down, Cancel) plays the 220ms slide-out / backdrop fade,
+// then the parent's onClose actually unmounts the sheet. The drag
+// distance rides in as --sheet-exit-from so a dragged sheet exits
+// from where the finger left it, never snapping back first.
+// Reduced motion closes instantly. The shared scroll lock and all
+// dismissal gestures are unchanged — only the leaving is animated.
+function useSheetExit(onClose: () => void) {
+  const reduced = usePrefersReducedMotion();
+  const [closing, setClosing] = useState(false);
+  const [exitFrom, setExitFrom] = useState(0);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const timerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (timerRef.current != null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+  const requestClose = useCallback(
+    (fromY = 0) => {
+      if (timerRef.current != null) return;
+      if (reduced) {
+        closeRef.current();
+        return;
+      }
+      setExitFrom(fromY);
+      setClosing(true);
+      // The screen behind grows back while the sheet leaves.
+      document.documentElement.classList.remove("sheet-open");
+      timerRef.current = window.setTimeout(() => closeRef.current(), 220);
+    },
+    [reduced],
+  );
+  return { closing, exitFrom, requestClose };
+}
+
+// One premium sheet shell everywhere: 28px top radius, surface2
+// fill lit from above, 36x5 grabber at 25% white. The backdrop
+// button is transparent — the 60% black + rounded window come
+// from .sheet-frame (theme.css) while html.sheet-open shrinks the
+// screen behind to 0.94. Sheets render in a portal on body so the
+// shrink transform can never trap or scale them.
+function sheetBackdropCls(closing: boolean): string {
+  return `${closing ? "backdrop-out" : "backdrop-in"} absolute inset-0 h-full w-full cursor-default bg-transparent`;
+}
+function sheetPanelCls(closing: boolean, dragging: boolean, growing = false): string {
+  return `sheet-scroll sheet-panel card-lit pointer-events-auto touch-pan-y overflow-y-auto overscroll-contain rounded-t-[28px] border-t border-r border-l border-[var(--border-strong)] bg-[var(--surface2)] px-5 pt-2 ${closing ? "sheet-out" : dragging || growing ? "" : "sheet-in"}`;
+}
+function sheetPanelStyle(
+  closing: boolean,
+  exitFrom: number,
+  dragging: boolean,
+): CSSProperties | undefined {
+  if (closing)
+    return { "--sheet-exit-from": `${exitFrom}px` } as CSSProperties;
+  // While dragging / springing back the transform is written
+  // straight to the panel node by useSheetDrag (no re-render per
+  // finger move); the entrance animation must not fight it.
+  if (dragging) return { animation: "none" };
+  return undefined;
+}
+
+// Sheet follows the finger (A4.2): drag on the handle tracks the
+// finger 1:1; release past 35% of the sheet's height, or a flick
+// faster than 600px/s, dismisses from where the finger left it;
+// anything else springs back (stiffness 300, damping 30).
+// Backdrop / Escape / close button and the scroll lock are
+// untouched — this hook only owns the handle gesture.
+function useSheetDrag(requestClose: (fromY?: number) => void) {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const drag = useRef<{
+    startY: number;
+    dy: number;
+    samples: Array<{ t: number; y: number }>;
+    cancelSpring: (() => void) | null;
+  } | null>(null);
+  const reduced = usePrefersReducedMotion();
+  const closeRef = useRef(requestClose);
+  closeRef.current = requestClose;
+
+  useEffect(
+    () => () => {
+      drag.current?.cancelSpring?.();
+    },
+    [],
+  );
+
+  const setTransform = (dy: number | null) => {
+    const el = panelRef.current;
+    if (!el) return;
+    el.style.transform = dy == null ? "" : `translateY(${dy}px)`;
+  };
+
+  const onPointerDown = (e: ReactPointerEvent) => {
+    drag.current?.cancelSpring?.();
+    drag.current = {
+      startY: e.clientY,
+      dy: 0,
+      samples: [{ t: performance.now(), y: e.clientY }],
+      cancelSpring: null,
+    };
+    setDragging(true);
+    (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+  };
+  const onPointerMove = (e: ReactPointerEvent) => {
+    const d = drag.current;
+    if (!d) return;
+    d.dy = Math.max(0, e.clientY - d.startY);
+    const now = performance.now();
+    d.samples.push({ t: now, y: e.clientY });
+    d.samples = d.samples.filter((s) => now - s.t <= 120);
+    setTransform(d.dy);
+  };
+  const onPointerUp = () => {
+    const d = drag.current;
+    if (!d) return;
+    const dy = d.dy;
+    const first = d.samples[0];
+    const last = d.samples[d.samples.length - 1];
+    const velocity =
+      first && last && last.t > first.t
+        ? ((last.y - first.y) / (last.t - first.t)) * 1000
+        : 0;
+    const panelHeight = panelRef.current?.offsetHeight ?? 0;
+    if (dy > panelHeight * 0.35 || (velocity > 600 && dy > 8)) {
+      drag.current = null;
+      setDragging(false);
+      closeRef.current(dy);
+      return;
+    }
+    if (reduced || dy === 0) {
+      drag.current = null;
+      setTransform(null);
+      setDragging(false);
+      return;
+    }
+    // Spring back to rest, carrying the flick's velocity.
+    const cancel = animateSpring({
+      from: dy,
+      to: 0,
+      stiffness: 300,
+      damping: 30,
+      velocity,
+      onUpdate: (v) => setTransform(Math.max(0, v)),
+      onDone: () => {
+        drag.current = null;
+        setTransform(null);
+        setDragging(false);
+      },
+    });
+    d.cancelSpring = cancel;
+  };
+
+  return {
+    panelRef,
+    dragging,
+    dragHandlers: {
+      onPointerDown,
+      onPointerMove,
+      onPointerUp,
+      onPointerCancel: onPointerUp,
+    },
+  };
+}
+const sheetGrabberCls = "mx-auto block h-[5px] w-9 rounded-full bg-white/25";
 
 // ---------- indicator settings (bottom sheet, opened by the gear
 // on an indicator chip on the Trade chart) ----------
@@ -6730,6 +16915,10 @@ function AlertSetRow({
 
 function IndicatorSettingsSheet({
   draft,
+  vwap,
+  vwapLoading,
+  fib,
+  fibLoading,
   focus,
   saving,
   error,
@@ -6742,6 +16931,18 @@ function IndicatorSettingsSheet({
   onClose,
 }: {
   draft: IndicatorSettings;
+  // Anchored VWAP computed from the draft anchor over the real
+  // hourly candles, so the reading below previews the anchor the
+  // player is picking before they save. Null while loading or
+  // when the hourly history can't reach the anchor.
+  vwap: VwapResult | null;
+  vwapLoading: boolean;
+  // Auto Fibonacci Levels computed from the draft lookback over
+  // the real closed hourly candles, so the anchors and levels
+  // below preview the lookback the player is picking before they
+  // save. Null while loading or when history is too short.
+  fib: FibResult | null;
+  fibLoading: boolean;
   focus: IndicatorSection;
   saving: boolean;
   error: string;
@@ -6761,21 +16962,22 @@ function IndicatorSettingsSheet({
   onSave: () => void;
   onClose: () => void;
 }) {
-  const [dragY, setDragY] = useState<number | null>(null);
-  const dragStart = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   // Lock the page behind the sheet; the sheet's own area (marked
   // data-sheet-scroll below) is the only thing a gesture can scroll.
   useSheetScrollLock();
+  const exit = useSheetExit(onClose);
+  const sheetDrag = useSheetDrag(exit.requestClose);
+  useSheetFocus(sheetDrag.panelRef);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") exit.requestClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [exit.requestClose]);
 
   // Open scrolled to the section whose chip was tapped. This sets
   // the SHEET's scrollTop directly — scrollIntoView here used to
@@ -6811,28 +17013,12 @@ function IndicatorSettingsSheet({
   );
   const emaAlertSet = indicatorAlerts.some((a) => a.kind === "ema_cross");
 
-  const onDragStart = (e: ReactPointerEvent) => {
-    dragStart.current = e.clientY;
-    setDragY(0);
-    (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-  };
-  const onDragMove = (e: ReactPointerEvent) => {
-    if (dragStart.current == null) return;
-    setDragY(Math.max(0, e.clientY - dragStart.current));
-  };
-  const onDragEnd = () => {
-    if (dragStart.current == null) return;
-    const dy = dragY ?? 0;
-    dragStart.current = null;
-    setDragY(null);
-    if (dy > 90) onClose();
-  };
-  const dragging = dragY != null;
+  const dragging = sheetDrag.dragging;
 
   // Section heads carry the same plate colors as the chart chips:
   // sky = main-chart overlay, lime = sub-chart pane.
   const sectionHead = (id: IndicatorSection, title: string, note: string) => {
-    const overlay = id === "ema" || id === "bb";
+    const overlay = id === "ema" || id === "bb" || id === "vwap" || id === "fib";
     return (
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2">
@@ -6855,29 +17041,30 @@ function IndicatorSettingsSheet({
     );
   };
 
-  return (
+  return createPortal(
     <div className="fixed inset-0 z-50" role="dialog" aria-modal="true" aria-label="Indicator settings">
       <button
         type="button"
         aria-label="Dismiss indicator settings"
-        className="backdrop-in absolute inset-0 h-full w-full cursor-default bg-black/70"
-        onClick={onClose}
+        className={sheetBackdropCls(exit.closing)}
+        onClick={() => exit.requestClose()}
       />
       <div className="pointer-events-none relative mx-auto flex h-full w-full max-w-[430px] flex-col justify-end">
         <div
-          ref={scrollRef}
+          ref={(el) => {
+            scrollRef.current = el;
+            sheetDrag.panelRef.current = el;
+          }}
           data-sheet-scroll
-          className={`sheet-scroll pointer-events-auto max-h-[88vh] touch-pan-y overflow-y-auto overscroll-contain rounded-t-[24px] border-t border-r border-l border-[var(--border-strong)] bg-[var(--surface)] px-5 pt-2 pb-8 ${dragging ? "" : "sheet-in"}`}
-          style={dragging ? { transform: `translateY(${dragY}px)`, animation: "none" } : undefined}
+          tabIndex={-1}
+          className={sheetPanelCls(exit.closing, dragging)}
+          style={sheetPanelStyle(exit.closing, exit.exitFrom, dragging)}
         >
           <div
             className="cursor-grab touch-none px-2 pt-1.5 pb-2 active:cursor-grabbing"
-            onPointerDown={onDragStart}
-            onPointerMove={onDragMove}
-            onPointerUp={onDragEnd}
-            onPointerCancel={onDragEnd}
+            {...sheetDrag.dragHandlers}
           >
-            <span className="mx-auto block h-1.5 w-11 rounded-full bg-[var(--border-strong)]" aria-hidden />
+            <span className={sheetGrabberCls} aria-hidden />
           </div>
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -6889,7 +17076,7 @@ function IndicatorSettingsSheet({
             </div>
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => exit.requestClose()}
               aria-label="Close indicator settings"
               className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface2)] text-[var(--dim)]"
               style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
@@ -6942,6 +17129,175 @@ function IndicatorSettingsSheet({
               field={FIELDS.updateIndicatorSettings.bbStdDev}
               onChange={(v) => set({ bbStdDev: clamp(Math.round(v * 2) / 2, 0.5, 5) })}
             />
+          </div>
+
+          {/* Anchored VWAP overlay */}
+          <div className="mt-3 rounded-2xl bg-[var(--surface2)] p-4">
+            {sectionHead(
+              "vwap",
+              vwapLabel(draft),
+              `The volume-weighted average price since the anchor, drawn over the price candles. The line is ${draft.vwapOn ? "on" : "off"} right now — tap the ${vwapLabel(draft)} chip on the chart to ${draft.vwapOn ? "hide" : "show"} it.`,
+            )}
+            <p className="mt-2.5 text-sm leading-relaxed text-[var(--dim)]">
+              The average price everyone paid since the anchor — above it, buyers since then are in profit.
+            </p>
+            <p className="mono mt-3 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+              Anchor
+            </p>
+            <div
+              className="mt-1.5 flex flex-wrap gap-1.5"
+              role="radiogroup"
+              aria-label="VWAP anchor — where the volume-weighted average starts accumulating"
+            >
+              {(
+                [
+                  ["day", "Today"],
+                  ["week", "This week"],
+                  ["month", "This month"],
+                  ["swing_high", "Last swing high"],
+                  ["swing_low", "Last swing low"],
+                ] as Array<[VwapAnchor, string]>
+              ).map(([anchor, label]) => {
+                const selected = draft.vwapAnchor === anchor;
+                return (
+                  <button
+                    key={anchor}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    aria-label={`Anchor VWAP at ${label.toLowerCase()}`}
+                    onClick={() => set({ vwapAnchor: anchor })}
+                    className="rounded-full px-3 py-2 text-xs font-bold"
+                    style={
+                      selected
+                        ? { background: "var(--family-overlay)", color: "var(--on-family-overlay)" }
+                        : {
+                            background: "var(--family-overlay-dim)",
+                            color: "var(--family-overlay-text)",
+                            boxShadow: "inset 0 0 0 1px var(--family-overlay-line)",
+                          }
+                    }
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-3 flex items-center justify-between gap-3">
+              <span className="text-sm font-semibold text-[var(--dim)]">
+                ±1σ bands
+                <span className="block text-xs font-normal">
+                  One volume-weighted standard deviation either side of the line.
+                </span>
+              </span>
+              <button
+                type="button"
+                aria-pressed={draft.vwapBands}
+                aria-label={`VWAP plus-minus one sigma bands ${draft.vwapBands ? "on" : "off"} — tap to turn them ${draft.vwapBands ? "off" : "on"}`}
+                onClick={() => set({ vwapBands: !draft.vwapBands })}
+                className="shrink-0 rounded-full px-3.5 py-2 text-xs font-bold"
+                style={
+                  draft.vwapBands
+                    ? { background: "var(--family-overlay)", color: "var(--on-family-overlay)" }
+                    : {
+                        background: "var(--family-overlay-dim)",
+                        color: "var(--family-overlay-text)",
+                        boxShadow: "inset 0 0 0 1px var(--family-overlay-line)",
+                      }
+                }
+              >
+                {draft.vwapBands ? "On" : "Off"}
+              </button>
+            </div>
+            {vwap ? (
+              <p className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                Price{" "}
+                <span className="font-bold text-[var(--text)]">${fmtPrice(vwap.lastClose)}</span>{" "}
+                is{" "}
+                <span className="font-bold" style={{ color: "#7dd3fc" }}>
+                  {Math.abs(((vwap.lastClose - vwap.current) / vwap.current) * 100).toFixed(1)}%{" "}
+                  {vwap.lastClose >= vwap.current ? "above" : "below"} {vwapLabel(draft)}
+                </span>{" "}
+                (${fmtPrice(vwap.current)}), {vwapAnchorDescription(vwap)} ·{" "}
+                {vwap.candleCount} hourly {vwap.candleCount === 1 ? "candle" : "candles"} of
+                real Coinbase volume so far
+                {draft.vwapBands
+                  ? ` · ±1σ $${fmtPrice(vwap.lower)} – $${fmtPrice(vwap.upper)}`
+                  : ""}
+                .
+              </p>
+            ) : (
+              <p className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                {vwapLoading
+                  ? "Loading the real Coinbase hourly candles to compute it…"
+                  : "Coinbase hourly candles aren't reaching this anchor right now, so there's no honest VWAP to show — the line stays off the chart until they do."}
+              </p>
+            )}
+          </div>
+
+
+          {/* Auto Fibonacci Levels overlay */}
+          <div className="mt-3 rounded-2xl bg-[var(--surface2)] p-4">
+            {sectionHead(
+              "fib",
+              fibLabel(draft),
+              `Retracement levels anchored to the highest high and lowest low of the last ${draft.fibLookback} closed hourly candles. The lines are ${draft.fibOn ? "on" : "off"} right now — tap the ${fibLabel(draft)} chip on the chart to ${draft.fibOn ? "hide" : "show"} them.`,
+            )}
+            <p className="mt-2.5 text-sm leading-relaxed text-[var(--dim)]">
+              How much of the last big swing price has given back — 0.382 and
+              0.5 are shallow pullbacks, 0.618 is the deep one traders watch.
+            </p>
+            <PeriodControl
+              name="Lookback (closed hourly candles)"
+              value={draft.fibLookback}
+              step={24}
+              field={FIELDS.updateIndicatorSettings.fibLookback}
+              onChange={(v) => set({ fibLookback: clamp(Math.round(v), 24, 720) })}
+            />
+            <p className="mono mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
+              24 = last day · 168 = last week · 720 = last month. Anchors
+              use closed hourly candles only — the still-forming hour never
+              moves them.
+            </p>
+            {fib ? (
+              <div className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                <p>
+                  Swing high{" "}
+                  <span className="font-bold text-[var(--text)]">
+                    ${fib.swingHigh.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </span>{" "}
+                  · {fmtDetroitTime(fib.swingHighT)} ET
+                  <br />
+                  Swing low{" "}
+                  <span className="font-bold text-[var(--text)]">
+                    ${fib.swingLow.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </span>{" "}
+                  · {fmtDetroitTime(fib.swingLowT)} ET
+                  <br />
+                  {fib.direction === "up"
+                    ? "Low came first, then the high — an up-swing; levels measure the pullback down from the high."
+                    : "High came first, then the low — a down-swing; levels measure the bounce up from the low."}
+                </p>
+                <p className="mt-2">
+                  {fib.levels.map((lvl) => (
+                    <span key={lvl.ratio} className="mr-2.5 inline-block whitespace-nowrap">
+                      <span className="font-bold" style={{ color: "#7dd3fc" }}>
+                        {fmtFibRatio(lvl.ratio)}
+                      </span>{" "}
+                      ${lvl.price.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </span>
+                  ))}
+                </p>
+                <p className="mt-2 font-bold text-[var(--text)]">{fibBetweenLine(fib)}</p>
+                <p className="mt-1">{fibPlainRead(fib)}</p>
+              </div>
+            ) : (
+              <p className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                {fibLoading
+                  ? "Loading the real Coinbase hourly candles to find the swing…"
+                  : `Coinbase hourly history doesn't reach ${draft.fibLookback} closed candles right now, so there's no honest swing to anchor to — the lines stay off the chart until it does.`}
+              </p>
+            )}
           </div>
 
           {/* RSI */}
@@ -7064,13 +17420,14 @@ function IndicatorSettingsSheet({
           <button
             type="button"
             className="mt-2 w-full py-2 text-center text-sm font-bold text-[var(--dim)]"
-            onClick={onClose}
+            onClick={() => exit.requestClose()}
           >
             Cancel
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -7110,11 +17467,16 @@ type CoachSlice = {
 };
 
 // The exact coins a trade moved: the coin actions stamp the note
-// ("N coins in" / "N coins out"); anything else falls back to the
-// recorded qty × price.
+// ("N coins in" / "N coins out" — a bracket close prefixes it,
+// "Bracket take-profit · N coins out"); anything else falls back
+// to the recorded qty × price. The Trade Journal's server walk
+// parses the same stamp, so a close books the same coin figure
+// in the journal and in its Coach's Review.
 function tradeCoinsTotal(t: Trade): number {
-  const m = /^(\d+) coins (?:in|out)$/.exec(t.note.trim());
-  return m ? Number(m[1]) : t.qty * t.price;
+  const m = /(\d+(?:\.\d+)?) coins (in|out)\b/.exec(t.note);
+  return m && (t.side === "buy") === (m[2] === "in")
+    ? Number(m[1])
+    : t.qty * t.price;
 }
 
 // Walk the BTC trade record once, oldest first: buys open lots,
@@ -7243,8 +17605,17 @@ function fmtHold(ms: number): string {
 }
 
 const fmtSignedPct = (n: number) => `${n >= 0 ? "+" : "−"}${Math.abs(n).toFixed(1)}%`;
-const fmtSignedCoins = (n: number) =>
-  `${n >= 0 ? "+" : "−"}${Math.abs(Math.round(n)).toLocaleString()} coins`;
+// Realized coin P&L is fractional (a small slice books fractions
+// of a coin), so it always carries two decimals — rounding to
+// whole coins would print a real −0.73-coin close as "−1" and a
+// −0.13 close as "−0". The journal and the Coach's Review share
+// this formatter, so the same close shows the same figure in both.
+const fmtSignedCoinsNum = (n: number) =>
+  `${n >= 0 ? "+" : "−"}${Math.abs(n).toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+const fmtSignedCoins = (n: number) => `${fmtSignedCoinsNum(n)} coins`;
 
 // The review sheet itself. Opens automatically after a sell closes
 // a slice, and re-opens from any Trade-history row: a sell row shows
@@ -7590,12 +17961,860 @@ function CoachReviewSheet({
   );
 }
 
+// ---------- trade journal: realized P&L scorecard (Trade tab) ----------
+// Opened from the Trade-history header — the journal's one entry
+// point. Everything on it comes from getTradeJournal, the server's
+// read-only FIFO walk over the full trade record + wallet ledger
+// (the Coach's Review matching, over the whole record instead of
+// the latest-100 window the client holds). The sheet itself only
+// reads: opening it, filtering, and tapping a close through to
+// its Coach's Review move no coins. Aggregates render only when
+// the server unlocked them (3+ closed trades) — below that the
+// sheet says how many closes are still needed instead of showing
+// a scorecard built on one or two trades. Open BTC is excluded
+// by construction and labeled as such.
+
+function journalDayLabel(dayKey: string, short: boolean): string {
+  const d = new Date(`${dayKey}T00:00:00Z`);
+  return short
+    ? d.toLocaleDateString("en-US", {
+        timeZone: "UTC",
+        month: "numeric",
+        day: "numeric",
+      })
+    : d.toLocaleDateString("en-US", {
+        timeZone: "UTC",
+        month: "short",
+        day: "numeric",
+      });
+}
+
+function JournalSheet({
+  onClose,
+  onOpenCoach,
+}: {
+  onClose: () => void;
+  onOpenCoach: (sellId: number) => void;
+}) {
+  const journalQ = useQuery({
+    queryKey: ["tradeJournal"],
+    queryFn: () => api.getTradeJournal({}),
+    staleTime: 0,
+  });
+  const [filter, setFilter] = useState<"all" | "wins" | "losses">("all");
+  const j = journalQ.data;
+
+  const sliceRow = (s: JournalSlice, label?: string) => (
+    <button
+      key={`${label ?? "slice"}-${s.sell_id}`}
+      type="button"
+      onClick={() => onOpenCoach(s.sell_id)}
+      aria-label={`${label ?? "Closed trade"}: ${fmtSignedCoins(s.pnl_coins)}, sold ${fmtDetroitTime(new Date(s.exit_at).getTime() / 1000)} ET — open its Coach's Review`}
+      className="flex w-full items-center gap-3 rounded-2xl bg-[var(--surface2)] px-4 py-3 text-left"
+    >
+      <div className="min-w-0 flex-1">
+        {label ? (
+          <p className="mono text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+            {label}
+          </p>
+        ) : null}
+        <p
+          className="mono text-base font-bold break-words"
+          style={{
+            color:
+              s.pnl_coins > 0
+                ? "var(--gain)"
+                : s.pnl_coins < 0
+                  ? "var(--loss)"
+                  : "var(--dim)",
+          }}
+        >
+          {fmtSignedCoins(s.pnl_coins)}
+          {s.partial ? (
+            <span className="ml-2 text-[11px] font-semibold text-[var(--dim)]">
+              part close
+            </span>
+          ) : null}
+        </p>
+        <p className="mono mt-0.5 text-[11px] leading-relaxed break-words text-[var(--dim)]">
+          Sold {fmtDetroitTime(new Date(s.exit_at).getTime() / 1000)} ET ·
+          entry ${fmtPrice(s.entry_price)} → exit ${fmtPrice(s.exit_price)}
+          <br />
+          {s.coins_in.toFixed(2)} coins in → {s.coins_out.toFixed(2)} out ·{" "}
+          {fmtQty(s.qty)} BTC
+        </p>
+      </div>
+      <Icon name="chevron" size={14} className="shrink-0 text-[var(--faint)]" />
+    </button>
+  );
+
+  let body: ReactNode;
+  if (journalQ.isPending) {
+    body = (
+      <div className="mt-4 space-y-2" aria-label="Reading your ledger">
+        <div className="skeleton h-24 rounded-2xl" />
+        <div className="skeleton h-20 rounded-2xl" />
+        <p className="mono text-xs text-[var(--dim)]">Reading your ledger…</p>
+      </div>
+    );
+  } else if (journalQ.isError || !j) {
+    body = (
+      <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-4">
+        <p className="text-sm leading-relaxed text-[var(--dim)]">
+          Your journal couldn't load right now — your record itself is
+          untouched and no coins moved.
+        </p>
+        <button
+          type="button"
+          className={`${ghostBtn} mt-3`}
+          onClick={() => journalQ.refetch()}
+        >
+          Try again
+        </button>
+      </div>
+    );
+  } else {
+    const openNote = j.has_open_btc
+      ? "Closed trades only — your open BTC isn't counted."
+      : "Closed trades only — open BTC isn't counted.";
+    const shownSlices = j.slices.filter((s) =>
+      filter === "wins"
+        ? s.pnl_coins > 0
+        : filter === "losses"
+          ? s.pnl_coins < 0
+          : true,
+    );
+    const days = j.days.slice(-14);
+    const maxDay = Math.max(...days.map((d) => Math.abs(d.pnl_coins)), 0);
+    const stat = (
+      label: string,
+      value: string,
+      sub: ReactNode,
+      color?: string,
+    ) => (
+      <div className="min-w-0 rounded-2xl bg-[var(--surface2)] px-3 py-3">
+        <p className="mono text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+          {label}
+        </p>
+        <p
+          className="font-display mt-1 text-xl leading-tight font-black break-words"
+          style={color ? { color } : undefined}
+        >
+          {value}
+        </p>
+        <p className="mono mt-1 text-[11px] leading-relaxed break-words text-[var(--dim)]">
+          {sub}
+        </p>
+      </div>
+    );
+    body = (
+      <>
+        {j.unlocked ? (
+          <>
+            <div className="purple-card mt-4 rounded-2xl px-4 py-4">
+              <p className="mono text-[10px] font-bold tracking-widest text-[#c9bdf5] uppercase">
+                Realized P&amp;L · closed trades
+              </p>
+              <p
+                className="font-display mt-1 text-3xl leading-tight font-black break-words"
+                style={{
+                  color:
+                    (j.total_pnl_coins ?? 0) > 0
+                      ? "var(--gain)"
+                      : (j.total_pnl_coins ?? 0) < 0
+                        ? "var(--loss)"
+                        : "var(--text)",
+                }}
+              >
+                {fmtSignedCoins(j.total_pnl_coins ?? 0)}
+              </p>
+              <p className="mono mt-1 text-xs text-[#c9bdf5]">
+                across {j.closed_count} closed{" "}
+                {j.closed_count === 1 ? "trade" : "trades"}
+              </p>
+            </div>
+            <div className="mt-2 grid grid-cols-3 gap-2">
+              {stat(
+                "Win rate",
+                j.win_rate_pct == null
+                  ? "—"
+                  : `${Number.isInteger(j.win_rate_pct) ? j.win_rate_pct : j.win_rate_pct.toFixed(1)}%`,
+                <>
+                  {j.wins}W–{j.losses}L
+                  {j.flats > 0 ? ` · ${j.flats} flat` : ""}
+                </>,
+              )}
+              {stat(
+                "Profit factor",
+                j.profit_factor == null ? "—" : j.profit_factor.toFixed(2),
+                j.profit_factor == null ? (
+                  "no losing closes yet"
+                ) : (
+                  <>
+                    won {(j.gross_won_coins ?? 0).toFixed(2)}
+                    <br />
+                    lost {(j.gross_lost_coins ?? 0).toFixed(2)}
+                  </>
+                ),
+              )}
+              {stat(
+                "Average",
+                j.avg_pnl_coins == null
+                  ? "—"
+                  : fmtSignedCoinsNum(j.avg_pnl_coins),
+                "coins / closed trade",
+                (j.avg_pnl_coins ?? 0) > 0
+                  ? "var(--gain)"
+                  : (j.avg_pnl_coins ?? 0) < 0
+                    ? "var(--loss)"
+                    : undefined,
+              )}
+            </div>
+            {j.best && j.worst ? (
+              <div className="mt-2 space-y-2">
+                {j.best.sell_id === j.worst.sell_id
+                  ? sliceRow(j.best, "Best and worst closed trade")
+                  : (
+                    <>
+                      {sliceRow(j.best, "Best closed trade")}
+                      {sliceRow(j.worst, "Worst closed trade")}
+                    </>
+                  )}
+              </div>
+            ) : null}
+            {days.length > 0 ? (
+              <div className="mt-2 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                <p className="mono text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+                  Realized by day · Detroit
+                </p>
+                <div className="relative mt-2 flex items-stretch gap-1">
+                  <span
+                    aria-hidden
+                    className="absolute right-0 left-0 border-t border-[var(--border-strong)]"
+                    style={{ top: "44px" }}
+                  />
+                  {days.map((d) => {
+                    const h =
+                      maxDay > 0
+                        ? Math.max(3, (Math.abs(d.pnl_coins) / maxDay) * 40)
+                        : 3;
+                    const positive = d.pnl_coins >= 0;
+                    return (
+                      <button
+                        key={d.day_key}
+                        type="button"
+                        onClick={() => onOpenCoach(d.biggest_sell_id)}
+                        aria-label={`${journalDayLabel(d.day_key, false)}: ${fmtSignedCoins(d.pnl_coins)} across ${d.trade_count} closed ${d.trade_count === 1 ? "trade" : "trades"} — open the Coach's Review for that day's biggest close (${fmtSignedCoins(d.biggest_pnl_coins)})`}
+                        className="flex min-w-0 flex-1 flex-col items-center"
+                      >
+                        <span className="relative block h-[88px] w-full">
+                          <span
+                            aria-hidden
+                            className="absolute left-1/2 w-[70%] max-w-[28px] -translate-x-1/2 rounded-[4px]"
+                            style={{
+                              height: `${h}px`,
+                              ...(positive
+                                ? { bottom: "44px" }
+                                : { top: "44px" }),
+                              background:
+                                d.pnl_coins > 0
+                                  ? "var(--gain)"
+                                  : d.pnl_coins < 0
+                                    ? "var(--loss)"
+                                    : "var(--faint)",
+                            }}
+                          />
+                        </span>
+                        {days.length <= 7 ? (
+                          <span
+                            className="mono mt-1 text-[10px] font-bold break-words"
+                            style={{
+                              color:
+                                d.pnl_coins > 0
+                                  ? "var(--gain)"
+                                  : d.pnl_coins < 0
+                                    ? "var(--loss)"
+                                    : "var(--dim)",
+                            }}
+                          >
+                            {fmtSignedCoinsNum(d.pnl_coins)}
+                          </span>
+                        ) : null}
+                        <span className="mono mt-0.5 text-[10px] text-[var(--faint)]">
+                          {journalDayLabel(d.day_key, days.length > 7)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="mono mt-2 text-[10px] leading-relaxed text-[var(--faint)]">
+                  {j.days.length > days.length
+                    ? `Latest ${days.length} days with closed trades. `
+                    : ""}
+                  Tap a day to re-open that day's biggest close in the
+                  Coach's Review.
+                </p>
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <div className="purple-card mt-4 rounded-2xl px-4 py-4">
+            <p className="flex items-center gap-2 font-display text-base leading-snug font-black">
+              <Lock3D size={20} />
+              Close {j.unlock_at} trades to unlock your scorecard — you
+              have {j.closed_count}.
+            </p>
+            <div
+              className="mt-3 h-2 overflow-hidden rounded-full bg-[var(--surface)]"
+              role="progressbar"
+              aria-label={`${j.closed_count} of ${j.unlock_at} closed trades toward your scorecard`}
+              aria-valuenow={j.closed_count}
+              aria-valuemin={0}
+              aria-valuemax={j.unlock_at}
+            >
+              <div
+                className="bar-anim h-full rounded-full bg-[var(--accent)]"
+                style={{
+                  width: `${Math.min(100, (j.closed_count / j.unlock_at) * 100)}%`,
+                }}
+              />
+            </div>
+            <p className="mt-2 text-sm leading-relaxed text-[#c9bdf5]">
+              Win rate, profit factor, and the rest land here once three
+              closes are on the record — a scorecard off one or two
+              trades would just be noise.
+            </p>
+          </div>
+        )}
+
+        <p className="mono mt-3 text-xs font-semibold text-[var(--dim)]">
+          {openNote}
+        </p>
+
+        <div className="mt-4">
+          <SlidingSegmented<"all" | "wins" | "losses">
+            options={[
+              ["all", `All ${j.closed_count}`],
+              ["wins", `Wins ${j.wins}`],
+              ["losses", `Losses ${j.losses}`],
+            ]}
+            value={filter}
+            onChange={setFilter}
+            ariaLabel="Filter closed trades"
+            pillFor={(v) =>
+              v === "wins"
+                ? "var(--accent)"
+                : v === "losses"
+                  ? "var(--red)"
+                  : "var(--violet)"
+            }
+            textFor={(v) => (v === "all" ? "#ffffff" : v === "wins" ? "var(--accent-ink)" : "#ffffff")}
+          />
+          {j.flats > 0 ? (
+            <p className="mono mt-2 text-[11px] text-[var(--faint)]">
+              {j.flats} flat closed {j.flats === 1 ? "trade shows" : "trades show"}{" "}
+              under All only.
+            </p>
+          ) : null}
+          <div className="mt-2 space-y-2">
+            {shownSlices.length > 0 ? (
+              shownSlices.map((s) => sliceRow(s))
+            ) : (
+              <p className="rounded-2xl bg-[var(--surface2)] px-4 py-4 text-sm leading-relaxed text-[var(--dim)]">
+                {j.closed_count === 0
+                  ? "No closed trades yet — sell part or all of a BTC position and the close lands here."
+                  : filter === "wins"
+                    ? "No winning closed trades yet."
+                    : filter === "losses"
+                      ? "No losing closed trades yet."
+                      : "No closed trades on the record."}
+              </p>
+            )}
+          </div>
+          {j.slices.length < j.closed_count ? (
+            <p className="mono mt-2 text-[11px] text-[var(--faint)]">
+              The list shows your latest {j.slices.length} closes; the
+              scorecard above counts all {j.closed_count}.
+            </p>
+          ) : null}
+        </div>
+
+        <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
+          Each sell is FIFO-matched to the buys it closed, the same walk
+          the Coach's Review grades from.{" "}
+          {j.ledger_paired_trades >= j.btc_trade_count
+            ? "Coin amounts come from your wallet ledger."
+            : "Coin amounts come from your wallet ledger where a trade has a ledger row, otherwise from the trade record."}
+          {j.unmatched_sells > 0
+            ? ` ${j.unmatched_sells} ${j.unmatched_sells === 1 ? "sell" : "sells"} had no buy on record and ${j.unmatched_sells === 1 ? "isn't" : "aren't"} counted — there's no entry to match against.`
+            : ""}{" "}
+          Reading this journal moves no coins.
+        </p>
+      </>
+    );
+  }
+
+  return (
+    <BottomSheet
+      label="Trade Journal"
+      title="Trade Journal"
+      subtitle="Realized P&L scorecard · BTC/USD"
+      onClose={onClose}
+    >
+      {body}
+    </BottomSheet>
+  );
+}
+
 // ---------- trading room: coin trading, market chart, position ----------
 // One-money system: coins are the only money. Buys spend whole coins
 // from the wallet at the live Coinbase price; sells close a coin-value
 // slice of the position and credit coins back. The old prototype
 // "Your book" table (manual price edits, legacy ETH/KAS rows) is gone
 // for good — the purple position card below is THE position display.
+
+// ---------- Saved Chart Templates + Candle Themes (Trade) ----------
+// One Templates pill on the Trade chart card opens this sheet.
+// Presets switch membership + oscillator pane in one tap and keep
+// the player's tuned numbers (periods, VWAP anchor, Fib lookback) —
+// the membership line under each preset is computed from the live
+// settings, so it names the exact chips that will light up. The
+// chart has ONE oscillator pane and Volume Profile is a sheet, not
+// a chip, so Momentum / Levels membership is adjusted to the real
+// chips and printed as such. Saved templates snapshot the FULL
+// settings object server-side (max 5, deletable, same name
+// overwrites); applying one restores every number exactly through
+// the same serialized indicator-settings save the chips use.
+// Candle themes recolor the Trade chart's candles only. Applying
+// anything here never places an order and never moves coins.
+
+function oscillatorLabel(s: IndicatorSettings): string {
+  return s.oscillator === "rsi"
+    ? rsiLabel(s)
+    : s.oscillator === "macd"
+      ? macdLabel(s)
+      : stochLabel(s);
+}
+
+// What's ON, in chip words — the line a player checks after
+// applying: lit overlays + the pane indicator.
+function templateOnLine(s: IndicatorSettings): string {
+  const on: string[] = [];
+  if (s.emaOn) on.push(emaLabel(s));
+  if (s.bbOn) on.push(bbLabel(s));
+  if (s.vwapOn) on.push(`${vwapLabel(s)}${s.vwapBands ? " ±1σ" : ""}`);
+  if (s.fibOn) on.push(fibLabel(s));
+  return `${on.length ? on.join(" · ") : "No overlays"} on · Pane ${oscillatorLabel(s)}`;
+}
+
+// Every exact number a saved template carries, on or off — so the
+// restore can be hand-checked against the chips and gear sheets.
+function templateSettingsLine(s: IndicatorSettings): string {
+  const onOff = (b: boolean) => (b ? "on" : "off");
+  return (
+    `${emaLabel(s)} ${onOff(s.emaOn)} · ${bbLabel(s)} ${onOff(s.bbOn)} · ` +
+    `${vwapLabel(s)}${s.vwapBands ? " ±1σ" : ""} ${onOff(s.vwapOn)} · ` +
+    `${fibLabel(s)} ${onOff(s.fibOn)} · ${rsiLabel(s)} · ${macdLabel(s)} · ` +
+    `${stochLabel(s)} · ATR(${s.atrPeriod}, ${s.atrMultiplier}×, ${s.atrRiskCoins} coins)`
+  );
+}
+
+type ChartPreset = {
+  id: "trend" | "momentum" | "levels";
+  name: string;
+  membership: string;
+  settings: IndicatorSettings;
+};
+
+function chartPresets(cur: IndicatorSettings): ChartPreset[] {
+  return [
+    {
+      id: "trend",
+      name: "Trend",
+      membership: `${emaLabel(cur)} + ${vwapLabel(cur)}${cur.vwapBands ? " ±1σ" : ""} + ${fibLabel(cur)} on · ${bbLabel(cur)} off · ${rsiLabel(cur)} pane`,
+      settings: {
+        ...cur,
+        emaOn: true,
+        bbOn: false,
+        vwapOn: true,
+        fibOn: true,
+        oscillator: "rsi",
+      },
+    },
+    {
+      id: "momentum",
+      name: "Momentum",
+      membership: `${rsiLabel(cur)} pane · all overlays off (${emaLabel(cur)}, ${bbLabel(cur)}, ${vwapLabel(cur)}, ${fibLabel(cur)}) · ${macdLabel(cur)} & ${stochLabel(cur)} stay one tap away on their chips — the chart shows one pane at a time`,
+      settings: {
+        ...cur,
+        emaOn: false,
+        bbOn: false,
+        vwapOn: false,
+        fibOn: false,
+        oscillator: "rsi",
+      },
+    },
+    {
+      id: "levels",
+      name: "Levels",
+      membership: `${bbLabel(cur)} + ${fibLabel(cur)} on · ${emaLabel(cur)} & ${vwapLabel(cur)} off · ${stochLabel(cur)} pane · Volume Profile stays in Read — it's a sheet, not a chip`,
+      settings: {
+        ...cur,
+        emaOn: false,
+        bbOn: true,
+        vwapOn: false,
+        fibOn: true,
+        oscillator: "stoch",
+      },
+    },
+  ];
+}
+
+const CANDLE_THEMES: Array<{
+  id: CandleTheme;
+  name: string;
+  desc: string;
+  up: string;
+  down: string;
+  hollowUp: boolean;
+}> = [
+  {
+    id: "classic",
+    name: "Classic",
+    desc: "Lime up · red down — the locked look",
+    up: "#c6f135",
+    down: "#ff5252",
+    hollowUp: false,
+  },
+  {
+    id: "blue_orange",
+    name: "Blue/Orange",
+    desc: "Blue up · orange down — color-blind set",
+    up: "#2f7bff",
+    down: "#ff8a1e",
+    hollowUp: false,
+  },
+  {
+    id: "hollow",
+    name: "Hollow/Solid",
+    desc: "Hollow up · solid down — reads by fill, no hue needed",
+    up: "#eef1f6",
+    down: "#eef1f6",
+    hollowUp: true,
+  },
+];
+
+// Two-candle swatch in a theme's own colors/fill, so the picker
+// shows exactly what the chart will draw.
+function CandleThemeSwatch({
+  up,
+  down,
+  hollowUp,
+}: {
+  up: string;
+  down: string;
+  hollowUp: boolean;
+}) {
+  return (
+    <svg width="34" height="30" viewBox="0 0 34 30" aria-hidden className="shrink-0">
+      <line x1="9" x2="9" y1="3" y2="27" stroke={up} strokeWidth="1.6" />
+      <rect
+        x="4"
+        y="8"
+        width="10"
+        height="14"
+        rx="1.5"
+        fill={hollowUp ? "none" : up}
+        stroke={hollowUp ? up : "none"}
+        strokeWidth={hollowUp ? 1.8 : 0}
+      />
+      <line x1="25" x2="25" y1="3" y2="27" stroke={down} strokeWidth="1.6" />
+      <rect x="20" y="8" width="10" height="14" rx="1.5" fill={down} />
+    </svg>
+  );
+}
+
+function ChartTemplatesSheet({
+  current,
+  templates,
+  maxTemplates,
+  candleTheme,
+  loading,
+  loadError,
+  message,
+  saveBusy,
+  deleteBusyId,
+  themeBusy,
+  onApply,
+  onSave,
+  onDelete,
+  onTheme,
+  onRetry,
+  onClose,
+}: {
+  current: IndicatorSettings;
+  templates: ChartTemplate[];
+  maxTemplates: number;
+  candleTheme: CandleTheme;
+  loading: boolean;
+  loadError: boolean;
+  message: string;
+  saveBusy: boolean;
+  deleteBusyId: number | null;
+  themeBusy: boolean;
+  onApply: (next: IndicatorSettings, label: string) => void;
+  onSave: (name: string) => void;
+  onDelete: (id: number) => void;
+  onTheme: (theme: CandleTheme) => void;
+  onRetry: () => void;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState("");
+  const [nameError, setNameError] = useState("");
+  const presets = chartPresets(current);
+  const atCap = templates.length >= maxTemplates;
+
+  const submitSave = () => {
+    if (!name.trim()) {
+      setNameError("Name your template first — a blank name can't be saved.");
+      return;
+    }
+    setNameError("");
+    onSave(name.trim());
+    setName("");
+  };
+
+  return (
+    <BottomSheet
+      label="Chart Templates"
+      title="Templates"
+      subtitle="One tap swaps the whole chart setup — chips, labels and settings together. Applying never places an order and never moves coins."
+      onClose={onClose}
+    >
+      {/* Presets */}
+      <p className="mono mt-4 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+        Presets — your tuned numbers stay, only what's on switches
+      </p>
+      <div className="mt-2 space-y-2">
+        {presets.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            onClick={() => onApply(preset.settings, `${preset.name} preset`)}
+            aria-label={`Apply the ${preset.name} preset — ${preset.membership}. No order is placed.`}
+            className="flex w-full items-center gap-3 rounded-2xl bg-[var(--surface)] px-3.5 py-3 text-left"
+            style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+          >
+            <span className="min-w-0 flex-1">
+              <span className="font-display block text-[15px] leading-tight font-black">
+                {preset.name}
+              </span>
+              <span className="mono mt-0.5 block text-[11px] leading-relaxed text-[var(--dim)]">
+                {preset.membership}
+              </span>
+            </span>
+            <span className="mono shrink-0 rounded-full bg-[var(--accent)] px-3 py-1.5 text-[11px] font-black text-[var(--accent-ink)]">
+              APPLY
+            </span>
+          </button>
+        ))}
+      </div>
+
+      {/* Saved templates */}
+      <p className="mono mt-5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+        Your templates · {templates.length} of {maxTemplates} saved
+      </p>
+      {loading ? (
+        <p
+          className="mono mt-2 rounded-2xl bg-[var(--surface)] px-4 py-4 text-center text-sm text-[var(--dim)]"
+          role="status"
+        >
+          Loading your saved templates…
+        </p>
+      ) : loadError ? (
+        <div className="mt-2 rounded-2xl bg-[var(--surface)] px-4 py-4 text-center">
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            Your saved templates couldn't load — presets and candle themes
+            still work, and nothing was changed.
+          </p>
+          <button
+            type="button"
+            className={`${primaryBtn} mt-3`}
+            onClick={onRetry}
+            aria-label="Retry loading your saved chart templates"
+          >
+            Retry
+          </button>
+        </div>
+      ) : templates.length === 0 ? (
+        <p className="mt-2 rounded-2xl bg-[var(--surface)] px-4 py-4 text-sm leading-relaxed text-[var(--dim)]">
+          None saved yet. Dial the chart in with the chips and gears, then
+          save that exact setup below — periods, anchors and lookbacks
+          included.
+        </p>
+      ) : (
+        <div className="mt-2 space-y-2">
+          {templates.map((t) => (
+            <div
+              key={t.id}
+              className="rounded-2xl bg-[var(--surface)] px-3.5 py-3"
+              style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+            >
+              <div className="flex items-center gap-2">
+                <p className="font-display min-w-0 flex-1 text-[15px] leading-tight font-black break-words">
+                  {t.name}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onApply(t.settings, `“${t.name}”`)}
+                  aria-label={`Apply saved template ${t.name} — ${templateOnLine(t.settings)}. Restores its exact settings; no order is placed.`}
+                  className="mono shrink-0 rounded-full bg-[var(--accent)] px-3 py-1.5 text-[11px] font-black text-[var(--accent-ink)]"
+                >
+                  APPLY
+                </button>
+                <button
+                  type="button"
+                  disabled={deleteBusyId === t.id}
+                  onClick={() => onDelete(t.id)}
+                  aria-label={`Delete saved template ${t.name} — frees its slot, your chart stays as it is`}
+                  className="mono shrink-0 rounded-full px-3 py-1.5 text-[11px] font-black text-[var(--red)] disabled:opacity-40"
+                  style={{ boxShadow: "inset 0 0 0 1px rgba(255,82,82,0.5)" }}
+                >
+                  {deleteBusyId === t.id ? "…" : "DELETE"}
+                </button>
+              </div>
+              <p className="mono mt-1 text-[11px] leading-relaxed font-semibold text-[var(--text)]">
+                {templateOnLine(t.settings)}
+              </p>
+              <p className="mono mt-0.5 text-[11px] leading-relaxed text-[var(--dim)]">
+                {templateSettingsLine(t.settings)}
+              </p>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Save current setup */}
+      <div
+        className="mt-3 rounded-2xl bg-[var(--surface)] px-3.5 py-3"
+        style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+      >
+        <p className="font-display text-[15px] leading-tight font-black">
+          Save my current setup
+        </p>
+        <p className="mono mt-1 text-[11px] leading-relaxed font-semibold text-[var(--text)]">
+          {templateOnLine(current)}
+        </p>
+        <p className="mono mt-0.5 text-[11px] leading-relaxed text-[var(--dim)]">
+          {templateSettingsLine(current)}
+        </p>
+        <label
+          htmlFor="chart-template-name"
+          className="mono mt-3 block text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase"
+        >
+          Template name
+        </label>
+        <div className="mt-1.5 flex items-center gap-2">
+          <input
+            {...FIELDS.saveChartTemplate.name}
+            id="chart-template-name"
+            type="text"
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              if (nameError) setNameError("");
+            }}
+            placeholder="e.g. My swing setup"
+            aria-label="Name for the template you are saving"
+            className="min-w-0 flex-1 rounded-full bg-[var(--surface2)] px-4 py-2.5 text-sm font-semibold text-[var(--text)]"
+            style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+          />
+          <button
+            type="button"
+            disabled={saveBusy}
+            onClick={submitSave}
+            aria-label="Save my current chart setup as a template with the name above"
+            className="mono shrink-0 rounded-full bg-[var(--accent)] px-4 py-2.5 text-[12px] font-black text-[var(--accent-ink)] disabled:opacity-40"
+          >
+            {saveBusy ? "SAVING…" : "SAVE"}
+          </button>
+        </div>
+        {nameError ? (
+          <p role="alert" className="mt-2 text-[13px] font-semibold text-[var(--red)]">
+            {nameError}
+          </p>
+        ) : null}
+        <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+          A name is required. Saving under a name you already have
+          overwrites that template with the current setup — it never takes
+          a second slot.
+          {atCap
+            ? ` You're at the ${maxTemplates}-template max: a new name will be refused until you delete one above (overwriting an existing name still works).`
+            : ""}
+        </p>
+      </div>
+
+      {message ? (
+        <p
+          role="status"
+          aria-live="polite"
+          className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3.5 py-2.5 text-[12px] leading-relaxed font-semibold text-[var(--text)]"
+          style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+        >
+          {message}
+        </p>
+      ) : null}
+
+      {/* Candle themes */}
+      <p className="mono mt-5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+        Candle theme — Trade chart candles only
+      </p>
+      <div className="mt-2 space-y-2" role="radiogroup" aria-label="Candle theme for the Trade chart">
+        {CANDLE_THEMES.map((theme) => {
+          const selected = candleTheme === theme.id;
+          return (
+            <button
+              key={theme.id}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              disabled={themeBusy}
+              onClick={() => onTheme(theme.id)}
+              aria-label={`Candle theme ${theme.name} — ${theme.desc}${selected ? " (currently on)" : ""}. Applies to the Trade chart candles only and sticks across reloads.`}
+              className="flex w-full items-center gap-3 rounded-2xl bg-[var(--surface)] px-3.5 py-3 text-left disabled:opacity-60"
+              style={{
+                boxShadow: selected
+                  ? "inset 0 0 0 2px var(--accent)"
+                  : "inset 0 0 0 1px var(--border)",
+              }}
+            >
+              <CandleThemeSwatch up={theme.up} down={theme.down} hollowUp={theme.hollowUp} />
+              <span className="min-w-0 flex-1">
+                <span className="font-display block text-[15px] leading-tight font-black">
+                  {theme.name}
+                </span>
+                <span className="mono mt-0.5 block text-[11px] leading-relaxed text-[var(--dim)]">
+                  {theme.desc}
+                </span>
+              </span>
+              {selected ? (
+                <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--accent)] px-2.5 py-1 text-[10px] font-black text-[var(--accent-ink)]">
+                  <Icon name="check" size={11} strokeWidth={3} /> ON
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+      <p className="mono mt-3 text-[11px] leading-relaxed text-[var(--faint)]">
+        The theme recolors the candles (and Heikin-Ashi) on this chart
+        only — the Line view, indicator lines, gutter tags, buttons, tabs
+        and cards keep the locked look. Templates and themes are saved on
+        your player card, so they survive reloads.
+      </p>
+    </BottomSheet>
+  );
+}
 
 function PortfolioSection({
   positions,
@@ -7630,6 +18849,61 @@ function PortfolioSection({
   // While the chart is being scrubbed, the big price readout shows
   // the scrubbed candle in place; on release it restores to live.
   const [scrubCandle, setScrubCandle] = useState<Candle | null>(null);
+  // Fill moment (A5.5): on a REAL fill only (server said ok), the
+  // order chip flies from the ticket button to the chart, the AVG
+  // entry line draws in, and the position card rises. Origin is
+  // captured at tap time; the chart rect is read at fill time.
+  const reducedMotion = usePrefersReducedMotion();
+  const chartWrapRef = useRef<HTMLDivElement | null>(null);
+  const pendingFillRef = useRef<{ label: string; x: number; y: number } | null>(null);
+  const [fillMoment, setFillMoment] = useState<{
+    id: number;
+    side: "buy" | "sell";
+    label: string;
+    fromX: number;
+    fromY: number;
+    toX: number;
+    toY: number;
+  } | null>(null);
+  const fillTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (fillTimerRef.current) window.clearTimeout(fillTimerRef.current);
+    },
+    [],
+  );
+  const fireFillMoment = (fillSide: "buy" | "sell") => {
+    const pending = pendingFillRef.current;
+    pendingFillRef.current = null;
+    if (reducedMotion) return;
+    let chart = chartWrapRef.current?.getBoundingClientRect();
+    if (!chart) return;
+    // The ticket sits well below the chart on a phone, so a fill
+    // made there would fly off-screen. When the chart is out of
+    // view, bring it into view first (instant, so the chip's
+    // coordinates stay true) and play the moment where the player
+    // can watch the entry line draw in.
+    let originY = pending?.y ?? chart.y + chart.height / 2 + 220;
+    if (chart.bottom < 90 || chart.top > window.innerHeight - 90) {
+      const delta = chart.top - 96;
+      scrollContainerEl()?.scrollBy(0, delta);
+      originY -= delta;
+      chart = chartWrapRef.current?.getBoundingClientRect() ?? chart;
+    }
+    const toX = chart.x + chart.width / 2;
+    const toY = chart.y + chart.height / 2;
+    setFillMoment({
+      id: Date.now(),
+      side: fillSide,
+      label: pending?.label ?? (fillSide === "buy" ? "Buy" : "Sell"),
+      fromX: pending?.x ?? toX,
+      fromY: originY,
+      toX,
+      toY,
+    });
+    if (fillTimerRef.current) window.clearTimeout(fillTimerRef.current);
+    fillTimerRef.current = window.setTimeout(() => setFillMoment(null), 1500);
+  };
   const [side, setSide] = useState<"buy" | "sell">("buy");
   const [coinPick, setCoinPick] = useState<number>(50);
   const [customCoins, setCustomCoins] = useState("");
@@ -7650,6 +18924,11 @@ function PortfolioSection({
   const [coachTarget, setCoachTarget] = useState<
     { sellId: number } | { buyId: number } | null
   >(null);
+  // Trade Journal: opened from the trade-history header (its one
+  // entry point); tapping a close inside it stacks that trade's
+  // Coach's Review on top, and closing the review lands back on
+  // the journal. Read-only throughout — no coin path.
+  const [journalOpen, setJournalOpen] = useState(false);
   const pendingSellAfterIdRef = useRef<number | null>(null);
   useEffect(() => {
     const after = pendingSellAfterIdRef.current;
@@ -7873,6 +19152,63 @@ function PortfolioSection({
     });
   };
 
+  // Saved Chart Templates + candle theme (Templates pill on the
+  // chart card): server-persisted on the player card / template
+  // rows, so a reload restores them exactly. The theme renders from
+  // a local override the moment it's tapped and settles to the
+  // server copy; a failed save clears the override and says so.
+  const templatesQ = useQuery({
+    queryKey: ["chartTemplates"],
+    queryFn: () => api.getChartTemplates({}),
+    staleTime: 10_000,
+  });
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [templateMsg, setTemplateMsg] = useState("");
+  const [themeOverride, setThemeOverride] = useState<CandleTheme | null>(null);
+  const candleTheme: CandleTheme =
+    themeOverride ?? templatesQ.data?.candle_theme ?? "classic";
+  const refreshTemplates = () =>
+    queryClient.invalidateQueries({ queryKey: ["chartTemplates"] });
+  const saveTemplateMut = useMutation({
+    mutationFn: (name: string) =>
+      api.saveChartTemplate({ name, settings: indSettings }),
+    onSuccess: (r) => {
+      setTemplateMsg(r.message);
+      refreshTemplates();
+    },
+    onError: (e) =>
+      setTemplateMsg(
+        e.message || "That template didn't save — check your connection and try again.",
+      ),
+  });
+  const deleteTemplateMut = useMutation({
+    mutationFn: (id: number) => api.deleteChartTemplate({ id }),
+    onSuccess: (r) => {
+      setTemplateMsg(r.message);
+      refreshTemplates();
+    },
+    onError: (e) =>
+      setTemplateMsg(
+        e.message || "That template didn't delete — try again.",
+      ),
+  });
+  const candleThemeMut = useMutation({
+    mutationFn: (theme: CandleTheme) => api.setCandleTheme({ theme }),
+    onSuccess: (r) => {
+      if (r.ok) {
+        showToast(r.message);
+        refreshTemplates();
+      } else {
+        setThemeOverride(null);
+        setFeedback(r.message);
+      }
+    },
+    onError: () => {
+      setThemeOverride(null);
+      setFeedback("That candle theme didn't save — the chart is back to your saved theme. Try again.");
+    },
+  });
+
   const saveIndMut = useMutation({
     mutationFn: (s: IndicatorSettings) => api.updateIndicatorSettings(s),
     onSuccess: (r) => {
@@ -7902,11 +19238,56 @@ function PortfolioSection({
   // highlight can never drift onto neighbouring candles when the
   // window refreshes.
   const [patternsOpen, setPatternsOpen] = useState(false);
+  const [patternLibraryOpen, setPatternLibraryOpen] = useState(false);
   // Chart Intelligence: the read sheet's open state. The read
   // itself is derived below from the live candles + settings on
   // every render; the chart draws its levels only while this is
   // true, and opening/closing it mutates nothing.
   const [readOpen, setReadOpen] = useState(false);
+  // Timeframe Check: entered from the violet pill inside the Read
+  // My Chart sheet (the chip row already wraps three lines at phone
+  // width, and violet there means chart type — so the pill lives in
+  // the sheet header instead, its one entry point). It fetches 150
+  // days of real Coinbase hourly candles only while open and
+  // refetches on every open; the check itself is derived below
+  // from those candles + the player's live RSI period. Nothing is
+  // stored and opening it can place no order and move no coins.
+  const [tfOpen, setTfOpen] = useState(false);
+  const tfQ = useCandles("24H", 3600, tfOpen);
+  // ATR Risk Planner: entered from the violet pill next to
+  // Timeframe Check inside the Read My Chart sheet (same reasoning
+  // as Timeframe Check — the chip row already wraps at 390px and
+  // violet there is chart type, so the chart-intelligence pills
+  // live in the sheet header; one entry point only). It fetches
+  // 300 real Coinbase hourly candles plus the live spot only while
+  // open; the plan derives below from closed candles + the
+  // player's persisted ATR settings. Opening it places no order
+  // and moves no coins — only its three settings persist, through
+  // the same updateIndicatorSettings save as the indicators.
+  const [atrOpen, setAtrOpen] = useState(false);
+  const atrQ = useCandles("24H", 300, atrOpen);
+  const atrSpotQ = useQuery({
+    queryKey: ["atrSpot"],
+    queryFn: () => api.getBtcSpot({}),
+    enabled: atrOpen,
+    refetchInterval: 15000,
+    staleTime: 0,
+  });
+  // Visible-Range Volume Profile: entered from the violet pill
+  // next to Timeframe Check / ATR Risk Planner inside the Read My
+  // Chart sheet (same reasoning — the chip row already wraps at
+  // 390px and violet there is chart type, so the
+  // chart-intelligence pills live in the sheet header; one entry
+  // point only). The window follows the chart range selected:
+  // 24H = the last 24 closed hourly candles, 7D = 168, 1M = 720
+  // (one extra candle is fetched so the still-forming hour can
+  // be dropped and the window still holds its full count). It
+  // fetches only while open and refetches on every open; the
+  // profile derives below from those candles. Nothing is stored
+  // and opening it can place no order and move no coins.
+  const [vpOpen, setVpOpen] = useState(false);
+  const vpWindowHours = range === "24H" ? 24 : range === "7D" ? 168 : 720;
+  const vpQ = useCandles("24H", vpWindowHours + 1, vpOpen);
   const [radarExpandedEnd, setRadarExpandedEnd] = useState<number | null>(null);
   const [radarPick, setRadarPick] = useState<{
     name: string;
@@ -7927,7 +19308,35 @@ function PortfolioSection({
   // view, the full fetched history (indicator warm-up), and the
   // player's live settings, on every render. Pure derivation: no
   // state, no storage, no side effects.
-  const chartRead = computeChartRead(candles, allCandles, indSettings, patternHits);
+  // Anchored VWAP: 800 real Coinbase hourly candles (≈33 days, so
+  // even a month anchor on the 31st is covered) fetched only while
+  // the line is on, the settings sheet is open (its reading
+  // previews the draft anchor), or the Read sheet is open (it may
+  // cite the line). Computed from the DRAFT settings, so moving
+  // the anchor in the sheet previews on the chart behind it;
+  // Cancel reverts, Save persists — the existing sheet contract.
+  const vwapQ = useCandles(
+    "24H",
+    800,
+    indSettings.vwapOn || indSettings.fibOn || indFocus != null || readOpen,
+  );
+  const vwapHourly: Candle[] = vwapQ.data?.ok ? vwapQ.data.candles : [];
+  const vwap = computeVwap(vwapHourly, indSettings.vwapAnchor, new Date());
+  const vwapLoading = vwapQ.isPending || vwapQ.isFetching;
+  // Auto Fibonacci Levels ride the same 800-hourly-candle fetch
+  // (720 max lookback + the forming hour fits inside it), computed
+  // from the DRAFT settings like VWAP — moving the lookback in the
+  // sheet previews the new anchors on the chart behind it; Cancel
+  // reverts, Save persists.
+  const fib = computeFib(vwapHourly, indSettings.fibLookback, Date.now());
+  const chartRead = computeChartRead(candles, allCandles, indSettings, patternHits, vwap, fib);
+  // Timeframe Check derivation — closed candles only, RSI at the
+  // player's live period, recomputed from the fetched hourly
+  // history on every render while the sheet is open.
+  const tfCheck =
+    tfOpen && tfQ.data?.ok
+      ? computeTimeframeCheck(tfQ.data.candles, indSettings.rsiPeriod, Date.now())
+      : null;
   // RSI context for a hit, from the player's LIVE indicator
   // settings: Wilder RSI over the full fetched history (the same
   // warm-up the chart's own RSI uses), read at the pattern's last
@@ -7967,6 +19376,9 @@ function PortfolioSection({
     setIndError("");
     setIndAlertError("");
     setIndFocus(section);
+    // The VWAP section's reading is computed from the hourly
+    // candles — freshen them on open, like Pattern Radar does.
+    void vwapQ.refetch();
   };
   const closeIndSheet = () => {
     // Cancel semantics: unsaved previews revert to the saved setup.
@@ -7977,8 +19389,8 @@ function PortfolioSection({
 
   // Tap a chip = switch to that indicator, right on the chart — no
   // sheet. RSI / MACD / Stochastic swap the one oscillator pane
-  // under the price chart; EMA / BB toggle their overlay line on
-  // the price chart. The gear on the chip is what opens the
+  // under the price chart; EMA / BB / VWAP toggle their overlay
+  // line on the price chart. The gear on the chip is what opens the
   // settings sheet (the numbers). A switch applies instantly and
   // persists through the same updateIndicatorSettings save the
   // sheet uses, so it sticks across reloads — silently, no toast.
@@ -8037,6 +19449,12 @@ function PortfolioSection({
       case "bb":
         next = { ...prev, bbOn: !prev.bbOn };
         break;
+      case "vwap":
+        next = { ...prev, vwapOn: !prev.vwapOn };
+        break;
+      case "fib":
+        next = { ...prev, fibOn: !prev.fibOn };
+        break;
       case "rsi":
       case "macd":
       case "stoch":
@@ -8050,6 +19468,37 @@ function PortfolioSection({
     persistIndicatorSwitch(next, prev);
   };
 
+  // ATR planner settings: adjust-and-save in one motion — the plan
+  // recomputes from the new numbers instantly and the same
+  // serialized save the indicator switches use persists them, so
+  // the planner reopens exactly as the player left it.
+  const setAtrSetting = (patch: Partial<IndicatorSettings>) => {
+    const prev = indSettings;
+    const next = { ...prev, ...patch };
+    setIndSettings(next);
+    persistIndicatorSwitch(next, prev);
+  };
+
+  // Apply a preset or saved template: the whole settings object
+  // swaps in one motion (chips, labels, pane, numbers) and persists
+  // through the same serialized save the chip switches use, so it
+  // sticks across reloads and rapid taps can't land out of order.
+  // Chart state only — no order path is touched.
+  const applyChartTemplate = (next: IndicatorSettings, label: string) => {
+    const prev = indSettings;
+    setIndSettings(next);
+    persistIndicatorSwitch(next, prev);
+    setTemplatesOpen(false);
+    showToast(
+      `Template applied — ${label}. Chips and settings switched together; no order placed.`,
+    );
+  };
+  const pickCandleTheme = (theme: CandleTheme) => {
+    setThemeOverride(theme);
+    setTemplatesOpen(false);
+    candleThemeMut.mutate(theme);
+  };
+
   const btcPos = positions.find((p) => p.symbol.toUpperCase() === "BTC");
   const lastC = candles[candles.length - 1];
   const livePrice = lastC?.close ?? btcPos?.current_price;
@@ -8057,6 +19506,28 @@ function PortfolioSection({
   const posCoinsIn = btcPos ? btcPos.qty * btcPos.avg_cost : 0;
   const posPl = posValueCoins - posCoinsIn;
   const posPlPct = posCoinsIn > 0 ? (posPl / posCoinsIn) * 100 : 0;
+
+  // ATR plan derivation — closed hourly candles only, solved
+  // against the live Coinbase spot (falling back to the chart's
+  // last candle close until the first spot read lands), capped at
+  // the free wallet. Recomputed on every render while open, so a
+  // settings change or a fresh spot read moves every number.
+  const atrLivePrice =
+    atrSpotQ.data?.ok && atrSpotQ.data.price != null
+      ? atrSpotQ.data.price
+      : (livePrice ?? null);
+  const atrPlan =
+    atrOpen && atrQ.data?.ok && atrLivePrice != null
+      ? computeAtrPlan(atrQ.data.candles, indSettings, atrLivePrice, balance, Date.now())
+      : null;
+
+  // Volume Profile derivation — closed hourly candles spanning
+  // the selected chart range, recomputed from the fetched candles
+  // on every render while the sheet is open.
+  const volumeProfile =
+    vpOpen && vpQ.data?.ok
+      ? computeVolumeProfile(vpQ.data.candles, vpWindowHours, Date.now())
+      : null;
 
   const customNum = Number(customCoins);
   const coinAmount = customCoins.trim() !== "" && Number.isFinite(customNum) && customNum > 0
@@ -8077,7 +19548,9 @@ function PortfolioSection({
       if (r.ok) {
         showToast(r.message);
         setCustomCoins("");
+        fireFillMoment("buy");
       } else {
+        pendingFillRef.current = null;
         setFeedback(r.message);
       }
       refresh();
@@ -8090,7 +19563,9 @@ function PortfolioSection({
       if (r.ok) {
         showToast(r.message);
         setCustomCoins("");
+        fireFillMoment("sell");
       } else {
+        pendingFillRef.current = null;
         pendingSellAfterIdRef.current = null;
         setFeedback(r.message);
       }
@@ -8126,15 +19601,23 @@ function PortfolioSection({
       setFeedback("Live price refresh failed — prices left unchanged (last known price stands)."),
   });
 
-  const onExecute = () => {
+  const onExecute = (e: ReactPointerEvent<HTMLButtonElement> | { currentTarget: HTMLButtonElement }) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const origin = {
+      label: `${side === "buy" ? "Buy" : "Sell"} ${coinAmount.toLocaleString()}`,
+      x: rect.x + rect.width / 2,
+      y: rect.y + rect.height / 2,
+    };
     if (side === "buy") {
       if (!(coinAmount > 0)) { setFeedback("Pick how many coins to spend — tap a chip or type an amount."); return; }
       if (coinAmount > balance) { setFeedback(`You only have ${balance} free coins — coins in BTC or escrowed in a duel can't be spent twice.`); return; }
+      pendingFillRef.current = origin;
       buyMut.mutate(coinAmount);
     } else {
       if (!btcPos) { setFeedback("No BTC position to sell yet — buy with coins first."); return; }
       if (!(coinAmount > 0)) { setFeedback("Pick how many coins' worth of BTC to sell."); return; }
       if (coinAmount > posValueCoins + 1e-9) { setFeedback(`Your BTC position is only worth ${maxSell} coins right now — pick less, or Close all.`); return; }
+      pendingFillRef.current = origin;
       doSell({ coins: coinAmount, closeAll: false });
     }
   };
@@ -8180,7 +19663,7 @@ function PortfolioSection({
         Chart
       </SectionTitle>
 
-      <div className="overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5 elev">
+      <div className="card-lit overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
         <div className="flex items-center gap-2">
           <p className="font-display text-base font-black">BTC · Crypto</p>
           <span className="mono rounded-full bg-[var(--accent)] px-2 py-0.5 text-[10px] font-bold tracking-wide text-[var(--accent-ink)] uppercase">sole market</span>
@@ -8189,15 +19672,26 @@ function PortfolioSection({
             <span className="mono text-[10px] font-bold tracking-widest text-[var(--accent)] uppercase">Live</span>
           </span>
         </div>
-        <p className="mono mt-2 text-[46px] leading-none font-bold tracking-tight" aria-live="off">
-          {scrubCandle ? `$${fmtPrice(scrubCandle.close)}` : livePrice ? `$${fmtPrice(livePrice)}` : "—"}
+        <p className="score-number font-display mt-2 text-[40px] leading-none text-white" aria-live="off">
+          {(() => {
+            const shown = scrubCandle ? scrubCandle.close : livePrice;
+            if (!shown) return "—";
+            const [dollars, cents] = fmtPrice(shown).split(".");
+            return (
+              <>
+                <span className="text-[22px] text-[var(--dim)]">$</span>
+                {dollars}
+                {cents ? <span className="text-[22px] text-[var(--dim)]">.{cents}</span> : null}
+              </>
+            );
+          })()}
         </p>
         <p className="mono mt-1.5 text-sm font-semibold" style={{ color: chg != null && chg < 0 ? "var(--red)" : "var(--accent)" }}>
           {scrubCandle ? (
             <>Scrubbing · {fmtDetroitTime(scrubCandle.t)} ET</>
           ) : (
             <>
-              {chg != null ? `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}% · ${range}` : "—"}
+              {chg != null ? `${chg > 0 ? "▲ +" : chg < 0 ? "▼ −" : ""}${Math.abs(chg).toFixed(2)}% · ${range}` : "—"}
               <span className="ml-2 text-[11px] font-normal text-[var(--dim)]">Coinbase · free public API</span>
             </>
           )}
@@ -8225,11 +19719,12 @@ function PortfolioSection({
         </div>
         {/* Indicator chips — labels always show the live settings.
             Tapping a chip switches the chart to that indicator:
-            RSI / MACD / Stoch swap the oscillator pane, EMA / BB
-            toggle their overlay line. The small gear on each chip
-            opens the settings sheet at that indicator, where the
-            numbers change. Two color families, grouped by plate:
-            main-chart overlays (EMA / BB) are sky, sub-chart pane
+            RSI / MACD / Stoch swap the oscillator pane, EMA / BB /
+            VWAP toggle their overlay line. The small gear on each
+            chip opens the settings sheet at that indicator, where
+            the numbers (VWAP: anchor + bands) change. Two color
+            families, grouped by plate:
+            main-chart overlays (EMA / BB / VWAP) are sky, sub-chart pane
             indicators (RSI / MACD / Stoch) are lime. Live = solid
             family fill with dark text; off / inactive = dim family
             tint + outline, so the family reads either way. */}
@@ -8239,12 +19734,14 @@ function PortfolioSection({
               [
                 ["ema", emaLabel(indSettings), indSettings.emaOn],
                 ["bb", bbLabel(indSettings), indSettings.bbOn],
+                ["vwap", vwapLabel(indSettings), indSettings.vwapOn],
+                ["fib", fibLabel(indSettings), indSettings.fibOn],
                 ["rsi", rsiLabel(indSettings), indSettings.oscillator === "rsi"],
                 ["macd", macdLabel(indSettings), indSettings.oscillator === "macd"],
                 ["stoch", stochLabel(indSettings), indSettings.oscillator === "stoch"],
               ] as Array<[IndicatorSection, string, boolean]>
             ).map(([section, label, live], chipIdx) => {
-              const overlay = section === "ema" || section === "bb";
+              const overlay = section === "ema" || section === "bb" || section === "vwap" || section === "fib";
               const fam = overlay
                 ? {
                     solid: "var(--family-overlay)",
@@ -8266,7 +19763,7 @@ function PortfolioSection({
                 <span key={`${section}-wrap`} className="contents">
                   {chipIdx === 0 ? (
                     <span className="mono mr-0.5 text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--family-overlay-text)" }}>Main</span>
-                  ) : chipIdx === 2 ? (
+                  ) : chipIdx === 4 ? (
                     <span className="mono mr-0.5 ml-1 text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--family-pane-text)" }}>Sub</span>
                   ) : null}
                 <span
@@ -8291,7 +19788,13 @@ function PortfolioSection({
                   </button>
                   <button
                     type="button"
-                    aria-label={`${label} settings — tap to change its numbers`}
+                    aria-label={
+                      section === "vwap"
+                        ? `${label} settings — tap to change its anchor and bands`
+                        : section === "fib"
+                          ? `${label} settings — tap to change its lookback and see the swing anchors`
+                          : `${label} settings — tap to change its numbers`
+                    }
                     onClick={() => openIndSheet(section)}
                     className="grid place-items-center pr-2.5 pl-1.5"
                     style={{
@@ -8333,7 +19836,10 @@ function PortfolioSection({
             <Icon name="candles" size={13} strokeWidth={2} />
             Patterns
             {patternGroups.length > 0 ? (
-              <span className="mono absolute -top-1.5 -right-1.5 grid h-4 min-w-4 place-items-center rounded-full bg-[var(--gold)] px-0.5 text-[9px] font-bold text-[#1a1200]" aria-hidden>
+              // Inline, not a corner badge: hanging it off the
+              // chip's top-right clipped/overlapped the neighboring
+              // chips in the wrapped row at phone width.
+              <span className="mono grid h-4 min-w-4 shrink-0 place-items-center rounded-full bg-[var(--gold)] px-0.5 text-[9px] font-bold text-[#1a1200]" aria-hidden>
                 {patternGroups.length}
               </span>
             ) : null}
@@ -8348,6 +19854,7 @@ function PortfolioSection({
             onClick={() => {
               setReadOpen(true);
               void candlesQ.refetch();
+              if (indSettings.vwapOn || indSettings.fibOn) void vwapQ.refetch();
             }}
             aria-label="Read My Chart — a computed pre-trade read of the chart: trend, support and resistance, the strongest pattern, and a buy, sell or wait call with confidence"
             className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold text-[var(--text)]"
@@ -8355,6 +19862,24 @@ function PortfolioSection({
           >
             <Icon name="signal" size={13} strokeWidth={2} />
             Read
+          </button>
+          {/* Templates: saved chart setups + presets + candle
+              themes, one pill opening one sheet. Neutral chip like
+              Patterns / Read — it opens the sheet and switches
+              nothing by itself. */}
+          <button
+            type="button"
+            onClick={() => {
+              setTemplateMsg("");
+              setTemplatesOpen(true);
+              void templatesQ.refetch();
+            }}
+            aria-label="Templates — apply a preset or saved chart setup, save your current setup, or change the candle theme"
+            className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold text-[var(--text)]"
+            style={{ background: "var(--surface2)", boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+          >
+            <Icon name="layers" size={13} strokeWidth={2} />
+            Templates
           </button>
         </div>
         <p className="mono mt-1 text-[10px] leading-relaxed text-[var(--faint)]">
@@ -8366,9 +19891,9 @@ function PortfolioSection({
           {" — tap an indicator to show it, tap its gear to change the numbers"}
         </p>
 
-        <div className="mt-3">
+        <div className="mt-3" ref={chartWrapRef}>
           {candles.length >= 2 ? (
-            <MarketChart candles={allCandles} displayCount={displayCount} chartType={chartType} settings={indSettings} onScrub={setScrubCandle} alerts={priceAlerts} onSetAlert={(level, direction) => createAlertMut.mutate({ level, direction })} limitOrders={limitOrders} onSetLimitOrder={(level, side, coins) => createOrderMut.mutate({ level, side, coins })} bracket={bracket} onSetBracketLeg={pinBracketLeg} highlightTs={radarPick?.ts} readLevels={readOpen && chartRead ? { support: chartRead.support, resistance: chartRead.resistance } : null} setupLevels={chartSetup} onMoveSetupLine={onMoveSetupLine} />
+            <MarketChart candles={allCandles} displayCount={displayCount} chartType={chartType} settings={indSettings} onScrub={setScrubCandle} alerts={priceAlerts} onSetAlert={(level, direction) => createAlertMut.mutate({ level, direction })} limitOrders={limitOrders} onSetLimitOrder={(level, side, coins) => createOrderMut.mutate({ level, side, coins })} bracket={bracket} onSetBracketLeg={pinBracketLeg} highlightTs={radarPick?.ts} readLevels={readOpen && chartRead ? { support: chartRead.support, resistance: chartRead.resistance } : null} atrLevels={atrOpen && atrPlan ? { stop: atrPlan.stop, target2: atrPlan.target2 } : null} vpLevels={vpOpen && volumeProfile ? { poc: volumeProfile.poc.mid, vah: volumeProfile.vah, val: volumeProfile.val } : null} setupLevels={chartSetup} onMoveSetupLine={onMoveSetupLine} vwap={vwap} vwapLoading={vwapLoading} fib={fib} fibLoading={vwapLoading} entryPrice={btcPos?.avg_cost ?? null} entryDrawKey={fillMoment?.id ?? 0} candleTheme={candleTheme} />
           ) : candlesQ.isPending ? (
             <div role="status" aria-label="Loading real BTC candles from Coinbase">
               <div className="skeleton h-[190px] rounded-2xl" />
@@ -8476,7 +20001,7 @@ function PortfolioSection({
         ) : null}
         <div className="mt-3 flex items-center gap-2">
           <span className="flex shrink-0 items-center gap-1.5 px-1 text-xs font-bold text-[var(--dim)]">
-            <span className="live-dot h-1.5 w-1.5 rounded-full bg-[var(--accent)]" aria-hidden /> Live
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" aria-hidden /> Live
           </span>
           <div className="min-w-0 flex-1">
             {/* Range selector: neutral white/grey — lime belongs to
@@ -8541,21 +20066,47 @@ function PortfolioSection({
           </div>
         </div>
         <div className="mt-4 grid grid-cols-2 gap-3">
-          <button type="button" onClick={() => scrollToTicket("sell")} className="rounded-full bg-[var(--surface3)] py-4 font-display text-base font-black tracking-wide text-[var(--red)]" aria-label="Sell BTC for coins — jumps to the coin trade panel with Sell selected">
+          <button type="button" onClick={() => scrollToTicket("sell")} className="btn-lip btn-lip-red" aria-label="Sell BTC for coins — jumps to the coin trade panel with Sell selected">
             Sell
           </button>
-          <button type="button" onClick={() => scrollToTicket("buy")} className="rounded-full bg-[var(--accent)] py-4 font-display text-base font-black tracking-wide text-[var(--accent-ink)]" aria-label="Buy BTC with coins — jumps to the coin trade panel with Buy selected">
+          <button type="button" onClick={() => scrollToTicket("buy")} className="btn-lip" aria-label="Buy BTC with coins — jumps to the coin trade panel with Buy selected">
             Buy
           </button>
         </div>
 
       </div>
 
-      {/* Position card — IN COINS (the only position display) */}
-      <div className="mt-5">
+      {fillMoment && !reducedMotion ? (
+        <div key={fillMoment.id} className="pointer-events-none fixed inset-0 z-[60]" aria-hidden>
+          <span
+            className="order-chip-fly mono absolute inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-[13px] font-black whitespace-nowrap"
+            style={
+              {
+                left: fillMoment.fromX,
+                top: fillMoment.fromY,
+                background: fillMoment.side === "buy" ? "var(--accent)" : "var(--red)",
+                color: fillMoment.side === "buy" ? "var(--accent-ink)" : "#1a0003",
+                boxShadow: "var(--shadow-pop)",
+                "--dx": `${fillMoment.toX - fillMoment.fromX}px`,
+                "--dy": `${fillMoment.toY - fillMoment.fromY}px`,
+              } as CSSProperties
+            }
+          >
+            <Coin size={16} />
+            {fillMoment.label}
+          </span>
+        </div>
+      ) : null}
+
+      {/* Position card — IN COINS (the only position display).
+          On a real fill it rises into place (A5.5). */}
+      <div
+        key={fillMoment?.id ?? "position-static"}
+        className={`mt-5${fillMoment && !reducedMotion ? " position-rise" : ""}`}
+      >
         <SectionTitle right="counted in coins">Your position</SectionTitle>
         {btcPos ? (
-          <div className="purple-card rounded-[var(--radius)] p-5">
+          <div className="purple-card hero-glow-violet rounded-[var(--radius)] p-5">
             <p className="font-display text-sm font-black tracking-wide">Your Position — in coins</p>
             <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-4">
               <div className="min-w-0">
@@ -8722,7 +20273,7 @@ function PortfolioSection({
       <div className="mt-5">
         <SectionTitle right="one wallet for trades and duel wagers">Trade ticket</SectionTitle>
       </div>
-      <div id="trade-ticket" className={`elev scroll-mt-20 ${cardCls} p-4`}>
+      <div id="trade-ticket" className={`scroll-mt-20 ${cardCls} p-4`}>
         <p className="font-display flex items-center gap-2 font-extrabold">
           <Icon name="bolt" size={18} className="text-[var(--accent)]" /> Trade with coins — BTC/USD
         </p>
@@ -8738,7 +20289,7 @@ function PortfolioSection({
             onChange={setSide}
             ariaLabel="Trade side"
             pillFor={(v) => (v === "buy" ? "var(--accent)" : "var(--red)")}
-            textFor={(v) => (v === "buy" ? "var(--accent-ink)" : "#ffffff")}
+            textFor={(v) => (v === "buy" ? "var(--accent-ink)" : "#1a0003")}
             rounded="rounded-[var(--radius)]"
           />
         </div>
@@ -8798,8 +20349,7 @@ function PortfolioSection({
         </p>
         <button
           type="button"
-          className="mt-3 w-full rounded-[var(--radius)] py-3.5 font-display text-base font-black tracking-wide disabled:opacity-40"
-          style={side === "buy" ? { background: "var(--accent)", color: "var(--accent-ink)" } : { background: "var(--red)", color: "#fff" }}
+          className={`btn-lip mt-3 w-full disabled:opacity-40 ${side === "sell" ? "btn-lip-red" : ""}`}
           disabled={buyMut.isPending || sellMut.isPending || (side === "buy" ? balance <= 0 : !btcPos)}
           onClick={onExecute}
         >
@@ -8810,7 +20360,15 @@ function PortfolioSection({
             type="button"
             className="mt-2 w-full rounded-[var(--radius)] border border-[var(--red)] py-3 font-display text-sm font-black tracking-wide text-[var(--red)] disabled:opacity-40"
             disabled={sellMut.isPending}
-            onClick={() => doSell({ closeAll: true })}
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              pendingFillRef.current = {
+                label: "Sell all",
+                x: rect.x + rect.width / 2,
+                y: rect.y + rect.height / 2,
+              };
+              doSell({ closeAll: true });
+            }}
             aria-label="Close all: sell the entire BTC position for its current coin value"
           >
             Close all — sell everything ({Math.round(posValueCoins).toLocaleString()} coins)
@@ -8821,11 +20379,32 @@ function PortfolioSection({
         ) : null}
       </div>
 
-      {trades.length > 0 ? (
-        <div className="mt-4">
-          <p className="mb-2 text-xs font-semibold tracking-wide text-[var(--dim)] uppercase">
+      <div className="mt-4">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <p className="min-w-0 text-xs font-semibold tracking-wide text-[var(--dim)] uppercase">
             Trade history — tap a trade for its coach's review
           </p>
+          <button
+            type="button"
+            onClick={() => setJournalOpen(true)}
+            aria-label="Open trade journal — realized P&L scorecard"
+            className="flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-2 font-display text-[13px] font-extrabold"
+            style={{
+              background: "var(--purple-card2)",
+              color: "#c9bdf5",
+              boxShadow: "inset 0 0 0 1px rgba(124,92,255,0.55)",
+            }}
+          >
+            <Icon name="list" size={14} strokeWidth={2.2} />
+            Journal
+          </button>
+        </div>
+        {trades.length === 0 ? (
+          <p className={`${cardCls} p-4 text-sm leading-relaxed text-[var(--dim)]`}>
+            No trades yet — your first buy lands here, and the Journal
+            starts scoring once closes are on the record.
+          </p>
+        ) : (
           <div className={`overflow-hidden ${cardCls}`} style={{ borderRadius: "var(--radius)" }}>
             {trades.slice(0, 10).map((t, i) => (
               <button
@@ -8853,8 +20432,8 @@ function PortfolioSection({
               </button>
             ))}
           </div>
-        </div>
-      ) : null}
+        )}
+      </div>
 
       {alertsOpen ? (
         <BottomSheet
@@ -9077,6 +20656,114 @@ function PortfolioSection({
           subtitle={`A computed pre-trade read of the ${candles.length} real Coinbase candles in view (${range} view) and your live indicator settings. The support and resistance lines are on your chart while this sheet is open.`}
           onClose={() => setReadOpen(false)}
         >
+          {/* Timeframe Check entry — the violet chart-intelligence
+              pill. It lives here in the Read sheet header rather
+              than the chip row: that row already wraps three lines
+              at 390px and violet there is reserved for chart type.
+              One entry point only; it stacks the confluence sheet
+              on top of this one and changes nothing. */}
+          <button
+            type="button"
+            onClick={() => {
+              setTfOpen(true);
+              // Fresh hourly history on every open — the check is
+              // recomputed from whatever this refetch lands.
+              void tfQ.refetch();
+            }}
+            aria-label="Timeframe Check — do the 1 hour, 4 hour and 1 day trends agree? Opens the multi-timeframe confluence table, computed from closed Coinbase candles"
+            className="mt-4 flex w-full items-center gap-2.5 rounded-full px-4 py-3 text-left text-white"
+            style={{
+              background: "var(--violet)",
+              boxShadow: "inset 0 1px 0 rgba(255,255,255,0.25), 0 6px 18px rgba(124,92,255,0.35)",
+            }}
+          >
+            <Icon name="clock" size={17} strokeWidth={2.2} />
+            <span className="min-w-0 flex-1">
+              <span className="font-display block text-[15px] leading-tight font-black">
+                Timeframe Check
+              </span>
+              <span className="block text-[11px] leading-tight font-semibold text-white/80">
+                Do the timeframes agree?
+              </span>
+            </span>
+            <span className="mono shrink-0 text-xs font-bold tracking-wide">
+              1H · 4H · 1D
+            </span>
+            <Icon name="chevron" size={15} className="shrink-0" />
+          </button>
+                    {/* ATR Risk Planner entry — the second violet
+              chart-intelligence pill, next to Timeframe Check in
+              this sheet header for the same reason: the chip row
+              already wraps at 390px and violet there is chart type.
+              One entry point only; it stacks the planner sheet on
+              top of this one and changes nothing. */}
+          <button
+            type="button"
+            onClick={() => {
+              setAtrOpen(true);
+              // Fresh hourly candles + live spot on every open —
+              // the plan is recomputed from whatever lands.
+              void atrQ.refetch();
+              void atrSpotQ.refetch();
+            }}
+            aria-label="ATR Risk Planner — size a buy by how much BTC has been moving: ATR from closed Coinbase hourly candles, a stop, whole-coin size for your risk budget, and 1R and 2R targets"
+            className="mt-2 flex w-full items-center gap-2.5 rounded-full px-4 py-3 text-left text-white"
+            style={{
+              background: "var(--violet)",
+              boxShadow: "inset 0 1px 0 rgba(255,255,255,0.25), 0 6px 18px rgba(124,92,255,0.35)",
+            }}
+          >
+            <Icon name="shield" size={17} strokeWidth={2.2} />
+            <span className="min-w-0 flex-1">
+              <span className="font-display block text-[15px] leading-tight font-black">
+                ATR Risk Planner
+              </span>
+              <span className="block text-[11px] leading-tight font-semibold text-white/80">
+                How big a buy can your stop afford?
+              </span>
+            </span>
+            <span className="mono shrink-0 text-xs font-bold tracking-wide">
+              ATR({indSettings.atrPeriod})
+            </span>
+            <Icon name="chevron" size={15} className="shrink-0" />
+          </button>
+          {/* Volume Profile entry — the third violet
+              chart-intelligence pill, next to Timeframe Check and
+              ATR Risk Planner in this sheet header for the same
+              reason: the chip row already wraps at 390px and
+              violet there is chart type. One entry point only; it
+              stacks the profile sheet on top of this one and
+              changes nothing. The window follows the chart range
+              selected behind the sheet. */}
+          <button
+            type="button"
+            onClick={() => {
+              setVpOpen(true);
+              // Fresh hourly candles on every open — the profile
+              // is recomputed from whatever this refetch lands.
+              void vpQ.refetch();
+            }}
+            aria-label={`Volume Profile — where the trading actually happened in your ${range} view: volume by price from closed Coinbase hourly candles, with the point of control and 70 percent value area`}
+            className="mt-2 flex w-full items-center gap-2.5 rounded-full px-4 py-3 text-left text-white"
+            style={{
+              background: "var(--violet)",
+              boxShadow: "inset 0 1px 0 rgba(255,255,255,0.25), 0 6px 18px rgba(124,92,255,0.35)",
+            }}
+          >
+            <Icon name="signal" size={17} strokeWidth={2.2} />
+            <span className="min-w-0 flex-1">
+              <span className="font-display block text-[15px] leading-tight font-black">
+                Volume Profile
+              </span>
+              <span className="block text-[11px] leading-tight font-semibold text-white/80">
+                Where the trading actually happened
+              </span>
+            </span>
+            <span className="mono shrink-0 text-xs font-bold tracking-wide">
+              {range}
+            </span>
+            <Icon name="chevron" size={15} className="shrink-0" />
+          </button>
           {!chartRead ? (
             <p className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-5 text-center text-sm text-[var(--dim)]">
               Coinbase candles aren't loaded right now, so there's nothing honest to read. The read is computed from the same candles the chart draws — once they're back, so is the read.
@@ -9101,7 +20788,7 @@ function PortfolioSection({
                   <span className="mono text-sm font-bold text-[#d8cff7]">
                     {chartRead.confidence}% confidence
                   </span>
-                  <span className="mono ml-auto text-[11px] text-[#b7a6ff]">
+                  <span className="mono ml-auto text-[11px] text-[#c4b5fd]">
                     BTC ${fmtPrice(chartRead.lastPrice)}
                   </span>
                 </div>
@@ -9187,6 +20874,30 @@ function PortfolioSection({
                       : "warming up"}
                   </span>
                 </div>
+                {indSettings.fibOn ? (
+                  <div className="flex items-baseline justify-between gap-2 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                    <span className="mono text-sm font-bold" style={{ color: "#7dd3fc" }}>{fibLabel(indSettings)}</span>
+                    <span className="mono text-sm font-bold">
+                      {chartRead.fib != null
+                        ? `nearest ${fmtFibRatio(chartRead.fib.ratio)} at $${fmtPrice(chartRead.fib.value)} — price ${Math.abs(chartRead.fib.pct).toFixed(1)}% ${chartRead.fib.pct >= 0 ? "above" : "below"}`
+                        : vwapLoading
+                          ? "loading hourly candles…"
+                          : "unavailable — not enough closed hourly candles"}
+                    </span>
+                  </div>
+                ) : null}
+                {indSettings.vwapOn ? (
+                  <div className="flex items-baseline justify-between gap-2 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                    <span className="mono text-sm font-bold" style={{ color: "#7dd3fc" }}>{vwapLabel(indSettings)}</span>
+                    <span className="mono text-sm font-bold">
+                      {chartRead.vwap != null
+                        ? `$${fmtPrice(chartRead.vwap.value)} — price ${Math.abs(chartRead.vwap.pct).toFixed(1)}% ${chartRead.vwap.pct >= 0 ? "above" : "below"}`
+                        : vwapLoading
+                          ? "loading hourly candles…"
+                          : "unavailable — history doesn't reach the anchor"}
+                    </span>
+                  </div>
+                ) : null}
               </div>
               <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
                 Every reading uses your live settings — change {rsiLabel(indSettings)} in the indicator sheet and this read recomputes on the new period.
@@ -9232,6 +20943,652 @@ function PortfolioSection({
         </BottomSheet>
       ) : null}
 
+      {tfOpen ? (
+        <BottomSheet
+          label="Timeframe Check"
+          title="Timeframe Check"
+          subtitle={`Do the 1H, 4H and 1D trends agree? EMA 9/21/50 stack plus your ${rsiLabel(indSettings)}, computed from closed Coinbase candles only — the still-forming candle never counts. Nothing is stored; it recomputes on every open.`}
+          onClose={() => setTfOpen(false)}
+        >
+          {!tfCheck ? (
+            tfQ.isPending || tfQ.isFetching ? (
+              <div className="mt-4" role="status" aria-label="Loading 150 days of hourly Coinbase candles for the timeframe check">
+                <div className="skeleton h-[92px] rounded-[var(--radius)]" />
+                <div className="skeleton mt-2 h-[104px] rounded-2xl" />
+                <div className="skeleton mt-2 h-[104px] rounded-2xl" />
+                <div className="skeleton mt-2 h-[104px] rounded-2xl" />
+                <p className="mono mt-3 text-center text-[11px] text-[var(--dim)]">
+                  Loading 150 days of hourly Coinbase candles…
+                </p>
+              </div>
+            ) : (
+              <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-5 text-center">
+                <p className="text-sm text-[var(--dim)]">
+                  {tfQ.data?.message ??
+                    "Coinbase candles aren't loaded right now, so there's nothing honest to check. The table is computed from real closed candles — once they're back, so is the check."}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void tfQ.refetch()}
+                  aria-label="Retry loading Coinbase candles for the timeframe check"
+                  className="mt-3 rounded-full bg-[var(--violet)] px-4 py-2 text-sm font-bold text-white"
+                >
+                  Try again
+                </button>
+              </div>
+            )
+          ) : (
+            <>
+              {/* Confluence headline */}
+              <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+                <div className="flex items-center gap-3">
+                  <span
+                    className="mono grid h-14 w-14 shrink-0 place-items-center rounded-2xl text-[22px] font-black"
+                    style={
+                      tfCheck.total == null
+                        ? { background: "rgba(255,255,255,0.14)", color: "#ffffff" }
+                        : tfCheck.total > 0
+                          ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                          : tfCheck.total < 0
+                            ? { background: "var(--red)", color: "#ffffff" }
+                            : { background: "var(--gold)", color: "#1a1200" }
+                    }
+                    aria-label={
+                      tfCheck.total == null
+                        ? "Confluence score unavailable"
+                        : `Confluence score ${fmtSigned(tfCheck.total)} on a minus 6 to plus 6 scale`
+                    }
+                  >
+                    {tfCheck.total == null ? "—" : fmtSigned(tfCheck.total)}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="font-display text-[17px] leading-snug font-black break-words text-white">
+                      {tfCheck.headline}
+                    </p>
+                    <p className="mono mt-1 text-[11px] leading-relaxed text-[#c9bdf5]">
+                      Confluence score −6…+6 · trend point + momentum point per timeframe
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-white/15 pt-3">
+                  <p className="mono min-w-0 flex-1 text-[11px] leading-relaxed text-[#d8cff7]">
+                    As of {fmtDetroitTime(tfCheck.asOfSec)} ET — close of the last
+                    closed hourly candle
+                    {tfCheck.formingExcluded
+                      ? "; the hour still forming is excluded"
+                      : ""}
+                    .
+                  </p>
+                  <button
+                    type="button"
+                    disabled={tfQ.isFetching}
+                    onClick={() => void tfQ.refetch()}
+                    aria-label="Refresh the timeframe check with fresh Coinbase candles"
+                    className="mono flex shrink-0 items-center gap-1.5 rounded-full bg-white/12 px-3 py-1.5 text-[11px] font-bold text-white disabled:opacity-40"
+                    style={{ boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.25)" }}
+                  >
+                    <Icon name="refresh" size={12} strokeWidth={2.2} />
+                    {tfQ.isFetching ? "Refreshing…" : "Refresh"}
+                  </button>
+                </div>
+              </div>
+
+              {/* One row per timeframe */}
+              <div className="mt-3 space-y-2">
+                {tfCheck.rows.map((row) => (
+                  <div
+                    key={row.tf}
+                    className="rounded-2xl bg-[var(--surface2)] px-4 py-3"
+                    style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        className="mono grid h-9 w-11 shrink-0 place-items-center rounded-xl text-sm font-black"
+                        style={{
+                          background: "var(--family-type-dim)",
+                          color: "var(--family-type-text)",
+                          boxShadow: "inset 0 0 0 1px var(--family-type-line)",
+                        }}
+                        aria-hidden
+                      >
+                        {row.tf}
+                      </span>
+                      <p className="min-w-0 flex-1">
+                        <span className="font-display block text-[15px] leading-tight font-black break-words">
+                          {row.alignment === "up"
+                            ? "Stacked up"
+                            : row.alignment === "down"
+                              ? "Stacked down"
+                              : "Mixed stack"}
+                        </span>
+                        <span className="mono block text-[11px] leading-tight text-[var(--dim)]">
+                          last close ${fmtPrice(row.lastClose)} ·{" "}
+                          {fmtDetroitTime(row.lastClosedAt)} ET
+                        </span>
+                      </p>
+                      <span
+                        className="mono shrink-0 rounded-full px-3 py-1.5 text-sm font-black"
+                        style={
+                          row.score == null
+                            ? { background: "var(--surface3)", color: "var(--dim)" }
+                            : row.score > 0
+                              ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                              : row.score < 0
+                                ? { background: "var(--red)", color: "#ffffff" }
+                                : { background: "var(--gold)", color: "#1a1200" }
+                        }
+                        aria-label={
+                          row.score == null
+                            ? `${row.tf} score unavailable — not enough closed history`
+                            : `${row.tf} score ${fmtSigned(row.score)} of 2`
+                        }
+                      >
+                        {row.score == null ? "—" : fmtSigned(row.score)}
+                      </span>
+                    </div>
+                    <p className="mono mt-2.5 text-[12px] leading-relaxed font-bold break-words">
+                      {row.ordering}
+                    </p>
+                    {row.ema9 != null && row.ema21 != null && row.ema50 != null ? (
+                      <p className="mono mt-0.5 text-[11px] leading-relaxed text-[var(--dim)]">
+                        EMA9 ${fmtPrice(row.ema9)} · EMA21 ${fmtPrice(row.ema21)} ·
+                        EMA50 ${fmtPrice(row.ema50)}
+                      </p>
+                    ) : null}
+                    <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 border-t border-[var(--border)] pt-2">
+                      <p className="mono text-[12px] font-bold">
+                        {rsiLabel(indSettings)}{" "}
+                        <span
+                          style={{
+                            color:
+                              row.rsi == null
+                                ? "var(--dim)"
+                                : row.rsi > 50
+                                  ? "var(--accent)"
+                                  : row.rsi < 50
+                                    ? "var(--red)"
+                                    : "var(--gold)",
+                          }}
+                        >
+                          {row.rsi == null ? "warming up" : row.rsi.toFixed(1)}
+                        </span>
+                        {row.rsi != null ? (
+                          <span className="font-semibold text-[var(--dim)]">
+                            {" "}
+                            — {row.rsi > 50 ? "above" : row.rsi < 50 ? "below" : "on"} the
+                            50 midline
+                          </span>
+                        ) : null}
+                      </p>
+                      <p className="mono ml-auto text-[11px] font-semibold text-[var(--dim)]">
+                        Trend{" "}
+                        {row.trendPoint == null ? "—" : fmtSigned(row.trendPoint)} ·
+                        Momentum{" "}
+                        {row.momentumPoint == null
+                          ? "—"
+                          : fmtSigned(row.momentumPoint)}
+                      </p>
+                    </div>
+                    <p className="mono mt-1.5 text-[10px] leading-relaxed text-[var(--faint)]">
+                      {row.candleCount.toLocaleString()} closed {row.tf}{" "}
+                      {row.candleCount === 1 ? "candle" : "candles"} · score −2…+2
+                    </p>
+                  </div>
+                ))}
+              </div>
+
+              {/* How to read it + anchors + the honest line */}
+              <p className="mono mt-4 rounded-2xl border border-[var(--border)] px-4 py-3 text-[11px] leading-relaxed text-[var(--dim)]">
+                How the score works: trend +1 when price &gt; EMA9 &gt; EMA21 &gt;
+                EMA50 (−1 for the mirror stack, 0 when the stack is mixed) plus
+                momentum +1 when your {rsiLabel(indSettings)} is above 50 (−1
+                below). Change the RSI period in the indicator settings and this
+                table recomputes on the new period — on closed candles, so it can
+                differ from the chart's live RSI, which includes the forming
+                candle.
+              </p>
+              <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--faint)]">
+                Anchors, so you can hand-check: 4H buckets start at
+                00/04/08/12/16/20 UTC and 1D buckets run Detroit midnight to
+                midnight — both built from the same{" "}
+                {tfCheck.hourlyCount.toLocaleString()} closed hourly Coinbase
+                candles. Only complete buckets count, so the current 4H bucket
+                and today's Detroit day are out until they close.
+              </p>
+              <p className="mono mt-2 text-[11px] leading-relaxed font-semibold text-[var(--gold)]">
+                Alignment is not a promise — it describes closed candles that
+                already happened and can flip on the next closed candle.
+              </p>
+              <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--faint)]">
+                Opening this check placed no order and moved no coins.
+              </p>
+            </>
+          )}
+        </BottomSheet>
+      ) : null}
+
+            {atrOpen ? (
+        <BottomSheet
+          label="ATR Risk Planner"
+          title="ATR Risk Planner"
+          subtitle={`Size a buy by how much BTC has actually been moving — ATR(${indSettings.atrPeriod}) from closed Coinbase hourly candles, solved against the live price. The red stop and lime 2R lines are on your chart while this sheet is open.`}
+          onClose={() => setAtrOpen(false)}
+        >
+          {!atrPlan ? (
+            atrQ.isPending || atrQ.isFetching || atrSpotQ.isPending ? (
+              <div className="mt-4" role="status" aria-label="Loading closed Coinbase hourly candles for the ATR risk planner">
+                <div className="skeleton h-[92px] rounded-[var(--radius)]" />
+                <div className="skeleton mt-2 h-[104px] rounded-2xl" />
+                <div className="skeleton mt-2 h-[104px] rounded-2xl" />
+                <p className="mono mt-3 text-center text-[11px] text-[var(--dim)]">
+                  Loading closed Coinbase hourly candles…
+                </p>
+              </div>
+            ) : (
+              <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-5 text-center">
+                <p className="text-sm text-[var(--dim)]">
+                  {atrQ.data && !atrQ.data.ok
+                    ? atrQ.data.message
+                    : `Not enough closed hourly candles for ATR(${indSettings.atrPeriod}) yet — the planner needs ${indSettings.atrPeriod + 1} closed hours and never guesses from the forming one.`}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void atrQ.refetch();
+                    void atrSpotQ.refetch();
+                  }}
+                  aria-label="Retry loading Coinbase candles for the ATR risk planner"
+                  className="mt-3 rounded-full bg-[var(--violet)] px-4 py-2 text-sm font-bold text-white"
+                >
+                  Try again
+                </button>
+              </div>
+            )
+          ) : (
+            <>
+              {/* How much BTC moves */}
+              <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+                <p className="text-sm leading-relaxed text-[#e6e0fa]">
+                  BTC typically moves about{" "}
+                  <span className="mono font-black text-white">
+                    ${fmtPrice(atrPlan.atr)}
+                  </span>{" "}
+                  an hour right now.
+                </p>
+                <p className="mono mt-1.5 text-[12px] leading-relaxed text-[#c9bdf5]">
+                  ATR({atrPlan.period}) ${fmtPrice(atrPlan.atr)} ·{" "}
+                  {atrPlan.atrPct.toFixed(2)}% of the live price $
+                  {fmtPrice(atrPlan.livePrice)}
+                </p>
+                <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-white/15 pt-3">
+                  <p className="mono min-w-0 flex-1 text-[11px] leading-relaxed text-[#d8cff7]">
+                    As of {fmtDetroitTime(atrPlan.asOfSec)} ET — close of
+                    the last closed hourly candle
+                    {atrPlan.formingExcluded
+                      ? "; the hour still forming is excluded"
+                      : ""}
+                    . {atrPlan.candleCount.toLocaleString()} closed hourly
+                    candles, Wilder smoothing.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={atrQ.isFetching || atrSpotQ.isFetching}
+                    onClick={() => {
+                      void atrQ.refetch();
+                      void atrSpotQ.refetch();
+                    }}
+                    aria-label="Refresh the ATR risk planner with fresh Coinbase candles and live price"
+                    className="mono flex shrink-0 items-center gap-1.5 rounded-full bg-white/12 px-3 py-1.5 text-[11px] font-bold text-white disabled:opacity-40"
+                    style={{ boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.25)" }}
+                  >
+                    <Icon name="refresh" size={12} strokeWidth={2.2} />
+                    {atrQ.isFetching || atrSpotQ.isFetching ? "Refreshing…" : "Refresh"}
+                  </button>
+                </div>
+              </div>
+
+              {/* The sized plan */}
+              <div
+                className="mt-3 rounded-2xl bg-[var(--surface2)] px-4 py-3"
+                style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+              >
+                <p className="mono text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+                  Buy size that risks {atrPlan.riskCoins.toLocaleString()}{" "}
+                  {atrPlan.riskCoins === 1 ? "coin" : "coins"}
+                </p>
+                <p className="mt-1 flex flex-wrap items-baseline gap-x-2">
+                  <span className="mono text-[28px] leading-none font-black">
+                    {atrPlan.size.toLocaleString()}
+                  </span>
+                  <span className="text-sm font-bold text-[var(--dim)]">
+                    coins ≈ {fmtQty(atrPlan.size / atrPlan.livePrice)} BTC
+                  </span>
+                  {atrPlan.capped ? (
+                    <span
+                      className="mono rounded-full px-2 py-0.5 text-[9px] font-bold tracking-widest uppercase"
+                      style={{ background: "rgba(255,201,60,0.16)", color: "var(--gold)" }}
+                    >
+                      Capped at your wallet
+                    </span>
+                  ) : null}
+                </p>
+                <p className="mono mt-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
+                  {atrPlan.capped
+                    ? `The formula size is ${atrPlan.formulaSize.toLocaleString()} coins — more than your ${balance.toLocaleString()} free coins, so the plan caps at your whole free wallet. At this size a stop-out loses about ${atrPlan.actualRisk.toFixed(2)} coins, under your ${atrPlan.riskCoins.toLocaleString()}-coin budget.`
+                    : `If price falls to the stop, this size loses about ${atrPlan.actualRisk.toFixed(2)} coins — your ${atrPlan.riskCoins.toLocaleString()}-coin budget, rounded down to whole coins. Your free wallet is ${balance.toLocaleString()} coins.`}
+                </p>
+                <div className="mt-3 space-y-2 border-t border-[var(--border)] pt-3 text-sm">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="font-bold" style={{ color: "var(--red)" }}>
+                      Stop · {atrPlan.multiplier.toFixed(1)}× ATR below live
+                    </span>
+                    <span className="mono font-bold">
+                      ${fmtPrice(atrPlan.stop)}
+                      <span className="ml-1.5 text-[11px] font-semibold text-[var(--dim)]">
+                        −${fmtPrice(atrPlan.stopDistance)}
+                      </span>
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="font-bold text-[var(--dim)]">
+                      1R target · one stop-distance up
+                    </span>
+                    <span className="mono font-bold">
+                      ${fmtPrice(atrPlan.target1)}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="font-bold" style={{ color: "var(--accent)" }}>
+                      2R target · two stop-distances up
+                    </span>
+                    <span className="mono font-bold">
+                      ${fmtPrice(atrPlan.target2)}
+                    </span>
+                  </div>
+                </div>
+                <p className="mono mt-2.5 text-[11px] leading-relaxed text-[var(--faint)]">
+                  Size = risk budget × live price ÷ stop distance, rounded
+                  down to whole coins, never more than your free wallet.
+                  The red STP and lime 2R lines on the chart are this stop
+                  and 2R target — they leave with this sheet.
+                </p>
+              </div>
+
+              {/* Adjustable, persisted settings */}
+              <div
+                className="mt-3 rounded-2xl bg-[var(--surface2)] px-4 py-3"
+                style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+              >
+                <p className="font-display text-[15px] leading-tight font-black">
+                  Your planner settings
+                </p>
+                <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">
+                  Saved automatically — the planner reopens exactly as you
+                  leave it. The risk budget is a flat coin amount: the most
+                  this plan is built to lose if the stop is hit.
+                </p>
+                <PeriodControl
+                  name="ATR period (hours)"
+                  value={indSettings.atrPeriod}
+                  field={FIELDS.updateIndicatorSettings.atrPeriod}
+                  onChange={(v) =>
+                    setAtrSetting({ atrPeriod: clamp(Math.round(v), 2, 100) })
+                  }
+                />
+                <PeriodControl
+                  name="Stop multiplier"
+                  value={indSettings.atrMultiplier}
+                  step={0.1}
+                  format={(n) => `${n.toFixed(1)}×`}
+                  field={FIELDS.updateIndicatorSettings.atrMultiplier}
+                  onChange={(v) =>
+                    setAtrSetting({
+                      atrMultiplier: clamp(Math.round(v * 10) / 10, 0.5, 3),
+                    })
+                  }
+                />
+                <PeriodControl
+                  name="Risk budget (coins)"
+                  value={indSettings.atrRiskCoins}
+                  field={FIELDS.updateIndicatorSettings.atrRiskCoins}
+                  onChange={(v) =>
+                    setAtrSetting({
+                      atrRiskCoins: clamp(Math.round(v), 1, 1000),
+                    })
+                  }
+                />
+              </div>
+
+              <p className="mono mt-4 text-[11px] leading-relaxed font-semibold text-[var(--gold)]">
+                ATR measures how much BTC has been moving, not which way —
+                the planner sizes the trade, it does not pick it.
+              </p>
+              <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--faint)]">
+                Opening this planner placed no order and moved no coins. If
+                you buy, set the stop for real with the bracket on your
+                position card — that is where a planned stop becomes an
+                actual one.
+              </p>
+            </>
+          )}
+        </BottomSheet>
+      ) : null}
+
+      {vpOpen ? (
+        <BottomSheet
+          label="Volume Profile"
+          title="Volume Profile"
+          subtitle={`Where the trading actually happened in your ${range} view — volume by price from the closed Coinbase hourly candles spanning that window. The lime POC and violet VAH / VAL lines are on your chart while this sheet is open.`}
+          onClose={() => setVpOpen(false)}
+        >
+          {!volumeProfile ? (
+            vpQ.isPending || vpQ.isFetching ? (
+              <div className="mt-4" role="status" aria-label={`Loading closed Coinbase hourly candles for the ${range} volume profile`}>
+                <div className="skeleton h-[92px] rounded-[var(--radius)]" />
+                <div className="skeleton mt-2 h-[104px] rounded-2xl" />
+                <div className="skeleton mt-2 h-[104px] rounded-2xl" />
+                <p className="mono mt-3 text-center text-[11px] text-[var(--dim)]">
+                  Loading closed Coinbase hourly candles…
+                </p>
+              </div>
+            ) : (
+              <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-5 text-center">
+                <p className="text-sm text-[var(--dim)]">
+                  {vpQ.data && !vpQ.data.ok
+                    ? vpQ.data.message
+                    : "Coinbase hourly candles aren't loaded right now, so there's no honest profile to draw. The profile is computed from real closed candles — once they're back, so is it."}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void vpQ.refetch()}
+                  aria-label="Retry loading Coinbase hourly candles for the volume profile"
+                  className="mt-3 rounded-full bg-[var(--violet)] px-4 py-2 text-sm font-bold text-white"
+                >
+                  Try again
+                </button>
+              </div>
+            )
+          ) : (
+            <>
+              {/* Plain-words read */}
+              <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+                <p className="text-sm leading-relaxed text-[#e6e0fa]">
+                  Most trading happened near{" "}
+                  <span className="mono font-black text-white">
+                    ${fmtPrice(volumeProfile.poc.mid)}
+                  </span>
+                  ; price is {volumeProfile.priceVsValue} the value area
+                  — above value often means buyers in control, below
+                  means sellers; it can still reverse.
+                </p>
+                <p className="mono mt-1.5 text-[12px] leading-relaxed text-[#c9bdf5]">
+                  Latest closed hour ${fmtPrice(volumeProfile.latestPrice)}{" "}
+                  · value area ${fmtPrice(volumeProfile.val)} – $
+                  {fmtPrice(volumeProfile.vah)} holds{" "}
+                  {volumeProfile.valueAreaSharePct.toFixed(1)}% of the
+                  window's volume
+                </p>
+                <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-white/15 pt-3">
+                  <p className="mono min-w-0 flex-1 text-[11px] leading-relaxed text-[#d8cff7]">
+                    {range} view · {volumeProfile.candleCount.toLocaleString()}{" "}
+                    closed hourly candles,{" "}
+                    {fmtDetroitTime(volumeProfile.windowStartSec)} ET to{" "}
+                    {fmtDetroitTime(volumeProfile.windowEndSec)} ET. As of{" "}
+                    {fmtDetroitTime(volumeProfile.windowEndSec)} ET — close
+                    of the last closed hour; the hour still forming is
+                    excluded. {fmtVolumeBtc(volumeProfile.totalVolume)} BTC
+                    traded in the window.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={vpQ.isFetching}
+                    onClick={() => void vpQ.refetch()}
+                    aria-label="Refresh the volume profile with fresh Coinbase hourly candles"
+                    className="mono flex shrink-0 items-center gap-1.5 rounded-full bg-white/12 px-3 py-1.5 text-[11px] font-bold text-white disabled:opacity-40"
+                    style={{ boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.25)" }}
+                  >
+                    <Icon name="refresh" size={12} strokeWidth={2.2} />
+                    {vpQ.isFetching ? "Refreshing…" : "Refresh"}
+                  </button>
+                </div>
+              </div>
+
+              {/* Key levels — exact prices */}
+              <div className="mt-3 grid grid-cols-3 gap-2">
+                <div className="rounded-2xl bg-[var(--surface2)] px-3 py-3">
+                  <p className="mono text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--accent)" }}>
+                    POC
+                  </p>
+                  <p className="mono mt-1 text-[13px] leading-none font-bold whitespace-nowrap">
+                    ${fmtPrice(volumeProfile.poc.mid)}
+                  </p>
+                  <p className="mono mt-1 text-[10px] leading-relaxed text-[var(--dim)]">
+                    heaviest bucket · {volumeProfile.poc.sharePct.toFixed(1)}%
+                    of volume · lime line
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-[var(--surface2)] px-3 py-3">
+                  <p className="mono text-[10px] font-bold tracking-widest uppercase" style={{ color: "#c4b5fd" }}>
+                    VAH
+                  </p>
+                  <p className="mono mt-1 text-[13px] leading-none font-bold whitespace-nowrap">
+                    ${fmtPrice(volumeProfile.vah)}
+                  </p>
+                  <p className="mono mt-1 text-[10px] leading-relaxed text-[var(--dim)]">
+                    value area high · violet line
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-[var(--surface2)] px-3 py-3">
+                  <p className="mono text-[10px] font-bold tracking-widest uppercase" style={{ color: "#c4b5fd" }}>
+                    VAL
+                  </p>
+                  <p className="mono mt-1 text-[13px] leading-none font-bold whitespace-nowrap">
+                    ${fmtPrice(volumeProfile.val)}
+                  </p>
+                  <p className="mono mt-1 text-[10px] leading-relaxed text-[var(--dim)]">
+                    value area low · violet line
+                  </p>
+                </div>
+              </div>
+
+              {/* Volume by price — highest bucket on top, like the
+                  chart's price axis. Lime = POC, violet = inside the
+                  70% value area, dim violet = outside it. */}
+              <p className={`${labelCls} mt-5`}>
+                Volume by price — {volumeProfile.bucketCount} buckets
+              </p>
+              <div
+                className="rounded-2xl bg-[var(--surface2)] px-3 py-2.5"
+                role="img"
+                aria-label={`Volume by price across ${volumeProfile.bucketCount} buckets from $${fmtPrice(volumeProfile.rangeLow)} to $${fmtPrice(volumeProfile.rangeHigh)}. Point of control $${fmtPrice(volumeProfile.poc.mid)} with ${fmtVolumeBtc(volumeProfile.poc.volume)} BTC, ${volumeProfile.poc.sharePct.toFixed(1)} percent of volume. Value area $${fmtPrice(volumeProfile.val)} to $${fmtPrice(volumeProfile.vah)} holding ${volumeProfile.valueAreaSharePct.toFixed(1)} percent. Price is ${volumeProfile.priceVsValue} the value area.`}
+              >
+                {[...volumeProfile.buckets].reverse().map((b) => (
+                  <div
+                    key={b.index}
+                    className="flex items-center gap-1.5 py-[3px]"
+                    aria-hidden
+                  >
+                    <span
+                      className="mono w-[54px] shrink-0 text-right text-[10px] font-semibold"
+                      style={{
+                        color: b.isPoc
+                          ? "var(--accent)"
+                          : b.inValueArea
+                            ? "#c4b5fd"
+                            : "var(--faint)",
+                      }}
+                    >
+                      ${Math.round(b.mid).toLocaleString("en-US")}
+                    </span>
+                    <span className="h-[13px] min-w-0 flex-1 overflow-hidden rounded-[4px] bg-black/35">
+                      <span
+                        className="bar-anim block h-full rounded-[4px]"
+                        style={{
+                          width: `${volumeProfile.poc.volume > 0 ? Math.max((b.volume / volumeProfile.poc.volume) * 100, b.volume > 0 ? 1.5 : 0) : 0}%`,
+                          background: b.isPoc
+                            ? "var(--accent)"
+                            : b.inValueArea
+                              ? "var(--violet)"
+                              : "rgba(124,92,255,0.38)",
+                        }}
+                      />
+                    </span>
+                    <span className="mono w-[148px] shrink-0 text-[10px] whitespace-nowrap text-[var(--dim)]">
+                      {fmtVolumeBtc(b.volume)} BTC · {b.sharePct.toFixed(1)}%
+                      {b.isPoc ? (
+                        <span className="font-black text-[var(--accent)]"> POC</span>
+                      ) : null}
+                    </span>
+                  </div>
+                ))}
+                <p className="mono mt-2 flex flex-wrap gap-x-3 gap-y-1 border-t border-[var(--border)] pt-2 text-[10px] text-[var(--dim)]">
+                  <span>
+                    <span className="font-black text-[var(--accent)]">■</span>{" "}
+                    POC — heaviest bucket
+                  </span>
+                  <span>
+                    <span className="font-black" style={{ color: "var(--violet)" }}>■</span>{" "}
+                    inside the 70% value area
+                  </span>
+                  <span>
+                    <span className="font-black" style={{ color: "rgba(124,92,255,0.55)" }}>■</span>{" "}
+                    outside it
+                  </span>
+                </p>
+              </div>
+
+              <p className="mono mt-3 text-[11px] leading-relaxed text-[var(--dim)]">
+                How it's built, so you can hand-check it: the window's $
+                {fmtPrice(volumeProfile.rangeLow)} – $
+                {fmtPrice(volumeProfile.rangeHigh)} span is cut into{" "}
+                {volumeProfile.bucketCount} equal buckets, each $
+                {fmtPrice(volumeProfile.bucketWidth)} wide (row prices are
+                bucket midpoints). Each closed hourly candle's whole volume
+                goes into the one bucket holding its typical price,
+                (high + low + close) ÷ 3. The POC line sits at the heaviest
+                bucket's midpoint ($
+                {fmtPrice(volumeProfile.poc.low)} – $
+                {fmtPrice(volumeProfile.poc.high)}); the value area grows
+                from there to the heavier neighbouring bucket until it
+                holds at least 70% of the volume, and VAH / VAL are its top
+                and bottom edges. Switch the chart range and reopen — the
+                window follows it.
+              </p>
+              <p className="mono mt-2 text-[11px] leading-relaxed font-semibold text-[var(--gold)]">
+                Where volume traded is history, not a promise — price can
+                leave the value area and keep going, or snap straight back
+                into it.
+              </p>
+              <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--faint)]">
+                Nothing is stored and opening this profile placed no order
+                and moved no coins. The POC / VAH / VAL lines leave the
+                chart when this sheet closes.
+              </p>
+            </>
+          )}
+        </BottomSheet>
+      ) : null}
+
       {patternsOpen ? (
         <BottomSheet
           label="Pattern Radar"
@@ -9239,6 +21596,26 @@ function PortfolioSection({
           subtitle={`Live scan of the ${candles.length} real Coinbase candles on your chart (${range} view) — recomputed from the candles every time you open it; nothing is stored.${lastForming ? " The newest candle is still forming, so it isn't scanned yet." : ""} Tap a pattern to highlight its candles on the chart.`}
           onClose={() => setPatternsOpen(false)}
         >
+          <button
+            type="button"
+            onClick={() => setPatternLibraryOpen(true)}
+            aria-label="Open the Pattern Library — every pattern Pattern Radar detects, with a real example, its forward-4-hour record, and your Pattern Hunter hit rate"
+            className="mt-4 flex w-full items-center gap-3 rounded-2xl px-3.5 py-3 text-left"
+            style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+          >
+            <Icon name="candles" size={20} className="shrink-0 text-[var(--gold)]" />
+            <span className="min-w-0 flex-1">
+              <span className="font-display block text-[15px] leading-tight font-black">
+                Pattern Library
+              </span>
+              <span className="mono mt-0.5 block text-[11px] leading-snug text-[#c9bdf5]">
+                All 11 Radar patterns — real examples, forward-4h record, your hit rate
+              </span>
+            </span>
+            <span className="mono shrink-0 rounded-full bg-[var(--accent)] px-3 py-1.5 text-[11px] font-black text-[var(--accent-ink)]">
+              OPEN
+            </span>
+          </button>
           {candles.length < 2 ? (
             <p className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-5 text-center text-sm text-[var(--dim)]">
               Coinbase candles aren't loaded right now, so there's nothing to scan. The radar reads the same candles the chart draws — once they're back, so is the scan.
@@ -9334,6 +21711,42 @@ function PortfolioSection({
         </BottomSheet>
       ) : null}
 
+      {patternLibraryOpen ? (
+        <PatternLibrarySheet onClose={() => setPatternLibraryOpen(false)} />
+      ) : null}
+
+      {templatesOpen ? (
+        <ChartTemplatesSheet
+          current={indSettings}
+          templates={templatesQ.data?.templates ?? []}
+          maxTemplates={templatesQ.data?.max_templates ?? 5}
+          candleTheme={candleTheme}
+          loading={templatesQ.isPending}
+          loadError={templatesQ.isError}
+          message={templateMsg}
+          saveBusy={saveTemplateMut.isPending}
+          deleteBusyId={
+            deleteTemplateMut.isPending
+              ? (deleteTemplateMut.variables ?? null)
+              : null
+          }
+          themeBusy={candleThemeMut.isPending}
+          onApply={applyChartTemplate}
+          onSave={(name) => saveTemplateMut.mutate(name)}
+          onDelete={(id) => deleteTemplateMut.mutate(id)}
+          onTheme={pickCandleTheme}
+          onRetry={() => void templatesQ.refetch()}
+          onClose={() => setTemplatesOpen(false)}
+        />
+      ) : null}
+
+      {journalOpen ? (
+        <JournalSheet
+          onClose={() => setJournalOpen(false)}
+          onOpenCoach={(sellId) => setCoachTarget({ sellId })}
+        />
+      ) : null}
+
       {coachTarget ? (
         <CoachReviewSheet
           target={coachTarget}
@@ -9347,6 +21760,10 @@ function PortfolioSection({
       {indFocus ? (
         <IndicatorSettingsSheet
           draft={indSettings}
+          vwap={vwap}
+          vwapLoading={vwapLoading}
+          fib={fib}
+          fibLoading={vwapLoading}
           focus={indFocus}
           saving={saveIndMut.isPending}
           error={indError}
@@ -9370,20 +21787,26 @@ function PortfolioSection({
 function DuelsSection({
   duels,
   balance,
+  meta,
   setFeedback,
   showToast,
   refresh,
   challengeReq,
   wagerReq,
   celebrationDuelId,
+  identity,
+  onScout,
 }: {
   duels: State["duels"];
   balance: number;
+  meta: DuelMeta;
   setFeedback: (s: string) => void;
   showToast: (s: string) => void;
   refresh: () => void;
   challengeReq: { name: string; nonce: number } | null;
   wagerReq: { wager: number; nonce: number } | null;
+  identity: ShareIdentity;
+  onScout: (name: string) => void;
   // The duel whose win is being celebrated right now (App's duel
   // moments watcher sets it for ~1.35s on the win transition only).
   celebrationDuelId: number | null;
@@ -9394,21 +21817,20 @@ function DuelsSection({
     if (challengeReq) setOpponent(challengeReq.name);
   }, [challengeReq]);
   const [wager, setWager] = useState("100");
+  const [shareDuelId, setShareDuelId] = useState<number | null>(null);
+  const shareDuel =
+    shareDuelId != null ? duels.find((d) => d.id === shareDuelId) : undefined;
   // Stakes-ladder "Enter now" buttons land here with the tier wager set.
   useEffect(() => {
     if (wagerReq) setWager(String(wagerReq.wager));
   }, [wagerReq]);
-  const [duration, setDuration] = useState("30 min");
-  const [scores, setScores] = useState<
-    Record<number, { you: string; opp: string; winner: "you" | "opponent" }>
-  >({});
 
   const createMut = useMutation({
     mutationFn: () =>
       api.createDuel({
         opponent,
         wager: Number(wager),
-        durationLabel: duration,
+        durationLabel: "3 min sprint",
       }),
     onSuccess: (r) => {
       if (r.ok) {
@@ -9459,27 +21881,6 @@ function DuelsSection({
       setFeedback(r.message);
       refresh();
     });
-  const completeDuel = (d: Duel) => {
-    const s = scores[d.id] ?? { you: "", opp: "", winner: "you" as const };
-    const you = Number(s.you);
-    const opp = Number(s.opp);
-    if (!(you >= 0) || !(opp >= 0) || s.you === "" || s.opp === "") {
-      setFeedback("Enter both final scores to complete the duel.");
-      return;
-    }
-    api
-      .completeDuel({
-        id: d.id,
-        winner: s.winner,
-        yourScore: you,
-        oppScore: opp,
-      })
-      .then((r) => {
-        setFeedback(r.message);
-        refresh();
-      });
-  };
-
   const statusColor = (s: string) =>
     s === "active"
       ? "var(--accent)"
@@ -9509,8 +21910,10 @@ function DuelsSection({
         </p>
         <p className="mono mt-1 text-xs leading-relaxed text-[var(--dim)]">
           Your wager escrows from your wallet on create (balance: {balance.toLocaleString()} coins).
-          The bot rival matches it on accept and the pot becomes a real 2× your wager — winner
-          takes it, voiding refunds you. Your score comes from your BTC position and BTC trades only.
+          Quarter rule: stake at most 25% of your wallet (50 needs 200 · 100 needs 400 · 250
+          needs 1,000). The bot rival matches it on accept and the pot becomes a real 2× your
+          wager. Every duel is a 3-minute sprint — secret pick, then Out / ¼ in / ½ in /
+          All in with identical buying power. Most points wins. Game 1 of a best-of-3 series.
         </p>
         <div className="mt-3 grid grid-cols-2 gap-3">
           <div>
@@ -9527,19 +21930,10 @@ function DuelsSection({
             />
           </div>
           <div>
-            <label htmlFor="duel-duration" className={labelCls}>
-              Duration
-            </label>
-            <select
-              id="duel-duration"
-              className={inputCls}
-              value={duration}
-              onChange={(e) => setDuration(e.target.value)}
-            >
-              <option>30 min</option>
-              <option>4 hours</option>
-              <option>24 hours</option>
-            </select>
+            <span className={labelCls}>Format</span>
+            <p className="mono rounded-2xl border border-[var(--border)] bg-[var(--surface2)] px-3 py-2.5 text-[13px] font-bold">
+              3 min sprint · best-of-3
+            </p>
           </div>
         </div>
         <div className="mt-3">
@@ -9547,20 +21941,26 @@ function DuelsSection({
           <div className="flex flex-wrap items-center gap-2" role="group" aria-labelledby="wager-label">
             {[50, 100, 250].map((amt) => {
               const selected = wager === String(amt);
+              const tier = STAKE_TIERS[amt];
+              const locked = balance < amt * 4;
               return (
                 <button
                   key={`${amt}-${selected}`}
                   type="button"
                   aria-pressed={selected}
+                  disabled={locked}
                   onClick={() => setWager(String(amt))}
-                  className={`rounded-full px-4 py-2 font-display text-sm font-extrabold ${selected ? "chip-pop" : ""}`}
+                  aria-label={`${tier?.name ?? ""} tier, wager ${amt} coins${locked ? ` — locked, quarter rule needs ${amt * 4} coins in your wallet` : ""}`}
+                  className={`flex items-center gap-1.5 rounded-full px-3 py-2 font-display text-sm font-extrabold disabled:opacity-40 ${selected ? "chip-pop" : ""}`}
                   style={
                     selected
                       ? { background: "var(--accent)", color: "var(--accent-ink)" }
-                      : { background: "var(--surface2)", color: "var(--text)", boxShadow: "inset 0 0 0 1px var(--border)" }
+                      : { background: "var(--surface2)", color: "var(--text)", boxShadow: `inset 0 0 0 1px ${tier?.trim ?? "var(--border)"}` }
                   }
                 >
-                  {amt}
+                  <CoinStack wager={amt} size={15} />
+                  {tier?.name} {amt}
+                  {locked ? <Lock3D size={14} dim /> : null}
                 </button>
               );
             })}
@@ -9578,10 +21978,38 @@ function DuelsSection({
             </span>
           </div>
         </div>
+        {potPreview > 0 ? (
+          <p className="mono mt-3 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-2xl bg-[var(--surface2)] px-3 py-2.5 text-center text-[13px] font-black" role="status">
+            <span className="flex items-center gap-1.5" style={{ color: "var(--gold)" }}>
+              <Coin size={16} /> Win +{wagerNum} coins
+            </span>
+            <span className="text-[var(--dim)]">·</span>
+            <span className="text-[var(--red)]">Lose −{wagerNum} coins</span>
+            {balance < wagerNum * 4 ? (
+              <span className="w-full text-[11px] font-bold text-[var(--red)]">
+                Locked — quarter rule needs {(wagerNum * 4).toLocaleString()} coins in your wallet (you have {balance.toLocaleString()})
+              </span>
+            ) : null}
+            {opponent.trim() && rivalMeta(meta, opponent.trim())?.resting ? (
+              <span className="w-full text-[11px] font-bold text-[var(--red)]">
+                {opponent.trim()}'s bank is broken — resting until tomorrow
+              </span>
+            ) : null}
+            {meta.player_streak >= 3 ? (
+              <span className="w-full text-[11px] font-bold" style={{ color: "var(--gold)" }}>
+                You carry a {Math.round(wagerNum * 0.2)}-coin bounty ({meta.player_streak}-win streak) — escrows with your wager, back if you win
+              </span>
+            ) : opponent.trim() && rivalMeta(meta, opponent.trim())?.bounty_on_bot ? (
+              <span className="w-full text-[11px] font-bold" style={{ color: "var(--gold)" }}>
+                {opponent.trim()} carries a {Math.round(wagerNum * 0.2)}-coin bounty — beat them and it pays on top of the pot
+              </span>
+            ) : null}
+          </p>
+        ) : null}
         <button
           type="submit"
           className="mt-4 w-full rounded-[var(--radius)] bg-[var(--accent)] py-3 font-display text-sm font-black tracking-wide text-[var(--accent-ink)] disabled:opacity-40"
-          disabled={createMut.isPending}
+          disabled={createMut.isPending || (wagerNum > 0 && balance < wagerNum * 4)}
         >
           ESCROW &amp; OPEN ROOM
         </button>
@@ -9594,12 +22022,8 @@ function DuelsSection({
       ) : (
         <div className="mt-4 space-y-3">
           {duels.map((d) => {
-            const s = scores[d.id] ?? {
-              you: "",
-              opp: "",
-              winner: "you" as const,
-            };
             const live = d.status === "open" || d.status === "active";
+            const info = seriesInfo(duels, d);
             return (
               <div
                 key={d.id}
@@ -9638,155 +22062,148 @@ function DuelsSection({
                     >
                       {d.status}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => onScout(d.opponent)}
+                      aria-label={`Scout ${d.opponent} (bot rival) — head-to-head record, recent form, and challenge`}
+                      className="mono ml-2 rounded-full bg-[var(--surface2)] px-2 py-0.5 align-middle text-[10px] font-bold tracking-wide text-[var(--teal)] uppercase"
+                      style={{ boxShadow: "inset 0 0 0 1px rgba(0,229,199,0.45)" }}
+                    >
+                      Scout
+                    </button>
                   </p>
-                  <p className="mono text-sm text-[var(--dim)]">
-                    {d.wager} coins · {d.duration_label} · pot{" "}
-                    <span style={{ color: "var(--gold)" }}>{d.wager + d.opponent_escrow}</span>
+                  <p className="mono flex items-center gap-1.5 text-sm text-[var(--dim)]">
+                    {d.kind === "title" ? (
+                      <span className="flex items-center gap-1.5 font-bold" style={{ color: "var(--gold)" }}><Belt3D size={36} /> Title fight · free · game {d.game_number} of 3</span>
+                    ) : d.kind === "comeback" ? (
+                      <>Free · {d.duration_label} · win pays <span className="flex items-center gap-1 font-bold" style={{ color: "var(--gold)" }}><Coin size={14} />25</span></>
+                    ) : (
+                      <>{d.wager} coins · {d.duration_label} · pot{" "}
+                      <span className="flex items-center gap-1 font-bold" style={{ color: "var(--gold)" }}><Coin size={14} />{d.wager + d.opponent_escrow}</span></>
+                    )}
                   </p>
                 </div>
+                {d.bounty_coins > 0 ? (
+                  <p className="mono mt-1 text-xs font-bold" style={{ color: "var(--gold)" }}>
+                    Bounty {d.bounty_coins} coins on {d.bounty_holder === "you" ? "you" : d.opponent} — separate from the pot, pays once today
+                  </p>
+                ) : null}
+                {d.bank_broken ? (
+                  <p className="bank-broken-pop mono mt-1 text-xs font-black tracking-wide uppercase" style={{ color: "var(--gold)" }} role="status">
+                    Bank broken — {d.opponent} rests until tomorrow
+                  </p>
+                ) : null}
+                {d.earned_titles ? (
+                  <p className="mono mt-1 text-xs font-bold text-[var(--accent)]">
+                    Title earned: {d.earned_titles.split(",").map((t) => TITLE_LABELS[t] ?? t).join(", ")}
+                    {d.xp_bonus > 0 ? ` · Nemesis double XP (+${25 + d.xp_bonus})` : ""}
+                  </p>
+                ) : d.xp_bonus > 0 ? (
+                  <p className="mono mt-1 text-xs font-bold text-[var(--accent)]">
+                    Nemesis beaten — double XP (+{25 + d.xp_bonus})
+                  </p>
+                ) : null}
                 <p className="mono mt-1 text-xs text-[var(--dim)]">
-                  Escrow — you: {d.wager} coins · {d.opponent} (bot):{" "}
-                  {d.opponent_escrow > 0
-                    ? `${d.opponent_escrow} coins matched${d.opponent_escrow_at ? ` · ${fmtDate(d.opponent_escrow_at)}` : ""}`
-                    : "pending — recorded when the bot accepts"}
+                  {d.kind === "title"
+                    ? "Champion Belt title fight — free best-of-3, no wager escrowed either side, the belt is the prize."
+                    : d.kind === "comeback"
+                      ? "Comeback room — free entry, no escrow either side, no MMR at stake."
+                      : d.kind === "gauntlet"
+                        ? `Weekend Gauntlet round — escrow you: ${d.wager} coins · ${d.opponent} (BOT): ${d.opponent_escrow > 0 ? `${d.opponent_escrow} coins matched from its stack` : "pending"}. The bracket is the series.`
+                        : `Escrow — you: ${d.wager} coins · ${d.opponent} (bot): ${d.opponent_escrow > 0 ? `${d.opponent_escrow} coins matched${d.opponent_escrow_at ? ` · ${fmtDate(d.opponent_escrow_at)}` : ""}` : "pending — recorded when the bot accepts"}`}
                 </p>
+                <p className="mt-1.5">
+                  <SeriesDots duels={duels} duel={d} />
+                  {info.decided ? (
+                    <span className="mono ml-2 text-[11px] font-bold" style={{ color: info.seriesWinner === "you" ? "var(--gold)" : "#b79cff" }}>
+                      {info.seriesWinner === "you" ? "You won the series" : `${d.opponent} won the series`}
+                    </span>
+                  ) : null}
+                </p>
+                {d.status === "void" ? (
+                  <p className="mono mt-1 text-sm text-[var(--dim)]">
+                    {d.result_reason === "cancelled"
+                      ? "Room cancelled — wager refunded."
+                      : `${voidReasonText(d)}.`}
+                  </p>
+                ) : null}
                 {d.status === "completed" ? (
                   <p className="mono mt-1 text-sm">
-                    Final score{" "}
-                    {d.your_score != null ? <ScoreCountUp value={d.your_score} /> : "—"} –{" "}
-                    {d.opp_score != null ? <ScoreCountUp value={d.opp_score} /> : "—"} ·{" "}
+                    {d.your_points != null && d.opp_points != null ? (
+                      <>Final points {fmtPoints(d.your_points)} – {fmtPoints(d.opp_points)} pts · </>
+                    ) : (
+                      <>
+                        Final score{" "}
+                        {d.your_score != null ? <ScoreCountUp value={d.your_score} /> : "—"} –{" "}
+                        {d.opp_score != null ? <ScoreCountUp value={d.opp_score} /> : "—"} ·{" "}
+                      </>
+                    )}
                     {d.winner === "you" ? (
                       <span className="font-bold" style={{ color: "var(--gold)" }}>
-                        VICTORY — you took the pot
+                        VICTORY — {duelWinPhrase(d)}{d.result_reason === "forfeit_opponent" ? " (forfeit)" : ""}
                       </span>
                     ) : (
                       <span className="font-bold" style={{ color: "var(--red)" }}>
-                        DEFEAT — {d.opponent} took the pot
+                        DEFEAT — {duelLossPhrase(d)}{d.result_reason === "forfeit_you" ? " (you forfeited)" : ""}
                       </span>
                     )}
                   </p>
                 ) : null}
-                {d.status === "completed" ? (
+                {(d.status === "completed" || d.status === "void") && d.kind === "gauntlet" ? (
+                  <p className="mono mt-3 text-[11px] leading-relaxed text-[var(--dim)]">
+                    Gauntlet rounds don't run it back — the next round, your trophy, or
+                    where the run ended is in the Weekend Gauntlet bracket above.
+                  </p>
+                ) : null}
+                {(d.status === "completed" || d.status === "void") && d.kind !== "gauntlet" ? (
                   <div className="mt-3">
-                    <button
-                      type="button"
-                      disabled={rematchMut.isPending}
-                      onClick={() => rematchMut.mutate(d.id)}
-                      aria-label={`Rematch ${d.opponent} at the same stakes — ${d.wager} coins, ${d.duration_label}. Only the new stake is charged.`}
-                      className="w-full rounded-full bg-[var(--accent)] py-3 font-display text-sm font-black tracking-wide text-[var(--accent-ink)] disabled:opacity-40"
-                    >
-                      Rematch — same stakes ({d.wager} coins)
-                    </button>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={rematchMut.isPending}
+                        onClick={() => rematchMut.mutate(d.id)}
+                        aria-label={d.kind === "comeback" ? `Run it back against ${d.opponent} — free Comeback room${info.deciderNext ? ", the Decider" : ""}.` : `Run it back against ${d.opponent} — ${d.wager} coins${info.deciderNext ? ", the Decider" : ""}. Only the new stake is charged.`}
+                        className="btn-lip min-w-0 flex-1 disabled:opacity-40"
+                        style={info.deciderNext ? { background: "var(--gold)", boxShadow: "0 4px 0 #9a7200, inset 0 1px 0 rgba(255,255,255,0.45)" } : undefined}
+                      >
+                        {d.kind === "comeback" ? "Run it back · free" : `Run it back · ${d.wager}`}
+                      </button>
+                      <ShareResultButton
+                        className="shrink-0"
+                        ariaLabel={`Share this result — opens your result card vs ${d.opponent} (BOT) with a copy-text version. Nothing posts itself.`}
+                        onClick={() => setShareDuelId(d.id)}
+                      />
+                    </div>
                     <p className="mono mt-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
-                      Run it back against {d.opponent} right now — the VS intro plays and a new duel starts. Only the new {d.wager}-coin stake is charged; this finished duel stays settled.
+                      {info.decided
+                        ? `Series decided ${info.yourWins}–${info.oppWins} — a fresh best-of-3 vs ${d.opponent} opens.`
+                        : info.deciderNext
+                          ? `Series tied ${info.yourWins}–${info.oppWins} — the next game is the gold Decider.`
+                          : `Series game ${info.nextGameNumber} vs ${d.opponent}, secret pick first.`}{" "}
+                      {d.kind === "comeback" ? "Free entry; this game stays settled." : `Only the new ${d.wager}-coin stake is charged; this game stays settled.`}
                     </p>
                   </div>
                 ) : null}
                 {live ? (
-                  <div className="mt-3 flex flex-wrap items-end gap-2">
+                  <div className="mt-3">
                     {d.status === "open" ? (
-                      <button
-                        type="button"
-                        className={ghostBtn}
-                        onClick={() => startDuel(d.id)}
-                      >
-                        {d.opponent} (bot) accepts &amp; matches escrow
-                      </button>
-                    ) : null}
-                    <div>
-                      <label
-                        htmlFor={`score-you-${d.id}`}
-                        className={labelCls}
-                      >
-                        Your score
-                      </label>
-                      <input
-                        id={`score-you-${d.id}`}
-                        inputMode="decimal"
-                        {...FIELDS.completeDuel.yourScore}
-                        className="mono w-24 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] px-2 py-2"
-                        value={s.you}
-                        onChange={(e) =>
-                          setScores((m) => ({
-                            ...m,
-                            [d.id]: { ...s, you: e.target.value },
-                          }))
-                        }
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor={`score-opp-${d.id}`}
-                        className={labelCls}
-                      >
-                        Their score
-                      </label>
-                      <input
-                        id={`score-opp-${d.id}`}
-                        inputMode="decimal"
-                        {...FIELDS.completeDuel.oppScore}
-                        className="mono w-24 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] px-2 py-2"
-                        value={s.opp}
-                        onChange={(e) =>
-                          setScores((m) => ({
-                            ...m,
-                            [d.id]: { ...s, opp: e.target.value },
-                          }))
-                        }
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor={`winner-${d.id}`}
-                        className={labelCls}
-                      >
-                        Winner
-                      </label>
-                      <select
-                        id={`winner-${d.id}`}
-                        className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] px-2 py-2"
-                        value={s.winner}
-                        onChange={(e) =>
-                          setScores((m) => ({
-                            ...m,
-                            [d.id]: {
-                              ...s,
-                              winner: e.target.value as "you" | "opponent",
-                            },
-                          }))
-                        }
-                      >
-                        <option value="you">You</option>
-                        <option value="opponent">{d.opponent}</option>
-                      </select>
-                    </div>
-                    <button
-                      type="button"
-                      className={`${primaryBtn} inline-flex items-center gap-1.5`}
-                      onClick={() =>
-                        api.autoCompleteDuel({ id: d.id }).then((r) => {
-                          if (r.ok) showToast(r.message);
-                          else setFeedback(r.message);
-                          refresh();
-                        })
-                      }
-                    >
-                      <Icon name="bolt" size={15} strokeWidth={2} /> Auto-score from my BTC trades
-                    </button>
-                    <button
-                      type="button"
-                      className={ghostBtn}
-                      onClick={() => completeDuel(d)}
-                    >
-                      Complete manually & pay pot
-                    </button>
-                    <button
-                      type="button"
-                      className={ghostBtn}
-                      onClick={() => voidDuel(d.id)}
-                    >
-                      Void (refund)
-                    </button>
+                      <div className="flex flex-wrap gap-2">
+                        <button type="button" className={primaryBtn} onClick={() => startDuel(d.id)}>
+                          {d.opponent} (bot) accepts — secret pick
+                        </button>
+                        <button type="button" className={ghostBtn} onClick={() => voidDuel(d.id)}>
+                          Cancel room (refund)
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="mono text-[12px] leading-relaxed text-[var(--dim)]">
+                        {d.phase === "sealed"
+                          ? "Secret pick running — enter the duel above and pick before zero."
+                          : d.phase === "live"
+                            ? "Sprint live — most points wins at the bell. Leaving doesn't forfeit; never tapping does."
+                            : "Live in the room above — settles on points from the record."}
+                      </p>
+                    )}
                   </div>
                 ) : null}
               </div>
@@ -9794,6 +22211,13 @@ function DuelsSection({
           })}
         </div>
       )}
+      {shareDuel ? (
+        <ResultCardSheet
+          card={duelShareCard(shareDuel, identity.name, seriesInfo(duels, shareDuel))}
+          identity={identity}
+          onClose={() => setShareDuelId(null)}
+        />
+      ) : null}
     </section>
   );
 }
@@ -9870,7 +22294,7 @@ function TourOverlay({ onDone }: { onDone: () => void }) {
     >
       <div
         data-sheet-scroll
-        className="sheet-scroll mx-auto h-full w-full max-w-[430px] touch-pan-y overflow-y-auto overscroll-contain px-4 pt-6 pb-10"
+        className="sheet-scroll tour-host mx-auto h-full w-full max-w-[430px] touch-pan-y overflow-y-auto overscroll-contain px-4"
       >
         <HowItWorks onDone={onDone} doneLabel="Back to the game" />
       </div>
@@ -9889,29 +22313,40 @@ function TourOverlay({ onDone }: { onDone: () => void }) {
 // The App holds ONE detail-sheet state, so a rapid double-tap can
 // only ever open one sheet — opening another replaces it.
 
+// The rect a sheet grows from (the tapped room card), in viewport
+// coordinates, captured at tap time.
+type SheetOriginRect = { x: number; y: number; width: number; height: number };
+
 function BottomSheet({
   label,
   title,
   subtitle,
   onClose,
+  originRect = null,
   children,
 }: {
   label: string;
   title: string;
   subtitle?: string;
   onClose: () => void;
+  // When set (the room card), the sheet grows out of that rect on
+  // a spring (stiffness 300, damping 30) and its content fades in
+  // after 120ms, instead of sliding up (A4.1).
+  originRect?: SheetOriginRect | null;
   children: ReactNode;
 }) {
-  const [dragY, setDragY] = useState<number | null>(null);
-  const dragStart = useRef<number | null>(null);
+  const exit = useSheetExit(onClose);
+  const sheetDrag = useSheetDrag(exit.requestClose);
+  const reduced = usePrefersReducedMotion();
+  const growing = originRect != null && !reduced;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") exit.requestClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [exit.requestClose]);
 
   // Lock the page behind the sheet while it is open — the shared
   // lock targets the shell's real scroll container (the old effect
@@ -9921,91 +22356,125 @@ function BottomSheet({
   // restores the page's exact scroll position on close. The sheet's
   // own container keeps its independent inner scroll.
   useSheetScrollLock();
+  useSheetFocus(sheetDrag.panelRef);
 
-  const onDragStart = (e: ReactPointerEvent) => {
-    dragStart.current = e.clientY;
-    setDragY(0);
-    (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-  };
-  const onDragMove = (e: ReactPointerEvent) => {
-    if (dragStart.current == null) return;
-    setDragY(Math.max(0, e.clientY - dragStart.current));
-  };
-  const onDragEnd = () => {
-    if (dragStart.current == null) return;
-    const dy = dragY ?? 0;
-    dragStart.current = null;
-    setDragY(null);
-    if (dy > 90) onClose();
-  };
-  const dragging = dragY != null;
+  // Grow from the tapped card: FLIP from the card's rect to the
+  // sheet's resting rect on the 300/30 spring. Transform only;
+  // the resting layout never moves.
+  useLayoutEffect(() => {
+    if (!growing || !originRect) return;
+    const el = sheetDrag.panelRef.current;
+    if (!el) return;
+    const final = el.getBoundingClientRect();
+    if (final.width === 0 || final.height === 0) return;
+    const dx = originRect.x - final.x;
+    const dy = originRect.y - final.y;
+    const sx = originRect.width / final.width;
+    const sy = originRect.height / final.height;
+    el.style.transformOrigin = "0 0";
+    const apply = (t: number) => {
+      el.style.transform = `translate(${dx * (1 - t)}px, ${dy * (1 - t)}px) scale(${sx + (1 - sx) * t}, ${sy + (1 - sy) * t})`;
+    };
+    apply(0);
+    const cancel = animateSpring({
+      from: 0,
+      to: 1,
+      stiffness: 300,
+      damping: 30,
+      onUpdate: apply,
+      onDone: () => {
+        el.style.transform = "";
+        el.style.transformOrigin = "";
+      },
+    });
+    return () => {
+      cancel();
+      el.style.transform = "";
+      el.style.transformOrigin = "";
+    };
+    // Mount-only: the origin is captured at tap time.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  return (
+  const dragging = sheetDrag.dragging;
+
+  return createPortal(
     <div className="fixed inset-0 z-50" role="dialog" aria-modal="true" aria-label={label}>
       <button
         type="button"
         aria-label={`Dismiss ${label}`}
-        className="backdrop-in absolute inset-0 h-full w-full cursor-default bg-black/70"
-        onClick={onClose}
+        className={sheetBackdropCls(exit.closing)}
+        onClick={() => exit.requestClose()}
       />
       <div className="pointer-events-none relative mx-auto flex h-full w-full max-w-[430px] flex-col justify-end">
         <div
+          ref={sheetDrag.panelRef}
           data-sheet-scroll
-          className={`sheet-scroll pointer-events-auto max-h-[88vh] touch-pan-y overflow-y-auto overscroll-contain rounded-t-[24px] border-t border-r border-l border-[var(--border-strong)] bg-[var(--surface)] px-5 pt-2 pb-8 ${dragging ? "" : "sheet-in"}`}
-          style={
-            dragging
-              ? { transform: `translateY(${dragY}px)`, animation: "none" }
-              : undefined
-          }
+          tabIndex={-1}
+          className={sheetPanelCls(exit.closing, dragging, growing)}
+          style={sheetPanelStyle(exit.closing, exit.exitFrom, dragging)}
         >
-          {/* Drag handle — swipe down here (or tap the backdrop) to dismiss */}
+          {/* Drag handle — the sheet follows the finger from here
+              (or tap the backdrop) to dismiss */}
           <div
             className="cursor-grab touch-none px-2 pt-1.5 pb-2 active:cursor-grabbing"
-            onPointerDown={onDragStart}
-            onPointerMove={onDragMove}
-            onPointerUp={onDragEnd}
-            onPointerCancel={onDragEnd}
+            {...sheetDrag.dragHandlers}
           >
-            <span className="mx-auto block h-1.5 w-11 rounded-full bg-[var(--border-strong)]" aria-hidden />
+            <span className={sheetGrabberCls} aria-hidden />
           </div>
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <h2 className="font-display text-xl leading-tight font-black break-words">{title}</h2>
-              {subtitle ? (
-                <p className="mt-0.5 text-sm break-words text-[var(--dim)]">{subtitle}</p>
-              ) : null}
+          <div className={growing ? "sheet-content-in" : undefined}>
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="font-display text-xl leading-tight font-black break-words">{title}</h2>
+                {subtitle ? (
+                  <p className="mt-0.5 text-sm break-words text-[var(--dim)]">{subtitle}</p>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                onClick={() => exit.requestClose()}
+                aria-label={`Close ${label}`}
+                className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface2)] text-[var(--dim)]"
+                style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+              >
+                <Icon name="x" size={15} />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label={`Close ${label}`}
-              className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface2)] text-[var(--dim)]"
-              style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
-            >
-              <Icon name="x" size={15} />
-            </button>
+            {children}
           </div>
-          {children}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
 // Which detail sheet is open — exactly one at a time, app-wide.
 type DetailSheet =
-  | { kind: "room"; room: RoomDef }
+  | { kind: "room"; room: RoomDef; origin: SheetOriginRect | null }
   | { kind: "player"; row: StandingRow }
+  | { kind: "scout"; rivalName: string }
   | { kind: "badge"; badge: Badge }
   | { kind: "trophy"; trophy: Trophy }
   | { kind: "quests" }
+  | { kind: "streak" }
   | { kind: "pattern" }
   | { kind: "dailypick" }
   | { kind: "setup" }
   | { kind: "duel"; duelId: number }
   | { kind: "activity" }
+  | { kind: "power" }
   | { kind: "levels" }
-  | { kind: "shop" };
+  | { kind: "shop" }
+  | { kind: "titleHistory" }
+  | { kind: "receipts" }
+  | { kind: "records" }
+  | { kind: "season" }
+  | { kind: "replay" }
+  | { kind: "gauntlet" }
+  | { kind: "orderbook" }
+  | { kind: "division" }
+  | { kind: "briefing" };
 
 // One line of a recent-duels list: opponent (or the room's stakes),
 // when, and how it stands — all from the stored duel record.
@@ -10013,27 +22482,27 @@ function RecentDuelRow({ d, showOpponent }: { d: Duel; showOpponent: boolean }) 
   const result =
     d.status === "completed"
       ? d.winner === "you"
-        ? { text: `Won the ${d.wager + d.opponent_escrow}-coin pot`, color: "var(--gold)" }
-        : { text: `${d.opponent} took the pot`, color: "var(--red)" }
+        ? { text: `${duelWinPhrase(d)}${d.result_reason === "forfeit_opponent" ? " — rival forfeited" : ""}`, color: "var(--gold)" }
+        : { text: `${duelLossPhrase(d)}${d.result_reason === "forfeit_you" ? " — you forfeited" : ""}`, color: "var(--red)" }
       : d.status === "active"
         ? { text: "Live now", color: "var(--accent)" }
         : d.status === "open"
           ? { text: "Open — waiting on accept", color: "var(--text)" }
-          : { text: "Void — wager refunded", color: "var(--dim)" };
+          : { text: voidReasonText(d), color: "var(--dim)" };
   return (
     <div className="flex items-center gap-3 py-2.5">
       <div className="min-w-0 flex-1">
         <p className="font-display text-sm font-bold break-words">
-          {showOpponent ? `vs ${d.opponent}` : `${d.wager}-coin room`}
+          {showOpponent ? `vs ${d.opponent}` : d.kind === "comeback" ? "Comeback room" : d.kind === "gauntlet" ? "Weekend Gauntlet" : `${d.wager}-coin room`}
           <span className="mono ml-2 text-[11px] font-semibold text-[var(--dim)]">
-            {d.duration_label} · {fmtDate(d.created_at)}
+            {d.duration_label} · {d.kind === "gauntlet" ? "gauntlet round" : `game ${d.game_number}`} · {fmtDate(d.created_at)}
           </span>
         </p>
         <p className="mono mt-0.5 text-[11px] font-semibold" style={{ color: result.color }}>
           {result.text}
         </p>
       </div>
-      <span className="mono shrink-0 text-xs text-[var(--dim)]">{d.wager} coins</span>
+      <span className="mono shrink-0 text-xs text-[var(--dim)]">{d.kind === "comeback" ? "free" : `${d.wager} coins`}</span>
     </div>
   );
 }
@@ -10047,14 +22516,18 @@ function RecentDuelRow({ d, showOpponent }: { d: Duel; showOpponent: boolean }) 
 
 function RoomSheet({
   room,
+  originRect = null,
   duels,
   balance,
+  meta,
   onClose,
   onJoined,
 }: {
   room: RoomDef;
+  originRect?: SheetOriginRect | null;
   duels: State["duels"];
   balance: number;
+  meta: DuelMeta;
   onClose: () => void;
   onJoined: (message: string) => void;
 }) {
@@ -10066,7 +22539,11 @@ function RoomSheet({
   const atStakes = completed.filter((d) => d.wager === room.wager);
   const stakesWins = atStakes.filter((d) => d.winner === "you").length;
   const stakesLosses = atStakes.length - stakesWins;
-  const canAfford = balance >= room.wager;
+  const need = room.wager * 4;
+  const canAfford = balance >= need;
+  const tier = STAKE_TIERS[room.wager];
+  const selectedMeta = rivalMeta(meta, rivalName);
+  const bountyCoins = Math.round(room.wager * 0.2);
 
   const joinMut = useMutation({
     mutationFn: () =>
@@ -10092,6 +22569,7 @@ function RoomSheet({
       title={room.name}
       subtitle={`${room.tag} · BTC/USD · winner takes the pot`}
       onClose={onClose}
+      originRect={originRect}
     >
       <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">{room.note}</p>
 
@@ -10106,19 +22584,23 @@ function RoomSheet({
               className={`flex items-center gap-3 px-3.5 py-2.5 ${i > 0 ? "border-t border-[var(--border)]" : ""}`}
               style={here ? { background: "var(--surface2)" } : undefined}
             >
+              <span className="shrink-0">
+                <CoinStack wager={r.wager} size={17} />
+              </span>
               <span className="min-w-0 flex-1">
-                <span className="font-display block text-sm font-extrabold break-words">
-                  {r.name}
+                <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="font-display text-sm font-extrabold">{r.name}</span>
+                  {STAKE_TIERS[r.wager] ? <span className="mono text-[10px] font-bold whitespace-nowrap uppercase" style={{ color: STAKE_TIERS[r.wager]?.trim }}>{STAKE_TIERS[r.wager]?.name}</span> : null}
                   {here ? (
-                    <span className="mono ml-2 rounded-full bg-[var(--accent)] px-1.5 py-0.5 align-middle text-[9px] font-bold text-[var(--accent-ink)] uppercase">this room</span>
+                    <span className="mono rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[9px] font-bold whitespace-nowrap text-[var(--accent-ink)] uppercase">this room</span>
                   ) : null}
                 </span>
-                <span className="mono block text-[11px] text-[var(--dim)]">{r.duration} duels</span>
+                <span className="mono block text-[11px] whitespace-nowrap text-[var(--dim)]">{r.duration} duels</span>
               </span>
-              <span className="mono shrink-0 text-right text-xs text-[var(--dim)]">
-                wager {r.wager}
-                <span className="block text-sm font-bold" style={{ color: here ? "var(--accent)" : "var(--text)" }}>
-                  pot {r.wager * 2}
+              <span className="mono shrink-0 text-right text-[11px] whitespace-nowrap text-[var(--dim)]">
+                wager {r.wager} · needs {(r.wager * 4).toLocaleString()}
+                <span className="flex items-center justify-end gap-1 text-sm font-bold" style={{ color: "var(--gold)" }}>
+                  <Coin size={14} /> pot {r.wager * 2}
                 </span>
               </span>
             </div>
@@ -10153,12 +22635,15 @@ function RoomSheet({
       <div className="space-y-2" role="radiogroup" aria-label="Choose your rival for this room">
         {RIVALS.map((r) => {
           const selected = rivalName === r.name;
+          const m = rivalMeta(meta, r.name);
+          const cantCover = m != null && m.stack < room.wager + (m.bounty_on_bot ? bountyCoins : 0);
           return (
             <button
               key={`${r.name}-${selected}`}
               type="button"
               role="radio"
               aria-checked={selected}
+              disabled={m?.resting || cantCover}
               onClick={() => setRivalName(r.name)}
               className={`flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left ${selected ? "chip-pop" : ""}`}
               style={
@@ -10167,14 +22652,23 @@ function RoomSheet({
                   : { background: "var(--surface2)", boxShadow: "inset 0 0 0 1px var(--border)" }
               }
             >
-              <AvatarFace avatarId={botAvatarId(r.name)} ring={botRingHex(r.name)} size={40} />
+              <span className="shrink-0 rounded-full" style={m?.rivalry === "nemesis" ? { boxShadow: "0 0 0 2.5px var(--red)" } : undefined}>
+                <AvatarFace avatarId={botAvatarId(r.name)} ring={m?.rivalry === "nemesis" ? "#ff5252" : botRingHex(r.name)} size={40} />
+              </span>
               <span className="min-w-0 flex-1">
-                <span className="font-display block text-sm font-extrabold break-words">{r.name}</span>
-                <span className="block text-[11px] break-words text-[var(--dim)]">{r.style}</span>
+                <span className="font-display block text-sm font-extrabold break-words">
+                  {r.name}
+                  {m ? <RivalryChip meta={m} /> : null}
+                  {m?.bounty_on_bot ? <span className="mono ml-2 rounded-full px-1.5 py-0.5 align-middle text-[9px] font-bold uppercase" style={{ background: "var(--gold)", color: "#171100" }}>Bounty</span> : null}
+                </span>
+                <span className="block text-[11px] break-words text-[var(--dim)]">{r.style} — {r.tagline}</span>
+                {m ? <span className="mt-1 block"><BankBar meta={m} /></span> : null}
               </span>
               <span className="mono shrink-0 text-right text-[11px] text-[var(--dim)]">
                 MMR {r.mmr}
                 <span className="block">{r.winRate}% wins</span>
+                {m ? <span className="block font-bold" style={{ color: cantCover ? "var(--red)" : "var(--gold)" }}>stack {m.stack.toLocaleString()}</span> : null}
+                {m?.resting ? <span className="block font-bold text-[var(--red)]">resting</span> : cantCover ? <span className="block font-bold text-[var(--red)]">can't cover {room.wager}</span> : null}
               </span>
             </button>
           );
@@ -10187,20 +22681,47 @@ function RoomSheet({
         </p>
       ) : null}
 
+      <div className="mt-5 rounded-2xl bg-[var(--surface2)] px-4 py-3 text-center">
+        <p className="flex items-center justify-center gap-2">
+          <CoinStack wager={room.wager} size={22} />
+          <span className="font-display text-base font-black">{tier?.name} tier · {room.wager} coins</span>
+        </p>
+        <p className="mono mt-2 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[15px] font-black" role="status">
+          <span className="flex items-center gap-1.5" style={{ color: "var(--gold)" }}>
+            <Coin size={17} /> Win +{room.wager} coins
+          </span>
+          <span className="text-[var(--dim)]">·</span>
+          <span className="text-[var(--red)]">Lose −{room.wager} coins</span>
+        </p>
+        {meta.player_streak >= 3 ? (
+          <p className="mono mt-1.5 text-[11px] font-bold" style={{ color: "var(--gold)" }}>
+            Plus your {bountyCoins}-coin bounty escrow ({meta.player_streak}-win streak) — back if you win, {rivalName} collects it if they beat you.
+          </p>
+        ) : selectedMeta?.bounty_on_bot ? (
+          <p className="mono mt-1.5 text-[11px] font-bold" style={{ color: "var(--gold)" }}>
+            {rivalName} carries a {bountyCoins}-coin bounty — beat them and it pays on top of the pot.
+          </p>
+        ) : null}
+      </div>
       <button
         type="button"
-        className="mt-5 w-full rounded-full bg-[var(--accent)] py-3.5 font-display text-base font-black tracking-wide text-[var(--accent-ink)] uppercase disabled:opacity-40"
-        disabled={joinMut.isPending || !canAfford || !rivalName}
+        className="btn-lip mt-4 w-full uppercase disabled:opacity-40"
+        disabled={joinMut.isPending || !canAfford || !rivalName || selectedMeta?.resting}
         onClick={() => joinMut.mutate()}
+        aria-label={canAfford ? `Join ${room.name} — escrow ${room.wager} coins vs ${rivalName}. Win plus ${room.wager}, lose minus ${room.wager} coins.` : `${room.name} locked — quarter rule needs ${need} coins in your wallet, you have ${balance}`}
       >
         {joinMut.isPending
           ? "Opening the room…"
-          : `Join — escrow ${room.wager} coins vs ${rivalName}`}
+          : !canAfford
+            ? `Locked — needs ${need.toLocaleString()} coins in wallet`
+            : selectedMeta?.resting
+              ? `${rivalName} is resting — bank broken`
+              : `Join — escrow ${room.wager} coins vs ${rivalName}`}
       </button>
       <p className="mono mt-2 text-center text-[11px] leading-relaxed text-[var(--dim)]">
         {canAfford
-          ? `${room.duration} duel · your ${room.wager} coins escrow from your wallet (${balance.toLocaleString()} free); ${rivalName} matches on accept and the pot becomes ${room.wager * 2}.`
-          : `You need ${room.wager} free coins to join — you have ${balance.toLocaleString()}. Sell BTC or finish a duel to free some up.`}
+          ? `${room.duration} duel · your ${room.wager} coins escrow from your wallet (${balance.toLocaleString()} free, quarter rule needs ${need.toLocaleString()}); ${rivalName} matches on accept and the pot becomes ${room.wager * 2}.`
+          : `Quarter rule: a ${room.wager}-coin stake needs ${need.toLocaleString()} coins in your wallet — you have ${balance.toLocaleString()} free. High Roller is earned; win smaller rooms or sell BTC to build the roll.`}
       </p>
     </BottomSheet>
   );
@@ -10218,138 +22739,232 @@ function RoomSheet({
 
 function DuelSheet({
   duel,
-  positions,
-  trades,
+  duels,
+  identity,
   onClose,
   setFeedback,
   showToast,
   refresh,
+  onEnterDuel,
 }: {
   duel: Duel;
-  positions: State["positions"];
-  trades: number;
+  duels: State["duels"];
+  identity: ShareIdentity;
   onClose: () => void;
   setFeedback: (s: string) => void;
   showToast: (s: string) => void;
   refresh: () => void;
+  onEnterDuel: (duelId: number) => void;
 }) {
-  const livePrice = useLiveBtcPrice();
-  const { swing, retPct } = coinSwing(positions, livePrice);
-  const btcPositions = positions.filter((p) => p.symbol.toUpperCase() === "BTC");
-  const winPos = btcPositions.filter(
-    (p) => (livePrice ?? p.current_price) > p.avg_cost,
-  ).length;
-  const preview = computeScore({
-    returnsPct: retPct,
-    sharpe: 1,
-    winRate: btcPositions.length ? (winPos / btcPositions.length) * 100 : 50,
-    trades,
-    winner: false,
+  const sprintQ = useQuery({
+    queryKey: ["duel-sprint", duel.id],
+    queryFn: () => api.getDuelSprint({ duelId: duel.id }),
+    enabled: duel.phase !== "legacy" && duel.phase !== "open",
+    refetchInterval: duel.status === "active" ? 1000 : false,
+    staleTime: 0,
   });
-  const youLead = swing > 0;
-  const rivalLead = swing < 0;
-  const flipCoins = Math.floor(Math.abs(swing)) + 1;
-  const flipLine = youLead
-    ? `Rival needs +${flipCoins.toLocaleString()} coins to flip you`
-    : rivalLead
-      ? `You need +${flipCoins.toLocaleString()} coins to flip ${duel.opponent}`
-      : "Dead even — the next coin of swing flips it";
+  const sprint = sprintQ.data?.ok ? sprintQ.data : null;
+  const livePrice = useLiveBtcPrice();
+  const price = sprint?.price ?? livePrice;
+  const info = seriesInfo(duels, duel);
   const pot = duel.wager + duel.opponent_escrow;
   const live = duel.status === "open" || duel.status === "active";
+  const finished = duel.status === "completed" || duel.status === "void";
+  // Legacy completed duels carry a stamped 0–100 badge score, not
+  // sprint points. The scoreboard must show that stamped score —
+  // falling back to live-points math reads 0.0–0.0 "Tied" under a
+  // Victory line, which contradicts the final-score line below.
+  const legacyFinal =
+    finished &&
+    duel.your_points == null &&
+    duel.opp_points == null &&
+    duel.your_score != null &&
+    duel.opp_score != null;
+  const youPts = legacyFinal
+    ? (duel.your_score as number)
+    : (sprint?.you?.points ?? duelSidePoints(duel, price, "you"));
+  const oppPts = legacyFinal
+    ? (duel.opp_score as number)
+    : (sprint?.opp?.points ?? duelSidePoints(duel, price, "opponent"));
+  const scoreboardText = (n: number) =>
+    legacyFinal ? n.toFixed(1) : fmtPoints(n);
+  const [shareOpen, setShareOpen] = useState(false);
+  const now = useNowTick(duel.status === "active", 500);
+  const endsAt = duel.phase === "sealed" ? duel.sealed_ends_at : duel.sprint_ends_at;
+  const msLeft = endsAt ? Math.min(new Date(endsAt).getTime() - Math.max(now, sprint ? new Date(sprint.server_now).getTime() : 0), duel.phase === "sealed" ? 11_200 : 180_000) : null;
+
+  const partsBlock = (label: string, side: SprintSide | null | undefined, color: string) =>
+    side ? (
+      <div className="mt-4">
+        <p className={`${labelCls}`}>{label} badges — {side.base_total.toFixed(1)} before winner bonus (points picked the winner)</p>
+        <div className="space-y-1.5">
+          {side.parts.map((p) => (
+            <div key={p.key} className="flex items-center gap-2">
+              <span className="mono w-4 text-xs font-bold">{p.key}</span>
+              <span className="w-24 shrink-0 text-[11px] break-words text-[var(--dim)]">{p.label}</span>
+              <div className="h-2.5 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface2)]">
+                <div className="bar-anim h-full" style={{ width: `${clamp(p.raw, 0, 100)}%`, background: color }} />
+              </div>
+              <span className="mono w-10 text-right text-xs">{p.raw.toFixed(0)}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    ) : null;
 
   return (
     <BottomSheet
       label={`Duel details: you vs ${duel.opponent}`}
       title={`You vs ${duel.opponent}`}
-      subtitle={`${duel.status === "active" ? "Live duel" : duel.status === "open" ? "Room open — waiting on accept" : duel.status} · BTC/USD · ${duel.duration_label} · opened ${fmtDate(duel.created_at)}`}
+      subtitle={`${duel.status === "active" ? (duel.phase === "sealed" ? "Secret pick" : "Live sprint") : duel.status === "open" ? "Room open — waiting on accept" : duel.status} · BTC/USD · ${duel.duration_label} · opened ${fmtDate(duel.created_at)}`}
       onClose={onClose}
     >
-      {/* Live coin-swing matchup — the scoreboard's numbers, in full */}
-      <div className="glow-teal mt-4 rounded-[var(--radius)] bg-[var(--surface)] px-4 py-3">
+      <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1">
+        <SeriesDots duels={duels} duel={duel} />
+        {info.decided ? (
+          <span className="mono text-[11px] font-bold" style={{ color: info.seriesWinner === "you" ? "var(--gold)" : "#b79cff" }}>
+            {info.seriesWinner === "you" ? "You won the series" : `${duel.opponent} won the series`} {info.yourWins}–{info.oppWins}
+          </span>
+        ) : null}
+      </div>
+
+      <div className={`mt-3 rounded-[var(--radius)] bg-[var(--surface)] px-4 py-3 ${info.deciderNext && live ? "hero-glow-gold" : "glow-teal"}`}>
         <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
           <div className="min-w-0 text-center">
             <p className="font-display text-xs font-black">YOU</p>
-            <p
-              className="mono font-display mt-1 text-3xl leading-none font-black"
-              style={{ color: swing >= 0 ? "var(--accent)" : "var(--red)" }}
-            >
-              {fmtSwing(swing)}
+            <p className="score-number font-display mt-1 text-[40px] leading-none" style={{ color: "var(--accent)" }}>
+              {duel.phase === "sealed" || duel.status === "open" ? "—" : scoreboardText(youPts)}
             </p>
             <p className="mono mt-1 text-[10px] text-[var(--dim)]">
-              coin swing · {retPct >= 0 ? "+" : ""}{retPct.toFixed(1)}% on BTC
+              {legacyFinal ? "score" : "pts"}{sprint?.you ? ` · ${betName(nearestBet(sprint.you.exposure_pct))}` : ""}
             </p>
           </div>
-          <p className="font-display text-xl font-black">VS</p>
+          <div className="text-center">
+            <p className="font-display text-xl font-black">VS</p>
+            <p className="mono mt-1 text-[11px] font-black" style={{ color: msLeft != null && msLeft <= 60_000 && live ? "var(--gold)" : "var(--dim)" }}>
+              {live && msLeft != null ? (msLeft > 0 ? fmtClock(msLeft) : "0:00") : finished ? "FINAL" : ""}
+            </p>
+          </div>
           <div className="min-w-0 text-center">
             <p className="font-display text-xs font-black break-words">{duel.opponent.toUpperCase()}</p>
-            <p className="mono font-display mt-1 text-3xl leading-none font-black">0</p>
-            <p className="mono mt-1 text-[10px] text-[var(--dim)]">coin swing · bot, no BTC position</p>
+            <p className="score-number font-display mt-1 text-[40px] leading-none" style={{ color: "#b79cff" }}>
+              {duel.phase === "sealed" || duel.status === "open" ? "—" : scoreboardText(oppPts)}
+            </p>
+            <p className="mono mt-1 text-[10px] text-[var(--dim)]">
+              {legacyFinal ? "score" : "pts"}{sprint?.opp?.exposure_pct != null ? ` · ${betName(nearestBet(sprint.opp.exposure_pct))}` : " · bot rival"}
+            </p>
           </div>
         </div>
-        <p
-          className="mono mt-3 text-center text-[13px] font-bold break-words"
-          style={{ color: youLead ? "var(--accent)" : rivalLead ? "var(--red)" : "var(--dim)" }}
-        >
-          {flipLine}
+        <div className="mt-3">
+          <TugBar
+            youPts={duel.phase === "sealed" || duel.status === "open" ? 0 : youPts}
+            oppPts={duel.phase === "sealed" || duel.status === "open" ? 0 : oppPts}
+            unit={legacyFinal ? "score" : "points"}
+            label={
+              duel.phase === "sealed" || duel.status === "open"
+                ? undefined
+                : legacyFinal
+                  ? youPts === oppPts
+                    ? "Tied"
+                    : youPts > oppPts
+                      ? `You won by ${(youPts - oppPts).toFixed(1)}`
+                      : `${duel.opponent} won by ${(oppPts - youPts).toFixed(1)}`
+                  : leadSentence(youPts, oppPts, duel.opponent)
+            }
+          />
+        </div>
+        <p className="mono mt-2 text-center text-[12px] font-bold break-words text-[var(--dim)]">
+          {duel.status === "open"
+            ? `${duel.opponent} (bot) accepts to start the secret pick`
+            : duel.phase === "sealed"
+              ? "Secret pick — cards flip at zero, both fill at the same price"
+              : finished
+                ? duel.status === "void"
+                  ? voidReasonText(duel)
+                  : duel.winner === "you"
+                    ? `Victory — ${duelWinPhrase(duel)}`
+                    : `Defeat — ${duelLossPhrase(duel)}`
+                : "Most points wins"}
         </p>
-        <p className="mono mt-1.5 text-center text-[11px] leading-relaxed text-[var(--dim)]">
-          {livePrice
-            ? `Marked live at BTC/USD $${fmtPrice(livePrice)} · Coinbase`
-            : "Live Coinbase price unreachable — marked at your stored position price."}
-        </p>
+        {duel.your_pick_pct != null && duel.opp_pick_pct != null ? (
+          <p className="mono mt-1 text-center text-[11px] text-[var(--dim)]">
+            Cards flipped: you {betName(duel.your_pick_pct)} · {duel.opponent} {betName(duel.opp_pick_pct)}
+            {duel.opening_price ? ` · filled @ $${fmtPrice(duel.opening_price)}` : ""}
+            {price ? ` · BTC now $${fmtPrice(price)} (Coinbase)` : ""}
+          </p>
+        ) : null}
       </div>
 
-      {/* Escrow / pot — the stored duel record */}
       <div className="mt-3 grid grid-cols-3 gap-px overflow-hidden rounded-[var(--radius)] bg-[var(--border)] text-center" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
         <div className="bg-[var(--surface)] px-2 py-2.5">
           <p className="text-[10px] font-semibold tracking-wide text-[var(--dim)] uppercase">Your escrow</p>
-          <p className="mono mt-0.5 text-sm font-bold">{duel.wager} coins</p>
+          <p className="mono mt-0.5 text-sm font-bold">{duel.kind === "comeback" ? "free" : `${duel.wager} coins`}</p>
         </div>
         <div className="bg-[var(--surface)] px-2 py-2.5">
-          <p className="text-[10px] font-semibold tracking-wide text-[var(--dim)] uppercase">Pot</p>
-          <p className="mono mt-0.5 text-sm font-bold text-[var(--accent)]">{pot} coins</p>
+          <p className="text-[10px] font-semibold tracking-wide text-[var(--dim)] uppercase">{duel.kind === "comeback" ? "Win pays" : "Pot"}</p>
+          <p className="mono mt-0.5 text-sm font-bold text-[var(--accent)]">{duel.kind === "comeback" ? (finished && duel.winner === "you" ? `${duelPayoutCoins(duel)} coins` : "25 coins") : `${pot} coins`}</p>
         </div>
         <div className="bg-[var(--surface)] px-2 py-2.5">
           <p className="text-[10px] font-semibold tracking-wide text-[var(--dim)] uppercase">{duel.opponent} (bot) escrow</p>
           <p className="mono mt-0.5 text-sm font-bold">
-            {duel.opponent_escrow > 0 ? `${duel.opponent_escrow} coins` : "pending"}
+            {duel.kind === "comeback" ? "free — no escrow" : duel.opponent_escrow > 0 ? `${duel.opponent_escrow} coins` : "pending"}
           </p>
         </div>
       </div>
 
-      {/* Your live projected score — the five league components */}
-      <p className={`${labelCls} mt-5`}>Your live projected score — {preview.total.toFixed(1)}</p>
-      <div className="space-y-1.5">
-        {preview.parts.map((p) => (
-          <div key={p.key} className="flex items-center gap-2">
-            <span className="mono w-4 text-xs font-bold">{p.key}</span>
-            <span className="w-24 shrink-0 text-[11px] break-words text-[var(--dim)]">{p.label}</span>
-            <div className="h-2.5 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface2)]">
-              <div className="bar-anim h-full bg-[var(--accent)]" style={{ width: `${clamp(p.raw, 0, 100)}%` }} />
-            </div>
-            <span className="mono w-10 text-right text-xs">{p.raw.toFixed(0)}</span>
-          </div>
-        ))}
-      </div>
-      <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
-        {duel.opponent}'s score is revealed at the finish — the server scores both sides
-        from the record when the duel ends.
-      </p>
+      {sprint ? (
+        <div className="mt-4">
+          <SprintLine
+            ticks={sprint.ticks}
+            openingPrice={duel.opening_price}
+            livePrice={finished ? null : price}
+            markers={sprintMarkers(sprint, duel.opponent)}
+            startMs={sprint.sprint_started_at ? new Date(sprint.sprint_started_at).getTime() : null}
+            endMs={sprint.sprint_ends_at ? new Date(sprint.sprint_ends_at).getTime() : null}
+            finalStretch={finished || sprint.orders_locked || (msLeft != null && msLeft <= 60_000 && live)}
+            yourTrades={sprint.your_trades}
+            buyingPower={sprint.buying_power}
+          />
+          <p className="mono mt-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
+            Laps {sprint.laps.your_laps}–{sprint.laps.opp_laps} (leader at each 30s mark; tiebreak only)
+            {sprint.snapshot
+              ? ` · 2:30 peek: you ${betName(nearestBet(sprint.snapshot.your_exposure_pct))}, ${duel.opponent} ${betName(nearestBet(sprint.snapshot.opp_exposure_pct))}`
+              : ""}
+            {sprint.orders_locked && live ? " · orders locked at 2:50" : ""}
+            {sprint.settlement_price != null
+              ? ` · settled at BTC $${fmtPrice(sprint.settlement_price)} (average of ${sprint.settlement_tick_count ?? "the"} final-10s ticks)`
+              : ""}
+          </p>
+        </div>
+      ) : null}
+      {partsBlock("Your", sprint?.you, "var(--accent)")}
+      {partsBlock(`${duel.opponent}'s`, sprint?.opp, "var(--violet)")}
 
       {duel.status === "completed" ? (
         <p className="mono mt-4 text-sm font-semibold" style={{ color: duel.winner === "you" ? "var(--gold)" : "var(--red)" }}>
-          Final score {duel.your_score != null ? duel.your_score.toFixed(1) : "—"} –{" "}
-          {duel.opp_score != null ? duel.opp_score.toFixed(1) : "—"} ·{" "}
-          {duel.winner === "you" ? `Victory — you took the ${pot}-coin pot.` : `${duel.opponent} took the pot.`}
+          {duel.your_points != null && duel.opp_points != null
+            ? `Final points ${fmtPoints(duel.your_points)} – ${fmtPoints(duel.opp_points)} pts · `
+            : `Final score ${duel.your_score != null ? duel.your_score.toFixed(1) : "—"} – ${duel.opp_score != null ? duel.opp_score.toFixed(1) : "—"} · `}
+          {duel.winner === "you" ? `Victory — ${duelWinPhrase(duel)}.` : `${duelLossPhrase(duel)}.`}
+          {duel.result_reason === "forfeit_you" ? " You forfeited — never tapped." : ""}
+          {duel.result_reason === "forfeit_opponent" ? ` ${duel.opponent} forfeited — never tapped.` : ""}
         </p>
       ) : null}
 
-      {duel.status === "completed" ? (
+      {finished && duel.kind === "gauntlet" ? (
+        <p className="mono mt-4 text-center text-[11px] leading-relaxed text-[var(--dim)]">
+          Gauntlet rounds don't run it back — the bracket is the series. The next
+          round, your trophy, or where the run ended is in the Weekend Gauntlet
+          bracket on Battle.
+        </p>
+      ) : null}
+      {finished && duel.kind !== "gauntlet" ? (
         <div className="mt-4">
           <button
             type="button"
-            aria-label={`Rematch ${duel.opponent} at the same stakes — ${duel.wager} coins, ${duel.duration_label}. Only the new stake is charged.`}
-            className="w-full rounded-full bg-[var(--accent)] py-3 font-display text-sm font-black tracking-wide text-[var(--accent-ink)]"
+            aria-label={duel.kind === "comeback" ? `Run it back against ${duel.opponent} — free Comeback room${info.deciderNext ? ", the Decider" : ""}.` : `Run it back against ${duel.opponent} — ${duel.wager} coins${info.deciderNext ? ", the Decider" : ""}. Only the new stake is charged.`}
+            className="btn-lip w-full"
+            style={info.deciderNext ? { background: "var(--gold)", boxShadow: "0 4px 0 #9a7200, inset 0 1px 0 rgba(255,255,255,0.45)" } : undefined}
             onClick={() =>
               api.rematchDuel({ duelId: duel.id }).then((r) => {
                 if (r.ok) {
@@ -10362,69 +22977,83 @@ function DuelSheet({
               })
             }
           >
-            Rematch — same stakes ({duel.wager} coins)
+            {duel.kind === "comeback" ? "Run it back · free" : `Run it back · ${duel.wager}`}
           </button>
-          <p className="mono mt-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
-            One tap starts a new duel vs {duel.opponent} — only the new stake is charged; this duel stays settled.
+          <p className="mono mt-2 text-center text-[11px] leading-relaxed text-[var(--dim)]">
+            {info.decided
+              ? `Series decided ${info.yourWins}–${info.oppWins} — a fresh best-of-3 opens.`
+              : info.deciderNext
+                ? `Series tied ${info.yourWins}–${info.oppWins} — next game is the Decider.`
+                : `Series game ${info.nextGameNumber} — secret pick first.`}{" "}
+            {duel.kind === "comeback" ? "Free entry; this game stays settled." : "Only the new stake is charged; this game stays settled."}
           </p>
+          <ShareResultButton
+            className="mt-3 w-full"
+            ariaLabel={`Share this result — opens your result card vs ${duel.opponent} (BOT) with a copy-text version. Nothing posts itself.`}
+            onClick={() => setShareOpen(true)}
+          />
         </div>
       ) : null}
 
       {live ? (
         <div className="mt-4 flex flex-wrap gap-2">
           {duel.status === "open" ? (
+            <>
+              <button
+                type="button"
+                className={primaryBtn}
+                onClick={() =>
+                  api.startDuel({ id: duel.id }).then((r) => {
+                    setFeedback(r.message);
+                    refresh();
+                    onClose();
+                  })
+                }
+              >
+                {duel.opponent} (bot) accepts — secret pick
+              </button>
+              <button
+                type="button"
+                className={ghostBtn}
+                onClick={() =>
+                  api.voidDuel({ id: duel.id }).then((r) => {
+                    setFeedback(r.message);
+                    refresh();
+                    onClose();
+                  })
+                }
+              >
+                Cancel room (refund)
+              </button>
+            </>
+          ) : (
             <button
               type="button"
-              className={primaryBtn}
-              onClick={() =>
-                api.startDuel({ id: duel.id }).then((r) => {
-                  setFeedback(r.message);
-                  refresh();
-                  onClose();
-                })
-              }
+              className="btn-lip w-full"
+              onClick={() => {
+                onClose();
+                onEnterDuel(duel.id);
+              }}
             >
-              {duel.opponent} (bot) accepts &amp; matches escrow
+              {duel.phase === "sealed" ? "Enter — make your secret pick" : "Enter the duel"}
             </button>
-          ) : null}
-          <button
-            type="button"
-            className={`${primaryBtn} inline-flex items-center gap-1.5`}
-            onClick={() =>
-              api.autoCompleteDuel({ id: duel.id }).then((r) => {
-                if (r.ok) showToast(r.message);
-                else setFeedback(r.message);
-                refresh();
-                onClose();
-              })
-            }
-          >
-            <Icon name="bolt" size={15} strokeWidth={2} /> Auto-score &amp; finish
-          </button>
-          <button
-            type="button"
-            className={ghostBtn}
-            onClick={() =>
-              api.voidDuel({ id: duel.id }).then((r) => {
-                setFeedback(r.message);
-                refresh();
-                onClose();
-              })
-            }
-          >
-            Void (refund)
-          </button>
+          )}
         </div>
       ) : null}
 
       <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
-        Coin swing is your BTC position's profit or loss in coins at the live Coinbase
-        price — the same swing Home reports on your position. {duel.opponent} is a bot
-        rival and holds no BTC position, so its live coin swing is 0; the pot above is
-        what settles when the duel is scored. Your swing is the same on every live duel —
-        each one scores this same BTC position — and the final result is settled by the
-        league score formula at the finish; the flip line tracks the live coin swing only.
+        Both sides bet with identical buying power inside this duel only — your
+        wallet and Trade-tab BTC never count, so a bigger bankroll buys no edge.
+        Most points wins the pot; the badges above never change that. Never tap
+        and you forfeit; pick a bet and hold it settles on points.
       </p>
+      {shareOpen && finished ? (
+        <ResultCardSheet
+          card={duelShareCard(duel, identity.name, info)}
+          identity={identity}
+          onClose={() => setShareOpen(false)}
+        />
+      ) : null}
     </BottomSheet>
   );
 }
@@ -10447,6 +23076,7 @@ function PlayerSheet({
   traderLevel,
   onClose,
   onChallenge,
+  onScout,
 }: {
   row: StandingRow;
   handle: string;
@@ -10458,6 +23088,7 @@ function PlayerSheet({
   traderLevel: TraderLevel | null;
   onClose: () => void;
   onChallenge: (name: string) => void;
+  onScout: (name: string) => void;
 }) {
   const rival = row.you ? undefined : RIVALS.find((r) => r.name === row.name);
   const displayName = row.you ? handle : row.name;
@@ -10480,12 +23111,16 @@ function PlayerSheet({
       }
       onClose={onClose}
     >
-      <div className="purple-card mt-4 flex items-center gap-4 rounded-[var(--radius)] p-4">
-        {row.you ? (
-          <AvatarWithLevel avatarId={row.avatarId} ring={row.ring} size={76} gold={row.rank === 1} level={traderLevel?.level ?? null} />
-        ) : (
-          <AvatarFace avatarId={row.avatarId} ring={row.ring} size={76} gold={row.rank === 1} />
-        )}
+      <div className="purple-card mt-5 flex items-center gap-4 rounded-[var(--radius)] p-4">
+        <span className="shrink-0 self-start" style={{ marginTop: -28 }}>
+          <AvatarBreak>
+            {row.you ? (
+              <AvatarWithLevel avatarId={row.avatarId} ring={row.ring} size={76} gold={row.rank === 1} level={traderLevel?.level ?? null} />
+            ) : (
+              <AvatarFace avatarId={row.avatarId} ring={row.ring} size={76} gold={row.rank === 1} />
+            )}
+          </AvatarBreak>
+        </span>
         <div className="min-w-0">
           <p className="mono text-[11px] font-bold tracking-[0.16em] text-[var(--gold)] uppercase">
             Rank #{row.rank} of {RIVALS.length + 1}
@@ -10595,6 +23230,515 @@ function PlayerSheet({
           Challenge {row.name}
         </button>
       ) : null}
+      {!row.you ? (
+        <button
+          type="button"
+          onClick={() => onScout(row.name)}
+          aria-label={`Open the scouting report for ${row.name} (bot rival) — head-to-head record, form, and scores`}
+          className={`${ghostBtn} mt-2.5 w-full py-3 font-display text-sm font-black tracking-wide uppercase`}
+        >
+          Scouting report — Tale of the Tape
+        </button>
+      ) : null}
+    </BottomSheet>
+  );
+}
+
+// ---------- rival scouting sheet (Tale of the Tape) ----------
+// Tapping a rival — a Featured room card, a standings row, or a My
+// Duels entry — opens this sheet: the matchup preview for THAT
+// opponent. Every figure derives from the stored duel record only
+// (finished duels; voids and live rooms are named as what they are
+// and never counted as results): head-to-head W–L, net coins won /
+// lost head-to-head (a win nets the bot's matched escrow, a loss
+// costs your wager), the last meeting, each side's recent form
+// (yours across all finished duels; the rival's from your meetings
+// with them — the only duels of theirs on record), average and best
+// score in those meetings, and the stakes you've played them at.
+// No published-card numbers (MMR / win rate) live here — those are
+// the player card's job, one tap away. A rival with no finished
+// meeting gets the honest first-meeting state, never invented
+// tendencies. The bottom button starts the duel through the
+// existing server paths only: Rematch (rematchDuel, last-played
+// stakes) when you've met, Challenge (createDuel + the bot's
+// accept) at opening stakes when you haven't — exactly the stated
+// stake escrows, once, server-enforced.
+
+function FormStrip({
+  label,
+  results,
+  emptyText,
+}: {
+  label: string;
+  results: Array<"W" | "L">;
+  emptyText: string;
+}) {
+  return (
+    <div className="flex items-center gap-3">
+      <p className="min-w-0 flex-1 text-xs font-semibold break-words text-[var(--dim)]">
+        {label}
+      </p>
+      {results.length === 0 ? (
+        <p className="mono shrink-0 text-[11px] text-[var(--faint)]">{emptyText}</p>
+      ) : (
+        <p
+          className="flex shrink-0 gap-1"
+          role="img"
+          aria-label={`${label}: ${results.join(", ")} (oldest to latest)`}
+        >
+          {results.map((r, i) => (
+            <span
+              key={i}
+              aria-hidden
+              className="mono grid h-6 w-6 place-items-center rounded-full text-[11px] font-black"
+              style={
+                r === "W"
+                  ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                  : {
+                      background: "rgba(255,82,82,0.16)",
+                      color: "var(--red)",
+                      boxShadow: "inset 0 0 0 1px rgba(255,82,82,0.5)",
+                    }
+              }
+            >
+              {r}
+            </span>
+          ))}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function fmtScore(n: number): string {
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+}
+
+function ScoutSheet({
+  rivalName,
+  handle,
+  youAvatarId,
+  youRing,
+  youLevel,
+  balance,
+  meta,
+  duels,
+  onClose,
+  onStarted,
+  onOpenPlayerCard,
+  refresh,
+}: {
+  rivalName: string;
+  handle: string;
+  youAvatarId: string;
+  youRing: string;
+  youLevel: number | null;
+  balance: number;
+  meta: DuelMeta;
+  duels: State["duels"];
+  onClose: () => void;
+  onStarted: (message: string) => void;
+  onOpenPlayerCard: (() => void) | null;
+  refresh: () => void;
+}) {
+  const [error, setError] = useState("");
+  const rival = RIVALS.find((r) => r.name === rivalName);
+  const nameKey = rivalName.trim().toLowerCase();
+  const vsAll = duels.filter(
+    (d) => d.opponent.trim().toLowerCase() === nameKey,
+  );
+  // Finished meetings, oldest first — the head-to-head record.
+  const meetings = vsAll
+    .filter((d) => d.status === "completed")
+    .sort((a, b) => a.id - b.id);
+  const met = meetings.length > 0;
+  const last = meetings[meetings.length - 1];
+  const wins = meetings.filter((d) => d.winner === "you").length;
+  const losses = meetings.length - wins;
+  const netCoins = meetings.reduce(
+    (s, d) => s + (d.winner === "you" ? d.opponent_escrow : -d.wager),
+    0,
+  );
+  const voidCount = vsAll.filter((d) => d.status === "void").length;
+  const liveRoom = vsAll.find(
+    (d) => d.status === "open" || d.status === "active",
+  );
+  // Recent form, oldest → latest: yours across every finished duel,
+  // the rival's from your meetings (their only duels on record).
+  const yourForm: Array<"W" | "L"> = duels
+    .filter((d) => d.status === "completed")
+    .sort((a, b) => a.id - b.id)
+    .slice(-5)
+    .map((d) => (d.winner === "you" ? "W" : "L"));
+  const rivalForm: Array<"W" | "L"> = meetings
+    .slice(-5)
+    .map((d) => (d.winner === "you" ? "L" : "W"));
+  // Points are the record now; older meetings without stored points
+  // simply don't count toward the averages.
+  const yourScores = meetings
+    .map((d) => d.your_points)
+    .filter((s): s is number => s != null);
+  const oppScores = meetings
+    .map((d) => d.opp_points)
+    .filter((s): s is number => s != null);
+  const avg = (xs: number[]) =>
+    xs.length > 0 ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
+  const yourAvg = avg(yourScores);
+  const oppAvg = avg(oppScores);
+  const yourBest = yourScores.length > 0 ? Math.max(...yourScores) : null;
+  const oppBest = oppScores.length > 0 ? Math.max(...oppScores) : null;
+  const stakesPlayed = [...new Set(meetings.map((d) => d.wager))].sort(
+    (a, b) => a - b,
+  );
+  // The button's stakes: last-played when you've met, the standard
+  // opening stakes (the creator's default) for a first meeting.
+  const stake = met && last ? last.wager : 100;
+  const duration = "3 min sprint";
+  // Series record vs this rival: decided best-of-3s from the stored
+  // games, plus the live series standing when one is in progress.
+  const seriesGroups = new Map<string, Duel[]>();
+  for (const d of vsAll) {
+    if (!d.series_id) continue;
+    const arr = seriesGroups.get(d.series_id) ?? [];
+    arr.push(d);
+    seriesGroups.set(d.series_id, arr);
+  }
+  let seriesWon = 0;
+  let seriesLost = 0;
+  for (const games of seriesGroups.values()) {
+    const done = games.filter((g) => g.status === "completed");
+    const yw = done.filter((g) => g.winner === "you").length;
+    const ow = done.length - yw;
+    if (yw >= 2) seriesWon += 1;
+    else if (ow >= 2) seriesLost += 1;
+  }
+  const lastSeries = last ? seriesInfo(duels, last) : null;
+  const m = rivalMeta(meta, rivalName);
+  const need = stake * 4;
+  const canAfford = balance >= need && !(m?.resting ?? false);
+
+  const startMut = useMutation({
+    mutationFn: async (): Promise<{ ok: boolean; message: string }> => {
+      if (met && last) {
+        const r = await api.rematchDuel({ duelId: last.id });
+        return { ok: r.ok, message: r.message };
+      }
+      const created = await api.createDuel({
+        opponent: rivalName,
+        wager: stake,
+        durationLabel: duration,
+      });
+      if (!created.ok || created.duelId == null) {
+        return { ok: false, message: created.message };
+      }
+      // The bot rival accepts right away (it is a bot — always
+      // available), so the challenge goes live like a rematch does.
+      // If the accept step itself fails, the room is already open
+      // with the stake escrowed exactly once — say so plainly and
+      // land the player on Battle, where the accept button is.
+      try {
+        const started = await api.startDuel({ id: created.duelId });
+        if (!started.ok) {
+          return {
+            ok: true,
+            message: `Room opened vs ${rivalName} — ${stake} coins escrowed. Tap accept in My Duels to start; no extra stake was charged.`,
+          };
+        }
+        return { ok: true, message: started.message };
+      } catch {
+        return {
+          ok: true,
+          message: `Room opened vs ${rivalName} — ${stake} coins escrowed. Tap accept in My Duels to start; no extra stake was charged.`,
+        };
+      }
+    },
+    onSuccess: (r) => {
+      if (r.ok) {
+        onStarted(r.message);
+      } else {
+        setError(r.message);
+        refresh();
+      }
+    },
+    onError: (e) => {
+      setError(
+        e.message || "That didn't go through — check your connection and try again.",
+      );
+      refresh();
+    },
+  });
+
+  return (
+    <BottomSheet
+      label={`Scouting report: you vs ${rivalName} (bot rival)`}
+      title="Tale of the Tape"
+      subtitle={`You vs ${rivalName} · bot rival · BTC/USD`}
+      onClose={onClose}
+    >
+      {/* Face-off */}
+      <div className="purple-card mt-4 rounded-[var(--radius)] px-4 py-4">
+        <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-2">
+          <div className="min-w-0 text-center">
+            <div className="flex justify-center">
+              <AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={64} level={youLevel} />
+            </div>
+            <p className="font-display mt-2 text-sm leading-tight font-black break-words">
+              {handle}
+            </p>
+            <span className="mono mt-1 inline-block rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[9px] font-bold text-[var(--accent-ink)] uppercase">
+              you
+            </span>
+          </div>
+          <p className="font-display pt-5 text-xl font-black">VS</p>
+          <div className="min-w-0 text-center">
+            <div className="flex justify-center">
+              <span className="rounded-full" style={m?.rivalry === "nemesis" ? { boxShadow: "0 0 0 3px var(--red), 0 0 16px rgba(255,82,82,0.55)" } : undefined}>
+                <AvatarFace avatarId={botAvatarId(rivalName)} ring={m?.rivalry === "nemesis" ? "#ff5252" : botRingHex(rivalName)} size={64} />
+              </span>
+            </div>
+            <p className="font-display mt-2 text-sm leading-tight font-black break-words">
+              {rivalName}
+              {m ? <RivalryChip meta={m} /> : null}
+            </p>
+            <span className="mono mt-1 inline-block rounded-full bg-[var(--surface2)] px-1.5 py-0.5 text-[9px] font-bold text-[var(--dim)] uppercase">
+              bot rival
+            </span>
+            {rival ? (
+              <p className="mt-1 text-[11px] break-words text-[#d8cff7]">{rival.style}</p>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      {m ? (
+        <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-3.5">
+          <p className="font-display text-sm font-black">
+            {m.rivalry === "nemesis"
+              ? `Nemesis — ${rivalName} leads you ${m.losses}–${m.wins}. Beating them pays double XP.`
+              : m.rivalry === "solved"
+                ? `Solved — you lead ${rivalName} ${m.wins}–${m.losses}. The title rides your player card.`
+                : m.rivalry === "rival"
+                  ? `Rival — ${m.meetings} meetings, you ${m.wins}W–${m.losses}L.`
+                  : m.meetings > 0
+                    ? `${m.meetings} meeting${m.meetings === 1 ? "" : "s"} so far — Rival status lands at 3.`
+                    : "No meetings yet — Rival status lands at 3 duels."}
+          </p>
+          <p className="mono mt-1 text-[12px] font-semibold text-[var(--dim)]">{m.memory}</p>
+          {m.bounty_on_bot ? (
+            <p className="mono mt-1.5 text-[12px] font-black" style={{ color: "var(--gold)" }}>
+              Bounty on {rivalName} — {m.bot_streak}-win streak. Beat them and 20% of the wager pays on top of the pot (once today).
+            </p>
+          ) : null}
+          <span className="mt-2.5 block"><BankBar meta={m} /></span>
+          <p className="mono mt-1.5 text-[11px] text-[var(--dim)]">
+            {m.style} — {m.habit} Bank: at most 500 coins lost to you per day.
+          </p>
+        </div>
+      ) : null}
+
+      {met && last ? (
+        <>
+          {/* Head-to-head — finished meetings only */}
+          <div className="mt-4 grid grid-cols-3 gap-2 text-center">
+            <div className="rounded-2xl bg-[var(--surface2)] px-2 py-3">
+              <p className="mono font-display text-xl leading-none font-black">
+                {wins}W – {losses}L
+              </p>
+              <p className="mt-1.5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+                Head-to-head
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[var(--surface2)] px-2 py-3">
+              <p
+                className="mono font-display text-xl leading-none font-black"
+                style={{
+                  color:
+                    netCoins > 0
+                      ? "var(--gold)"
+                      : netCoins < 0
+                        ? "var(--red)"
+                        : "var(--text)",
+                }}
+              >
+                {netCoins > 0 ? "+" : ""}
+                {netCoins.toLocaleString()}
+              </p>
+              <p className="mt-1.5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+                Coins head-to-head
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[var(--surface2)] px-2 py-3">
+              <p className="mono font-display text-xl leading-none font-black">
+                {meetings.length}
+              </p>
+              <p className="mt-1.5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+                Finished meetings
+              </p>
+            </div>
+          </div>
+          <p
+            className="mono mt-3 text-center text-[13px] font-bold break-words"
+            style={{ color: last.winner === "you" ? "var(--gold)" : "var(--red)" }}
+          >
+            Last meeting: {last.winner === "you" ? "you won" : `${rivalName} won`}{" "}
+            {last.your_points != null && last.opp_points != null
+              ? `${fmtPoints(last.your_points)}–${fmtPoints(last.opp_points)} pts`
+              : `${last.your_score != null ? fmtScore(last.your_score) : "—"}–${last.opp_score != null ? fmtScore(last.opp_score) : "—"}`}{" "}
+            ·{" "}
+            {last.kind === "comeback" ? "free Comeback room" : `${last.wager}-coin stakes`} · {last.duration_label} ·{" "}
+            {fmtDate(last.completed_at ?? last.created_at)}
+          </p>
+
+          <p className="mono mt-2 text-center text-[12px] font-bold text-[var(--dim)]">
+            Series vs {rivalName}: {seriesWon}W – {seriesLost}L
+            {lastSeries && !lastSeries.decided
+              ? ` · current series ${lastSeries.yourWins}–${lastSeries.oppWins}${lastSeries.deciderNext ? " — Decider next" : ""}`
+              : ""}
+          </p>
+
+          {/* Scoring in your meetings */}
+          <p className={`${labelCls} mt-5`}>Scoring — in your meetings</p>
+          <div
+            className="overflow-hidden rounded-2xl"
+            style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+          >
+            {[
+              {
+                label: "Average points",
+                you: yourAvg != null ? yourAvg.toFixed(1) : "—",
+                opp: oppAvg != null ? oppAvg.toFixed(1) : "—",
+              },
+              {
+                label: "Best points",
+                you: yourBest != null ? fmtScore(yourBest) : "—",
+                opp: oppBest != null ? fmtScore(oppBest) : "—",
+              },
+            ].map((row, i) => (
+              <div
+                key={row.label}
+                className={`grid grid-cols-[1fr_auto_1fr] items-center gap-2 px-3.5 py-2.5 ${i > 0 ? "border-t border-[var(--border)]" : ""}`}
+              >
+                <span className="mono text-base font-black text-[var(--accent)]">
+                  {row.you}
+                </span>
+                <span className="text-[11px] font-bold tracking-wide text-[var(--dim)] uppercase">
+                  {row.label}
+                </span>
+                <span className="mono text-right text-base font-black">{row.opp}</span>
+              </div>
+            ))}
+          </div>
+          <p className="mono mt-1.5 text-[11px] text-[var(--dim)]">
+            Your score on the left, {rivalName}'s on the right — finished meetings only.
+          </p>
+
+          {/* Stakes you've played them at */}
+          <p className={`${labelCls} mt-5`}>
+            Stakes you've played {rivalName} at
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {stakesPlayed.map((s) => {
+              const count = meetings.filter((d) => d.wager === s).length;
+              return (
+                <span
+                  key={s}
+                  className="mono rounded-full bg-[var(--surface2)] px-3 py-1.5 text-xs font-bold"
+                  style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+                >
+                  {s} coins{count > 1 ? ` ×${count}` : ""}
+                </span>
+              );
+            })}
+          </div>
+        </>
+      ) : (
+        <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-3.5 text-center">
+          <p className="font-display text-base font-black">
+            {vsAll.length === 0
+              ? "First meeting — no history yet"
+              : "No finished meeting yet"}
+          </p>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+            {vsAll.length === 0
+              ? `You haven't faced ${rivalName} in a duel, so there's no head-to-head record, rival form, or scoring line to scout — those start with your first result.`
+              : `No finished duel vs ${rivalName} is on record yet, so there's no head-to-head record to scout — it starts with your first result.`}
+          </p>
+        </div>
+      )}
+
+      {/* Recent form — real finished duels, oldest → latest */}
+      <p className={`${labelCls} mt-5`}>Recent form — oldest to latest</p>
+      <div className="space-y-2.5">
+        <FormStrip
+          label={`Your form — last ${yourForm.length} finished duel${yourForm.length === 1 ? "" : "s"} vs anyone`}
+          results={yourForm}
+          emptyText="no finished duels yet"
+        />
+        <FormStrip
+          label={`${rivalName}'s form vs you — last ${rivalForm.length} meeting${rivalForm.length === 1 ? "" : "s"}`}
+          results={rivalForm}
+          emptyText="no meetings yet"
+        />
+      </div>
+
+      {voidCount > 0 || liveRoom ? (
+        <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
+          {liveRoom
+            ? `A room vs ${rivalName} is ${liveRoom.status === "active" ? "live" : "open"} right now (${liveRoom.kind === "comeback" ? "free Comeback room" : `${liveRoom.wager}-coin stakes`}) — it settles at the bell in the live room. `
+            : ""}
+          {voidCount > 0
+            ? `${voidCount} void duel${voidCount === 1 ? "" : "s"} vs ${rivalName} on file — wager refunded, never counted above.`
+            : ""}
+        </p>
+      ) : null}
+
+      {error ? (
+        <p role="alert" className="mono mt-4 rounded-2xl border border-[var(--red)] px-3 py-2.5 text-[13px] text-[var(--red)]">
+          {error}
+        </p>
+      ) : null}
+
+      <button
+        type="button"
+        className="mt-5 w-full rounded-full bg-[var(--accent)] py-3.5 font-display text-base font-black tracking-wide text-[var(--accent-ink)] uppercase disabled:opacity-40"
+        disabled={startMut.isPending || !canAfford}
+        onClick={() => startMut.mutate()}
+        aria-label={
+          met
+            ? `Run it back against ${rivalName} (bot rival) — ${stake} coins, ${duration}${lastSeries?.deciderNext ? ", the Decider" : ""}. Only the new stake is charged.`
+            : `Challenge ${rivalName} (bot rival) — ${stake} coins, ${duration}. Your stake escrows and the bot matches it.`
+        }
+      >
+        {startMut.isPending
+          ? "Starting the duel…"
+          : m?.resting
+            ? `${rivalName} is resting — bank broken`
+            : balance < need
+              ? `Locked — needs ${need.toLocaleString()} coins in wallet`
+              : met
+                ? `Run it back · ${stake}`
+                : `Challenge ${rivalName} — ${stake} coins`}
+      </button>
+      <p className="mono mt-2 text-center text-[11px] leading-relaxed text-[var(--dim)]">
+        Win +{stake} · Lose −{stake} coins.{" "}
+        {canAfford
+          ? met
+            ? `${lastSeries?.deciderNext ? "The Decider" : lastSeries && !lastSeries.decided ? `Series game ${lastSeries.nextGameNumber}` : "New best-of-3 series"} · ${duration} · only the new ${stake}-coin stake escrows from your wallet (${balance.toLocaleString()} free); ${rivalName} (bot) matches and the pot becomes ${stake * 2}.`
+            : `Game 1 of a best-of-3 · ${duration} · your ${stake} coins escrow from your wallet (${balance.toLocaleString()} free); ${rivalName} (bot) accepts and matches, pot ${stake * 2}.`
+          : m?.resting
+            ? `${rivalName}'s bank is broken — it rests until tomorrow. Pick another rival.`
+            : `Quarter rule: a ${stake}-coin stake needs ${need.toLocaleString()} coins in your wallet — you have ${balance.toLocaleString()} free.`}
+      </p>
+      {onOpenPlayerCard ? (
+        <button
+          type="button"
+          onClick={onOpenPlayerCard}
+          aria-label={`View ${rivalName}'s player card — rank, MMR, and league record`}
+          className={`${ghostBtn} mt-3 w-full py-3 font-display text-sm font-black tracking-wide uppercase`}
+        >
+          {rivalName}'s player card
+        </button>
+      ) : null}
     </BottomSheet>
   );
 }
@@ -10674,7 +23818,7 @@ function TrophySheet({ trophy, wins, onClose }: { trophy: Trophy; wins: number; 
           }}
           aria-hidden
         >
-          <Icon name="trophy" size={30} strokeWidth={earned ? 2 : 1.5} />
+          <Trophy3D size={42} earned={earned} />
         </span>
         <p className="min-w-0 text-sm leading-relaxed break-words text-[var(--dim)]">{trophy.desc}</p>
       </div>
@@ -10720,7 +23864,7 @@ function TrophySheet({ trophy, wins, onClose }: { trophy: Trophy; wins: number; 
 // sheet renders the server's entries verbatim and invents nothing.
 // Tapping an entry opens the sheet it points at: the duel sheet for
 // a result, the player card for a rank move, the badge / trophy
-// sheet for an unlock, the quests sheet for a streak milestone.
+// sheet for an unlock, the streak calendar for a streak milestone.
 
 function LeagueActivitySheet({
   entries,
@@ -10783,7 +23927,7 @@ function LeagueActivitySheet({
       case "trophy":
         return `${e.headline}. ${e.detail}. Opens the trophy details.`;
       case "streak":
-        return `${e.headline}. ${e.detail}. Opens daily quests and your streak.`;
+        return `${e.headline}. ${e.detail}. Opens your streak calendar.`;
       case "pick":
         return `${e.headline}. ${e.detail}. Opens the Daily Direction Pick.`;
     }
@@ -10864,7 +24008,675 @@ function LeagueActivitySheet({
   );
 }
 
-// ---------- daily quests sheet (Home — quests row / streak flame) ----------
+// ---------- power rankings sheet (League — Power Rankings row) ----------
+// Who's actually hot: every league player ranked by current
+// strength from finished duels only. Every figure was derived
+// server-side from the stored record (getPowerRankings) — this
+// sheet renders it verbatim and invents nothing. The formula is
+// printed in plain words at the top; each ranked row shows its
+// three category points so the total can be checked by eye.
+// Under-3-duel players sit under the Provisional divider with
+// their real numbers and no power rank. Tapping a rival opens
+// their scouting report; tapping your row opens your player card.
+// Opening this sheet moves no coins and starts no duel.
+
+function fmtPowerPct(n: number | null): string {
+  if (n == null) return "—";
+  return `${Number.isInteger(n) ? n : n.toFixed(1)}%`;
+}
+
+function fmtPowerNet(n: number | null): string {
+  if (n == null) return "—";
+  const v = Math.round(n * 10) / 10;
+  const body = Number.isInteger(v) ? String(Math.abs(v)) : Math.abs(v).toFixed(1);
+  return `${v > 0 ? "+" : v < 0 ? "−" : ""}${body}`;
+}
+
+function PowerRankingsSheet({
+  data,
+  loadError,
+  onRetry,
+  handle,
+  youAvatarId,
+  youRing,
+  youLevel,
+  onClose,
+  onOpenScout,
+  onOpenPlayer,
+}: {
+  data: PowerRankings | null;
+  loadError: boolean;
+  onRetry: () => void;
+  handle: string;
+  youAvatarId: AvatarId;
+  youRing: string;
+  youLevel: number | null;
+  onClose: () => void;
+  onOpenScout: (name: string) => void;
+  onOpenPlayer: () => void;
+}) {
+  const ranked = data?.rows.filter((r) => r.power_rank != null) ?? [];
+  const provisional = data?.rows.filter((r) => r.power_rank == null) ?? [];
+  const n = data?.ranked_count ?? 0;
+
+  const movementPill = (r: PowerRow) => {
+    if (r.movement == null) {
+      return <span className="mono text-[11px] font-bold text-[var(--faint)]">—</span>;
+    }
+    if (r.movement === 0) {
+      return <span className="mono text-[11px] font-bold text-[var(--dim)]">—</span>;
+    }
+    const up = r.movement > 0;
+    return (
+      <span
+        className="mono rounded-full px-1.5 py-0.5 text-[10px] font-black"
+        style={
+          up
+            ? { background: "rgba(198,241,53,0.16)", color: "var(--accent)" }
+            : { background: "rgba(255,82,82,0.16)", color: "var(--red)" }
+        }
+      >
+        {up ? `▲${r.movement}` : `▼${Math.abs(r.movement)}`}
+      </span>
+    );
+  };
+
+  const rowButton = (r: PowerRow, i: number, total: number) => {
+    const display = r.you ? handle : r.name;
+    const stats: Array<{ label: string; value: string; color?: string }> = [
+      { label: "GP", value: String(r.gp) },
+      { label: "Win %", value: fmtPowerPct(r.win_pct) },
+      {
+        label: "Avg score",
+        value: r.avg_score != null ? r.avg_score.toFixed(1) : "—",
+      },
+      {
+        label: "Net / duel",
+        value: fmtPowerNet(r.net_per_duel),
+        color:
+          r.net_per_duel != null && r.net_per_duel > 0
+            ? "var(--gold)"
+            : r.net_per_duel != null && r.net_per_duel < 0
+              ? "var(--red)"
+              : undefined,
+      },
+    ];
+    const need = data ? Math.max(0, data.min_games - r.gp) : 0;
+    return (
+      <button
+        key={r.name}
+        type="button"
+        onClick={() => (r.you ? onOpenPlayer() : onOpenScout(r.name))}
+        aria-label={
+          r.power_rank != null
+            ? `Power rank ${r.power_rank}: ${display}${r.bot ? " (bot rival)" : ""}, ${r.power_points} power points, standings rank ${r.standings_rank}, movement ${r.movement == null || r.movement === 0 ? "none" : r.movement > 0 ? `up ${r.movement}` : `down ${Math.abs(r.movement)}`}. ${r.gp} finished duels, ${r.wins} wins, ${r.losses} losses, win rate ${fmtPowerPct(r.win_pct)}, average score ${r.avg_score != null ? r.avg_score.toFixed(1) : "none stored"}, last five ${r.form.length > 0 ? r.form.join(", ") : "no finished duels"}, net ${fmtPowerNet(r.net_per_duel)} coins per duel. Opens ${r.you ? "your player card" : "the scouting report"}.`
+            : `Provisional: ${display}${r.bot ? " (bot rival)" : ""}, standings rank ${r.standings_rank}. ${r.gp} finished duels, ${r.wins} wins, ${r.losses} losses, win rate ${fmtPowerPct(r.win_pct)}, average score ${r.avg_score != null ? r.avg_score.toFixed(1) : "none stored"}, last five ${r.form.length > 0 ? r.form.join(", ") : "no finished duels"}, net ${fmtPowerNet(r.net_per_duel)} coins per duel. Not ranked yet — needs ${need} more finished duel${need === 1 ? "" : "s"}. Opens ${r.you ? "your player card" : "the scouting report"}.`
+        }
+        className={`block w-full px-3.5 py-3 text-left ${i > 0 ? "border-t border-[var(--border)]" : ""} ${r.you ? "bg-[var(--surface2)]" : "bg-[var(--surface)]"} ${i === 0 ? "rounded-t-[var(--radius)]" : ""} ${i === total - 1 ? "rounded-b-[var(--radius)]" : ""}`}
+      >
+        <span className="flex items-start gap-3">
+          <span className="flex w-9 shrink-0 flex-col items-center gap-1 pt-0.5">
+            <span
+              className="font-display text-lg leading-none font-black"
+              style={{
+                color:
+                  r.power_rank === 1
+                    ? "var(--gold)"
+                    : r.power_rank != null
+                      ? "var(--text)"
+                      : "var(--faint)",
+              }}
+            >
+              {r.power_rank != null ? `#${r.power_rank}` : "—"}
+            </span>
+            {movementPill(r)}
+          </span>
+          {r.you ? (
+            <AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={36} level={youLevel} />
+          ) : (
+            <AvatarFace avatarId={botAvatarId(r.name)} ring={botRingHex(r.name)} size={36} gold={r.power_rank === 1} />
+          )}
+          <span className="min-w-0 flex-1">
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="font-display text-[15px] leading-tight font-extrabold break-words">
+                {display}
+              </span>
+              {r.you ? (
+                <span className="mono rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[9px] font-bold text-[var(--accent-ink)] uppercase">
+                  you
+                </span>
+              ) : (
+                <span className="mono rounded-full bg-[var(--surface3)] px-1.5 py-0.5 text-[9px] font-bold text-[var(--dim)] uppercase">
+                  bot
+                </span>
+              )}
+            </span>
+            <span className="mono mt-0.5 block text-[11px] font-semibold text-[var(--dim)]">
+              Standings #{r.standings_rank}
+            </span>
+          </span>
+          <span className="shrink-0 pt-0.5 text-right">
+            <span
+              className="mono font-display block text-lg leading-none font-black"
+              style={{ color: r.power_points != null ? "var(--gold)" : "var(--faint)" }}
+            >
+              {r.power_points ?? "—"}
+            </span>
+            <span className="mt-1 block text-[9px] font-bold tracking-wider whitespace-nowrap text-[var(--dim)] uppercase">
+              Power pts
+            </span>
+          </span>
+        </span>
+        <span className="mt-2.5 grid grid-cols-4 gap-2">
+          {stats.map((s) => (
+            <span key={s.label} className="min-w-0">
+              <span
+                className="mono block text-sm leading-tight font-black whitespace-nowrap"
+                style={s.color ? { color: s.color } : undefined}
+              >
+                {s.value}
+              </span>
+              <span className="block text-[9px] font-bold tracking-wider whitespace-nowrap text-[var(--dim)] uppercase">
+                {s.label}
+              </span>
+            </span>
+          ))}
+        </span>
+        <span className="mt-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+          <span className="flex items-center gap-1.5">
+            <span className="text-[10px] font-bold tracking-wider whitespace-nowrap text-[var(--dim)] uppercase">
+              Last 5
+            </span>
+            {r.form.length === 0 ? (
+              <span className="mono text-[11px] whitespace-nowrap text-[var(--faint)]">
+                no finished duels
+              </span>
+            ) : (
+              <span className="flex gap-1" aria-hidden>
+                {r.form.map((f, fi) => (
+                  <span
+                    key={fi}
+                    className="mono grid h-5 w-5 place-items-center rounded-full text-[10px] font-black"
+                    style={
+                      f === "W"
+                        ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                        : {
+                            background: "rgba(255,82,82,0.16)",
+                            color: "var(--red)",
+                            boxShadow: "inset 0 0 0 1px rgba(255,82,82,0.5)",
+                          }
+                    }
+                  >
+                    {f}
+                  </span>
+                ))}
+              </span>
+            )}
+          </span>
+          {r.category_points ? (
+            <span className="mono text-[11px] font-semibold whitespace-nowrap text-[var(--dim)]">
+              {r.category_points.avg_score} avg + {r.category_points.win_pct} win% +{" "}
+              {r.category_points.form} form
+            </span>
+          ) : (
+            <span className="mono text-[11px] font-semibold whitespace-nowrap text-[var(--dim)]">
+              needs {need} more finished duel{need === 1 ? "" : "s"} to rank
+            </span>
+          )}
+        </span>
+      </button>
+    );
+  };
+
+  return (
+    <BottomSheet
+      label="Power Rankings"
+      title="Power Rankings"
+      subtitle="Who's actually hot — current strength from finished duels only, not standings position."
+      onClose={onClose}
+    >
+      {!data ? (
+        loadError ? (
+          <div className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4">
+            <p className="text-sm leading-relaxed text-[var(--dim)]">
+              The rankings couldn't load from the record. Nothing moved — try
+              again.
+            </p>
+            <button type="button" onClick={onRetry} className={`${primaryBtn} mt-3`}>
+              Try again
+            </button>
+          </div>
+        ) : (
+          <p className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4 text-sm text-[var(--dim)]">
+            Reading the finished-duel record…
+          </p>
+        )
+      ) : (
+        <>
+          {/* The formula, in plain words — no hidden weights. */}
+          <div className="purple-card mt-4 rounded-[var(--radius)] px-4 py-3.5">
+            <p className="font-display text-sm font-black">How power points work</p>
+            <p className="mt-1 text-[13px] leading-relaxed text-[#e6defc]">
+              Only players with {data.min_games}+ finished duels are ranked.
+              In each of three categories — average duel score, win %, and
+              last-5 form (win % over the last five finished duels) —{" "}
+              {n >= 2
+                ? `the best of the ${n} ranked players gets ${n} points, the next ${n - 1}, down to 1`
+                : n === 1
+                  ? "the one ranked player gets 1 point"
+                  : "the best ranked player gets as many points as there are ranked players, the next one fewer, down to 1"}
+              . Ties share the better rank's points. Add the three numbers:
+              most power points is #1. A tie on total goes to the higher
+              average score, then win %, then name. ▲▼ compares power rank
+              with standings rank.
+            </p>
+          </div>
+
+          {ranked.length === 0 ? (
+            <p className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4 text-sm leading-relaxed text-[var(--dim)]">
+              No one has {data.min_games} finished duels yet, so nobody is
+              ranked — every player is provisional below, with their real
+              numbers shown.
+            </p>
+          ) : (
+            <div
+              className="mt-4 overflow-hidden rounded-[var(--radius)]"
+              style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+            >
+              {ranked.map((r, i) => rowButton(r, i, ranked.length))}
+            </div>
+          )}
+
+          {provisional.length > 0 ? (
+            <>
+              <div className="mt-5 flex items-center gap-3" aria-hidden>
+                <span className="h-px flex-1 bg-[var(--border-strong)]" />
+                <span className="mono text-[10px] font-black tracking-widest text-[var(--dim)] uppercase">
+                  Provisional — not enough duels yet
+                </span>
+                <span className="h-px flex-1 bg-[var(--border-strong)]" />
+              </div>
+              <p className="mono mt-1.5 text-center text-[11px] text-[var(--dim)]">
+                Under {data.min_games} finished duels: real numbers shown,
+                never ranked on one game. Closest to qualifying first.
+              </p>
+              <div
+                className="mt-3 overflow-hidden rounded-[var(--radius)]"
+                style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+              >
+                {provisional.map((r, i) => rowButton(r, i, provisional.length))}
+              </div>
+            </>
+          ) : null}
+
+          <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
+            Finished duels only: {data.void_duels} void and {data.live_duels}{" "}
+            live/open duel{data.live_duels === 1 ? "" : "s"} excluded, never
+            counted. Bots never play each other here — every bot row is only
+            that bot's finished duels against you, and your row is all{" "}
+            {data.finished_duels} of your finished duels.
+            {data.non_league_finished > 0
+              ? ` ${data.non_league_finished} of them ${data.non_league_finished === 1 ? "was" : "were"} against ${data.non_league_names.join(", ")}, who ${data.non_league_names.length === 1 ? "isn't" : "aren't"} a league player, so there's no row for them — the result still counts in yours.`
+              : ""}
+          </p>
+          <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+            Average score is the final score stamped on each finished duel.
+            Net coins per duel counts pots, bounties, and Comeback payouts
+            won from or lost to the other side. Tap a rival for their
+            scouting report; tap your row for your player card.
+          </p>
+        </>
+      )}
+    </BottomSheet>
+  );
+}
+
+// ---------- weekly division ladder sheet (League — Division row) ----------
+// This week's table and the road up: you plus the six labeled BOT
+// house rivals, weekly points = best-5 finished-duel scores, green
+// promotion zone (top 2) and red demotion zone (bottom 2) drawn on
+// the table. Every figure was derived server-side from the stored
+// duel record (getDivisionState) — this sheet renders it verbatim,
+// counted scores included, so any total can be hand-recomputed.
+// Bots never take a promotion/demotion slot; only your division
+// moves, one step at most, and only with 3+ finished duels — a
+// quiet week holds. Opening this sheet moves no coins.
+
+function fmtDivisionPts(n: number): string {
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+}
+
+function DivisionSheet({
+  data,
+  loadError,
+  onRetry,
+  handle,
+  youAvatarId,
+  youRing,
+  youLevel,
+  onClose,
+  onOpenScout,
+  onOpenPlayer,
+}: {
+  data: DivisionState | null;
+  loadError: boolean;
+  onRetry: () => void;
+  handle: string;
+  youAvatarId: AvatarId;
+  youRing: string;
+  youLevel: number | null;
+  onClose: () => void;
+  onOpenScout: (name: string) => void;
+  onOpenPlayer: () => void;
+}) {
+  const projected = data?.projected;
+  const zoneLabel = (zone: string) =>
+    zone === "promotion"
+      ? { text: "▲ Promotion zone", bg: "rgba(198,241,53,0.16)", color: "var(--accent)" }
+      : zone === "demotion"
+        ? { text: "▼ Demotion zone", bg: "rgba(255,82,82,0.16)", color: "var(--red)" }
+        : null;
+
+  const rowButton = (r: DivisionState["rows"][number]) => {
+    const display = r.you ? handle : r.name;
+    const zone = zoneLabel(r.zone);
+    const counted =
+      r.counted_scores.length > 0
+        ? r.counted_scores.map(fmtDivisionPts).join(" + ")
+        : null;
+    const uncounted = r.uncounted_scores
+      .map((s) => (s == null ? "no score stored" : fmtDivisionPts(s)))
+      .join(", ");
+    return (
+      <button
+        key={`${r.rank}-${r.name}`}
+        type="button"
+        onClick={() => (r.you ? onOpenPlayer() : onOpenScout(r.name))}
+        aria-label={`Rank ${r.rank}: ${display}${r.bot ? " (bot rival)" : ""}${r.zone !== "none" ? `, in the ${r.zone} zone` : ""}, ${fmtDivisionPts(r.points)} weekly points from ${r.finished} finished duel${r.finished === 1 ? "" : "s"} this week (${r.wins} wins, ${r.losses} losses)${counted ? `, counting scores ${counted}` : ", no counting scores"}${uncounted ? `, not counting: ${uncounted}` : ""}. Opens ${r.you ? "your player card" : "the scouting report"}.`}
+        className={`block w-full px-3.5 py-3 text-left ${r.rank > 1 ? "border-t border-[var(--border)]" : ""} ${
+          r.zone === "promotion"
+            ? "bg-[rgba(198,241,53,0.07)]"
+            : r.zone === "demotion"
+              ? "bg-[rgba(255,82,82,0.07)]"
+              : r.you
+                ? "bg-[var(--surface2)]"
+                : "bg-[var(--surface)]"
+        } ${r.rank === 1 ? "rounded-t-[var(--radius)]" : ""} ${r.rank === (data?.rows.length ?? 7) ? "rounded-b-[var(--radius)]" : ""}`}
+        style={
+          r.you
+            ? { boxShadow: "inset 0 0 0 1.5px var(--accent)" }
+            : r.zone === "promotion"
+              ? { boxShadow: "inset 3px 0 0 var(--accent)" }
+              : r.zone === "demotion"
+                ? { boxShadow: "inset 3px 0 0 var(--red)" }
+                : undefined
+        }
+      >
+        <span className="flex items-start gap-3">
+          <span
+            className="font-display w-8 shrink-0 pt-0.5 text-lg leading-none font-black"
+            style={{
+              color:
+                r.zone === "promotion"
+                  ? "var(--accent)"
+                  : r.zone === "demotion"
+                    ? "var(--red)"
+                    : "var(--dim)",
+            }}
+          >
+            #{r.rank}
+          </span>
+          {r.you ? (
+            <AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={36} level={youLevel} />
+          ) : (
+            <AvatarFace avatarId={botAvatarId(r.name)} ring={botRingHex(r.name)} size={36} />
+          )}
+          <span className="min-w-0 flex-1">
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="font-display text-[15px] leading-tight font-extrabold break-words">
+                {display}
+              </span>
+              {r.you ? (
+                <span className="mono rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[9px] font-bold text-[var(--accent-ink)] uppercase">
+                  you
+                </span>
+              ) : (
+                <BotTag />
+              )}
+              {zone ? (
+                <span
+                  className="mono rounded-full px-1.5 py-0.5 text-[9px] font-black uppercase"
+                  style={{ background: zone.bg, color: zone.color }}
+                >
+                  {zone.text}
+                </span>
+              ) : null}
+            </span>
+            <span className="mono mt-0.5 block text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+              {r.finished === 0
+                ? r.you
+                  ? "No finished duels yet this week"
+                  : "No finished duels vs you this week"
+                : `${r.finished} finished · ${r.wins}W–${r.losses}L${counted ? ` · best ${Math.min(data?.best_n ?? 5, r.counted_scores.length)}: ${counted}` : " · no score stored"}`}
+              {uncounted ? ` · not counting: ${uncounted}` : ""}
+            </span>
+          </span>
+          <span className="shrink-0 pt-0.5 text-right">
+            <span
+              className="mono font-display block text-lg leading-none font-black"
+              style={{ color: r.points > 0 ? "var(--gold)" : "var(--faint)" }}
+            >
+              {fmtDivisionPts(r.points)}
+            </span>
+            <span className="mt-1 block text-[9px] font-bold tracking-wider whitespace-nowrap text-[var(--dim)] uppercase">
+              Weekly pts
+            </span>
+          </span>
+        </span>
+      </button>
+    );
+  };
+
+  return (
+    <BottomSheet
+      label="Weekly Division Ladder"
+      title="Weekly Division Ladder"
+      subtitle={
+        data
+          ? `${data.week_label} · Detroit league week — judged Sunday at midnight`
+          : "Mon–Sun Detroit league week, Bronze to Diamond"
+      }
+      onClose={onClose}
+    >
+      {!data ? (
+        loadError ? (
+          <div className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4">
+            <p className="text-sm leading-relaxed text-[var(--dim)]">
+              The ladder couldn't load from the record. Nothing moved — try
+              again.
+            </p>
+            <button type="button" onClick={onRetry} className={`${primaryBtn} mt-3`}>
+              Try again
+            </button>
+          </div>
+        ) : (
+          <p className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4 text-sm text-[var(--dim)]">
+            Reading the finished-duel record…
+          </p>
+        )
+      ) : (
+        <>
+          {/* Your division + the projected move if the week ended now */}
+          <div className="purple-card mt-4 rounded-[var(--radius)] px-4 py-4">
+            <div className="flex items-center gap-3.5">
+              <DivisionMedallion3D division={data.division} size={64} />
+              <div className="min-w-0 flex-1">
+                <p className="mono text-[10px] font-bold tracking-[0.18em] text-[var(--gold)] uppercase">
+                  Your division
+                </p>
+                <p className="font-display text-[26px] leading-tight font-black">
+                  {data.division}
+                </p>
+                <p className="mono text-[11px] leading-relaxed font-semibold text-[#d8cff7]">
+                  #{data.your_rank} of {data.rows.length} this week ·{" "}
+                  {fmtDivisionPts(data.your_points)} pts · {data.your_finished}{" "}
+                  finished duel{data.your_finished === 1 ? "" : "s"}
+                  {data.next_division ? ` · next up: ${data.next_division}` : " · top of the ladder"}
+                </p>
+              </div>
+            </div>
+            {projected ? (
+              <p className="mt-3 rounded-2xl bg-[rgba(5,5,7,0.35)] px-3.5 py-2.5 text-[13px] leading-relaxed text-[#e6defc]">
+                <span className="font-display font-black">
+                  {projected.outcome === "promoted"
+                    ? `▲ On pace for ${projected.to_division}`
+                    : projected.outcome === "demoted"
+                      ? `▼ On pace for ${projected.to_division}`
+                      : `— ${data.division} holds, as it stands`}
+                  {": "}
+                </span>
+                {projected.reason} Final judgement is Sunday at midnight
+                Detroit — this is only where the table stands now.
+              </p>
+            ) : null}
+            {/* The ladder itself, current division lit */}
+            <div
+              className="mt-3.5 flex flex-wrap items-center gap-1.5"
+              aria-label={`Division ladder: ${data.ladder.join(", ")}. You are in ${data.division}.`}
+            >
+              {data.ladder.map((d, i) => (
+                <span key={d} className="flex items-center gap-1.5">
+                  <span
+                    className="mono flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-black uppercase"
+                    style={
+                      d === data.division
+                        ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                        : i < data.division_index
+                          ? { background: "rgba(198,241,53,0.14)", color: "var(--accent)" }
+                          : { background: "rgba(255,255,255,0.07)", color: "#b9aede" }
+                    }
+                  >
+                    <DivisionMedallion3D division={d} size={15} />
+                    {d}
+                  </span>
+                  {i < data.ladder.length - 1 ? (
+                    <span className="text-[10px] text-[#8f83bd]" aria-hidden>
+                      →
+                    </span>
+                  ) : null}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          {/* This week's table, zones drawn on it */}
+          <p className={`${labelCls} mt-5`}>
+            This week · {data.week_label}
+          </p>
+          <div
+            className="overflow-hidden rounded-[var(--radius)]"
+            style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+          >
+            {data.rows.map((r) => rowButton(r))}
+          </div>
+          <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+            <span style={{ color: "var(--accent)" }}>Green = promotion zone (top 2)</span>
+            {" · "}
+            <span style={{ color: "var(--red)" }}>red = demotion zone (bottom 2)</span>
+            . Bots are house rivals — a bot in a zone never takes the slot.
+            Only your division moves.
+          </p>
+
+          {/* Counting rule, printed in full */}
+          <div className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] px-4 py-3.5">
+            <p className="font-display text-sm font-black">How weekly points count</p>
+            <p className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">
+              Weekly points are the sum of your best {data.best_n} finished-duel
+              scores this week — the final score stamped on each finished duel.
+              The best-{data.best_n} cap stops farming: a sixth finished duel
+              only counts if it beats a score already counting. Each bot's
+              points come only from its real finished duels against you this
+              week — bots never play each other, so a bot you haven't faced
+              sits on 0. A points tie breaks on the best single counting score,
+              then finished duels; a dead tie goes to you over a house rival.
+            </p>
+            <p className="mt-2 text-[13px] leading-relaxed text-[var(--dim)]">
+              At Sunday midnight Detroit the week is judged once: finish in
+              the top 2 and you move up one division, finish in the bottom 2
+              and you move down one — but only if you finished at least{" "}
+              {data.min_duels} duels that week. Under {data.min_duels} is a
+              quiet week: your division holds, no punishment for absence.
+              One move per week at most; Bronze can't demote and Diamond
+              can't promote.
+            </p>
+            <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+              Finished duels only: {data.live_duels} live/open and{" "}
+              {data.void_duels} void duel{data.void_duels === 1 ? "" : "s"} this
+              week excluded, never counted.
+              {data.non_league_finished > 0
+                ? ` ${data.non_league_finished} finished duel${data.non_league_finished === 1 ? "" : "s"} against ${data.non_league_names.join(", ")} count${data.non_league_finished === 1 ? "s" : ""} in your row only — not a league rival, so no row of their own.`
+                : ""}
+            </p>
+          </div>
+
+          {/* Judged-week history */}
+          <p className={`${labelCls} mt-5`}>Division history</p>
+          {data.history.length > 0 ? (
+            <div className="space-y-2">
+              {data.history.map((h) => (
+                <div
+                  key={h.week_key}
+                  className="flex items-center gap-3 rounded-2xl bg-[var(--surface2)] px-3.5 py-3"
+                >
+                  <DivisionMedallion3D division={h.to_division} size={36} />
+                  <div className="min-w-0 flex-1">
+                    <p className="font-display text-sm leading-tight font-extrabold break-words">
+                      Week of {h.week_label.split("–")[0]?.replace("Mon ", "").trim()} —{" "}
+                      {h.to_division},{" "}
+                      {h.outcome === "promoted"
+                        ? "promoted"
+                        : h.outcome === "demoted"
+                          ? "demoted"
+                          : "held"}
+                    </p>
+                    <p className="mono mt-0.5 text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+                      {h.week_label} · #{h.rank} of {data.rows.length} ·{" "}
+                      {fmtDivisionPts(h.points)} pts · {h.finished_duels} finished
+                      duel{h.finished_duels === 1 ? "" : "s"}
+                      {h.from_division !== h.to_division
+                        ? ` · ${h.from_division} → ${h.to_division}`
+                        : ""}
+                    </p>
+                  </div>
+                  <span
+                    className="mono shrink-0 rounded-full px-2 py-1 text-[10px] font-black uppercase"
+                    style={
+                      h.outcome === "promoted"
+                        ? { background: "rgba(198,241,53,0.16)", color: "var(--accent)" }
+                        : h.outcome === "demoted"
+                          ? { background: "rgba(255,82,82,0.16)", color: "var(--red)" }
+                          : { background: "var(--surface3)", color: "var(--dim)" }
+                    }
+                  >
+                    {h.outcome === "promoted" ? "▲ Up" : h.outcome === "demoted" ? "▼ Down" : "— Held"}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="rounded-2xl bg-[var(--surface2)] px-4 py-3 text-sm leading-relaxed text-[var(--dim)]">
+              No judged week yet — you start in {data.division}, and the first
+              judgement lands Sunday at midnight Detroit. Every judged week
+              will be dated here.
+            </p>
+          )}
+        </>
+      )}
+    </BottomSheet>
+  );
+}
+
+// ---------- daily quests sheet (Home — quests row) ----------
 // Today's three quests with live progress bars and coin rewards, the
 // streak card, the at-risk freeze buyback, and milestone celebrations.
 // Every number on this sheet comes from the server's quest state,
@@ -10981,6 +24793,320 @@ function SnippetChart({
   );
 }
 
+// ---------- Pattern Library (Pattern Radar / Pattern Hunter) ----
+// Every pattern Pattern Radar detects, in one sheet: plain-words
+// definition, a miniature of a real recent Coinbase hourly example
+// (Detroit date printed), the forward-4h up/down/sideways split
+// over the stated 720-closed-candle sample, and the player's own
+// Pattern Hunter hit rate for that pattern. All of it is computed
+// server-side (getPatternLibrary) from real candles + the stored
+// Hunter record; tapping a card opens its detail sheet with the
+// example candles enlarged and the same numbers. Nothing is
+// stored and no coins move.
+type LibraryPattern = PatternLibrary["patterns"][number];
+
+function libraryTierLabel(tier: number): string {
+  return tier === 3
+    ? "Three-candle signal"
+    : tier === 2
+      ? "Two-candle signal"
+      : "Single-candle signal";
+}
+
+function libraryCountsLine(p: LibraryPattern, sampleHours: number): string {
+  if (p.occurrences === 0)
+    return `0 counted occurrences in the last ${sampleHours} closed hourly candles — no forward-4h rate to show.`;
+  const pct = (n: number) => Math.round((n / p.occurrences) * 100);
+  return `Last ${sampleHours} closed hourly candles: ${p.occurrences} counted ${p.occurrences === 1 ? "occurrence" : "occurrences"} — up ${p.up} (${pct(p.up)}%), down ${p.down} (${pct(p.down)}%), sideways ${p.sideways} (${pct(p.sideways)}%) in the next 4 hours.`;
+}
+
+function libraryHunterLine(p: LibraryPattern): string {
+  if (p.hunter_answered === 0)
+    return "No reads yet — Pattern Hunter will fill this in";
+  const pct = Math.round((p.hunter_correct / p.hunter_answered) * 100);
+  return `Your Pattern Hunter reads with this at the cut: ${p.hunter_correct} of ${p.hunter_answered} correct (${pct}%)`;
+}
+
+function libraryExampleLine(p: LibraryPattern, searchHours: number): string {
+  if (!p.example)
+    return `No example in the last ${searchHours.toLocaleString()} closed hourly candles searched either.`;
+  const candles = p.example.candles;
+  const first = candles[0]!;
+  const lastC = candles[candles.length - 1]!;
+  const when =
+    candles.length === 1
+      ? fmtDetroitDateTime(lastC.t)
+      : `${fmtDetroitDateTime(first.t)} – ${fmtDetroitDateTime(lastC.t)}`;
+  return p.example.in_sample
+    ? `Real example: ${when} ET`
+    : `Real example: ${when} ET — older than the sample; most recent in the last ${searchHours.toLocaleString()} closed hourly candles searched.`;
+}
+
+// The example candles enlarged for the detail sheet, drawn from
+// their real OHLC on their own scale with the price range labeled.
+function PatternExampleChart({ candles }: { candles: Candle[] }) {
+  if (candles.length === 0) return null;
+  const W = 340;
+  const H = 190;
+  const PAD = 14;
+  const min = Math.min(...candles.map((c) => c.low));
+  const max = Math.max(...candles.map((c) => c.high));
+  const span = max - min || 1;
+  const step = (W - PAD * 2) / candles.length;
+  const x = (i: number) => PAD + (i + 0.5) * step;
+  const y = (v: number) => PAD + (1 - (v - min) / span) * (H - PAD * 2);
+  const bw = Math.min(64, Math.max(10, step * 0.55));
+  const first = candles[0]!;
+  const lastC = candles[candles.length - 1]!;
+  return (
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      className="w-full"
+      role="img"
+      aria-label={`Enlarged example candles, ${fmtDetroitDateTime(first.t)} to ${fmtDetroitDateTime(lastC.t)} ET, high $${fmtPrice(max)}, low $${fmtPrice(min)}`}
+    >
+      {candles.map((c, i) => {
+        const up = c.close >= c.open;
+        const col = up ? "var(--accent)" : "var(--red)";
+        return (
+          <g key={c.t}>
+            <line
+              x1={x(i)}
+              x2={x(i)}
+              y1={y(c.high)}
+              y2={y(c.low)}
+              stroke={col}
+              strokeWidth={2.4}
+            />
+            <rect
+              x={x(i) - bw / 2}
+              y={y(Math.max(c.open, c.close))}
+              width={bw}
+              height={Math.max(2.5, Math.abs(y(c.open) - y(c.close)))}
+              fill={col}
+              rx={2}
+            />
+          </g>
+        );
+      })}
+      <text x={PAD} y={H - 3} fill="var(--faint)" fontSize={10} fontFamily="var(--font-mono)">
+        ${fmtPrice(min)}
+      </text>
+      <text
+        x={W - PAD}
+        y={12}
+        textAnchor="end"
+        fill="var(--faint)"
+        fontSize={10}
+        fontFamily="var(--font-mono)"
+      >
+        ${fmtPrice(max)}
+      </text>
+    </svg>
+  );
+}
+
+function PatternLibrarySheet({ onClose }: { onClose: () => void }) {
+  const [detailKind, setDetailKind] = useState<string | null>(null);
+  const libQ = useQuery({
+    queryKey: ["patternLibrary"],
+    queryFn: () => api.getPatternLibrary({}),
+    staleTime: 5 * 60 * 1000,
+    retry: false,
+  });
+  const data = libQ.data;
+  const detail =
+    data?.patterns.find((p) => p.kind === detailKind) ?? null;
+  return (
+    <BottomSheet
+      label="Pattern Library"
+      title="Pattern Library"
+      subtitle="Every pattern Pattern Radar detects — what it looks like, a real example, what actually followed it lately, and your own Pattern Hunter hit rate. Tap a card for the enlarged example."
+      onClose={onClose}
+    >
+      {libQ.isPending ? (
+        <p className="mono mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-5 text-center text-sm text-[var(--dim)]" role="status">
+          Scanning real Coinbase hourly candles…
+        </p>
+      ) : libQ.isError || !data || !data.ok ? (
+        <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-5 text-center">
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            {data && !data.ok
+              ? data.message
+              : "The library couldn't load — no counts are shown rather than invented ones."}
+          </p>
+          <button
+            type="button"
+            className={`${primaryBtn} mt-3`}
+            onClick={() => void libQ.refetch()}
+            aria-label="Retry loading the Pattern Library"
+          >
+            Retry
+          </button>
+        </div>
+      ) : (
+        <>
+          <p className="mono mt-4 rounded-2xl bg-[var(--surface2)] px-3.5 py-3 text-[11px] leading-relaxed text-[var(--dim)]">
+            How to read the counts, so you can hand-check them: the sample is
+            the last {data.sample_hours} closed Coinbase hourly candles
+            {data.sample_start_t != null && data.sample_end_t != null
+              ? ` (${fmtDetroitDateTime(data.sample_start_t)} – ${fmtDetroitDateTime(data.sample_end_t + 3600)} ET, last candle's close)`
+              : ""}
+            . An occurrence counts when four hourly closes follow its final
+            candle inside the sample; up means the close four hours after
+            that final candle was more than {data.threshold_pct}% higher,
+            down more than {data.threshold_pct}% lower, sideways inside
+            that band. Examples come from the last{" "}
+            {data.search_hours.toLocaleString()} closed hourly candles
+            searched. Your hit rate counts answered Pattern Hunter rounds
+            where this pattern sat on the last candle of the chart you saw
+            ({data.hunter_checked} of {data.hunter_answered} answered rounds
+            re-read
+            {data.hunter_unread > 0
+              ? `, ${data.hunter_unread} couldn't be re-fetched and count for nothing`
+              : ""}
+            ).
+          </p>
+          <div className="mt-3 space-y-2.5">
+            {data.patterns.map((p) => (
+              <button
+                key={p.kind}
+                type="button"
+                onClick={() => setDetailKind(p.kind)}
+                aria-label={`Open ${p.name} in the Pattern Library — ${libraryCountsLine(p, data.sample_hours)} ${libraryHunterLine(p)}.`}
+                className="block w-full rounded-2xl bg-[var(--surface2)] px-3.5 py-3 text-left"
+              >
+                <span className="flex items-start gap-3">
+                  {p.example ? (
+                    <PatternMini candles={p.example.candles} />
+                  ) : (
+                    <span className="grid h-10 w-12 shrink-0 place-items-center rounded-lg bg-[var(--surface3)]" aria-hidden>
+                      <Icon name="candles" size={18} className="text-[var(--faint)]" />
+                    </span>
+                  )}
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span className="font-display text-[15px] leading-tight font-black break-words">
+                        {p.name}
+                      </span>
+                      <PatternBiasChip bias={p.bias} />
+                    </span>
+                    <span className="mono mt-0.5 block text-[11px] text-[var(--dim)]">
+                      {libraryTierLabel(p.tier)} ·{" "}
+                      {libraryExampleLine(p, data.search_hours)}
+                    </span>
+                  </span>
+                  <Icon name="chevron" size={15} className="mt-1 shrink-0 text-[var(--faint)]" />
+                </span>
+                <span className="mt-2 block text-[13px] leading-relaxed text-[var(--dim)]">
+                  {p.looks_like} {p.watch_next}
+                </span>
+                <span className="mono mt-2 block text-[11px] leading-relaxed font-semibold text-[#c9bdf5]">
+                  {libraryCountsLine(p, data.sample_hours)}
+                </span>
+                <span
+                  className="mono mt-1 block text-[11px] leading-relaxed font-semibold"
+                  style={{
+                    color:
+                      p.hunter_answered > 0 ? "var(--gold)" : "var(--faint)",
+                  }}
+                >
+                  {libraryHunterLine(p)}
+                </span>
+              </button>
+            ))}
+          </div>
+          <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
+            Past follow-through is history, not a promise — a pattern that
+            ran one way in this sample can run the other way next time.
+            Opening the library stored nothing and moved no coins.
+          </p>
+        </>
+      )}
+
+      {detail && data ? (
+        <BottomSheet
+          label={`${detail.name} — Pattern Library`}
+          title={detail.name}
+          subtitle={`${libraryTierLabel(detail.tier)} · ${detail.bias} · ${libraryExampleLine(detail, data.search_hours)}`}
+          onClose={() => setDetailKind(null)}
+        >
+          <div className="mt-4 flex items-center gap-2">
+            <PatternBiasChip bias={detail.bias} />
+            <span className="mono text-[11px] font-semibold text-[var(--dim)]">
+              {libraryTierLabel(detail.tier)}
+            </span>
+          </div>
+          <p className="mt-3 text-sm leading-relaxed">{detail.looks_like}</p>
+          <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+            {detail.watch_next}
+          </p>
+
+          {detail.example ? (
+            <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] p-3">
+              <PatternExampleChart candles={detail.example.candles} />
+              <div className="mt-2 space-y-1.5">
+                {detail.example.candles.map((c, i) => (
+                  <p
+                    key={c.t}
+                    className="mono text-[11px] leading-relaxed font-semibold text-[var(--dim)]"
+                  >
+                    Candle {i + 1} · {fmtDetroitDateTime(c.t)} ET · open $
+                    {fmtPrice(c.open)} · high ${fmtPrice(c.high)} · low $
+                    {fmtPrice(c.low)} · close ${fmtPrice(c.close)}
+                  </p>
+                ))}
+              </div>
+              <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--faint)]">
+                {libraryExampleLine(detail, data.search_hours)} Real
+                Coinbase hourly candles, drawn from their actual open, high,
+                low and close.
+              </p>
+            </div>
+          ) : (
+            <p className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-4 text-sm leading-relaxed text-[var(--dim)]">
+              {libraryExampleLine(detail, data.search_hours)} The definition
+              above is still exactly what Pattern Radar watches for.
+            </p>
+          )}
+
+          <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-3.5 py-3">
+            <p className="mono text-[11px] leading-relaxed font-semibold text-[#c9bdf5]">
+              {libraryCountsLine(detail, data.sample_hours)}
+            </p>
+            <p
+              className="mono mt-1.5 text-[11px] leading-relaxed font-semibold"
+              style={{
+                color:
+                  detail.hunter_answered > 0 ? "var(--gold)" : "var(--faint)",
+              }}
+            >
+              {libraryHunterLine(detail)}
+            </p>
+            <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+              Sample: last {data.sample_hours} closed hourly candles
+              {data.sample_start_t != null && data.sample_end_t != null
+                ? `, ${fmtDetroitDateTime(data.sample_start_t)} – ${fmtDetroitDateTime(data.sample_end_t + 3600)} ET`
+                : ""}
+              . Up/down = the close {data.forward_hours} hours after the
+              pattern's final candle moved beyond ±{data.threshold_pct}%;
+              inside that band is sideways.
+            </p>
+          </div>
+
+          <p className="mono mt-3 text-[11px] leading-relaxed text-[var(--dim)]">
+            {detail.rule}
+          </p>
+          <p className="mono mt-3 text-[10px] leading-relaxed text-[var(--faint)]">
+            History, not a promise. Nothing is stored and no coins move by
+            opening this card.
+          </p>
+        </BottomSheet>
+      ) : null}
+    </BottomSheet>
+  );
+}
+
 // ---------- Daily Direction Pick sheet (Home — pick row) ----------
 // One free call a day: UP or DOWN on whether BTC closes the Detroit
 // day above where it opened it (midnight to midnight). The server
@@ -10993,16 +25119,19 @@ function SnippetChart({
 
 function DailyPickSheet({
   pickState,
+  identity,
   onClose,
   onPicked,
   onRefused,
 }: {
   pickState: DailyPickState;
+  identity: ShareIdentity;
   onClose: () => void;
   onPicked: (msg: string) => void;
   onRefused: (msg: string) => void;
 }) {
   const [error, setError] = useState("");
+  const [sharePick, setSharePick] = useState<NonNullable<DailyPickRow> | null>(null);
   const pickMut = useMutation({
     mutationFn: (pick: "up" | "down") => api.makeDailyPick({ pick }),
     onSuccess: (r) => {
@@ -11058,6 +25187,13 @@ function DailyPickSheet({
             Day opened at ${fmtPrice(r.reference_price)} (Coinbase, midnight Detroit) — the close at midnight decides it.
           </p>
         ) : null}
+        {r.settled ? (
+          <ShareResultButton
+            className="mt-2.5 w-full"
+            ariaLabel={`Share this Daily Pick result — opens your result card for ${fmtDate(`${r.day_key}T12:00:00`)} with a copy-text version. Nothing posts itself.`}
+            onClick={() => setSharePick(r)}
+          />
+        ) : null}
       </div>
     );
   };
@@ -11085,6 +25221,11 @@ function DailyPickSheet({
               : "Nothing was debited — a missed pick never costs coins."}{" "}
             A fresh pick opens at midnight.
           </p>
+          <ShareResultButton
+            className="mt-3 w-full"
+            ariaLabel="Share this Daily Pick result — opens your result card with a copy-text version. Nothing posts itself."
+            onClick={() => setSharePick(today)}
+          />
         </div>
       ) : today ? (
         <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
@@ -11117,7 +25258,7 @@ function DailyPickSheet({
               disabled={pickMut.isPending}
               onClick={() => pickMut.mutate("up")}
               aria-label="Pick UP — BTC closes today above where it opened at midnight Detroit"
-              className="rounded-[var(--radius)] bg-[var(--accent)] py-4 font-display text-lg font-black tracking-wide text-[var(--accent-ink)] disabled:opacity-40"
+              className="btn-lip disabled:opacity-40"
             >
               ▲ UP
             </button>
@@ -11126,7 +25267,7 @@ function DailyPickSheet({
               disabled={pickMut.isPending}
               onClick={() => pickMut.mutate("down")}
               aria-label="Pick DOWN — BTC closes today below where it opened at midnight Detroit"
-              className="rounded-[var(--radius)] bg-[var(--red)] py-4 font-display text-lg font-black tracking-wide text-white disabled:opacity-40"
+              className="btn-lip btn-lip-red disabled:opacity-40"
             >
               ▼ DOWN
             </button>
@@ -11166,6 +25307,13 @@ function DailyPickSheet({
       <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
         How it settles: the server compares the real Coinbase hourly candle opens at the day's two Detroit midnights — never an intraday price, never a price you send. One pick per day, locked at noon, settled once. A flat close (the exact same price) counts as a miss for both calls.
       </p>
+      {sharePick ? (
+        <ResultCardSheet
+          card={dailyPickShareCard(sharePick, identity.name)}
+          identity={identity}
+          onClose={() => setSharePick(null)}
+        />
+      ) : null}
     </BottomSheet>
   );
 }
@@ -11206,10 +25354,10 @@ function SetupSheet({
       >
         {label}
       </span>
-      <span className="mono min-w-0 flex-1 text-[15px] font-bold break-words">
+      <span className="mono min-w-0 flex-1 text-[15px] font-bold [overflow-wrap:normal]">
         {value}
       </span>
-      <span className="mono shrink-0 text-right text-[11px] font-semibold text-[var(--dim)]">
+      <span className="mono max-w-[92px] shrink-0 text-right text-[11px] leading-snug font-semibold text-[var(--dim)]">
         {note}
       </span>
     </div>
@@ -11348,6 +25496,787 @@ function SetupSheet({
   );
 }
 
+// ---------- Chart Bar Replay Trainer sheet (Trade tab) ----------
+// TradingView-style bar replay on real historical Coinbase hourly
+// candles. The server owns the window, the dates (hidden until the
+// reveal), every execution close, and the once-a-day XP credit;
+// this sheet only renders revealed candles, takes the Buy / Sell /
+// Hold call, and steps with "Next candle". The stack is PRACTICE
+// coins, labeled everywhere it appears — the wallet is never in
+// this sheet and never moves. No animation is added here, so
+// reduced-motion players get the same instant steps.
+
+function fmtPractice(n: number): string {
+  return n.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function ReplayChart({
+  candles,
+  historyCount,
+  calls,
+}: {
+  candles: Array<{
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+  }>;
+  historyCount: number;
+  calls: ReplaySession["calls"];
+}) {
+  if (candles.length === 0) return null;
+  const W = 340;
+  const H = 170;
+  const PAD = 5;
+  const min = Math.min(...candles.map((c) => c.low));
+  const max = Math.max(...candles.map((c) => c.high));
+  const span = max - min || 1;
+  const totalSlots = historyCount + 12;
+  const step = (W - PAD * 2) / totalSlots;
+  const x = (i: number) => PAD + (i + 0.5) * step;
+  const y = (v: number) => PAD + (1 - (v - min) / span) * (H - PAD * 2 - 10);
+  const bw = Math.max(3, step * 0.62);
+  const lastIdx = candles.length - 1;
+  return (
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      className="w-full"
+      role="img"
+      aria-label={`BTC/USD hourly replay candles, ${candles.length} shown of ${totalSlots}, last close ${fmtPrice(candles[lastIdx]?.close ?? 0)} dollars, high ${fmtPrice(max)}, low ${fmtPrice(min)}. Dates are hidden until the reveal.`}
+    >
+      {candles.map((c, i) => {
+        const up = c.close >= c.open;
+        const color = up ? "var(--accent)" : "var(--red)";
+        const isLast = i === lastIdx;
+        return (
+          <g key={i}>
+            <line
+              x1={x(i)}
+              x2={x(i)}
+              y1={y(c.high)}
+              y2={y(c.low)}
+              stroke={color}
+              strokeWidth={isLast ? 1.8 : 1.2}
+            />
+            <rect
+              x={x(i) - bw / 2}
+              y={y(Math.max(c.open, c.close))}
+              width={bw}
+              height={Math.max(1.5, Math.abs(y(c.open) - y(c.close)))}
+              fill={color}
+              rx={0.8}
+              stroke={isLast ? "#ffffff" : "none"}
+              strokeWidth={isLast ? 0.9 : 0}
+            />
+          </g>
+        );
+      })}
+      {/* The cut: history the player was dealt vs candles stepped into */}
+      <line
+        x1={x(historyCount - 1) + step / 2}
+        x2={x(historyCount - 1) + step / 2}
+        y1={4}
+        y2={H - 14}
+        stroke="var(--gold)"
+        strokeWidth={1.4}
+        strokeDasharray="4 3"
+      />
+      {/* Buy / Sell call markers at the candle each call executed on */}
+      {calls
+        .filter((c) => c.call !== "hold")
+        .map((c) => {
+          const i = historyCount - 1 + (c.step - 1);
+          const candle = candles[i];
+          if (!candle) return null;
+          const buy = c.call === "buy";
+          const cy = buy ? y(candle.low) + 9 : y(candle.high) - 9;
+          return (
+            <g key={c.step}>
+              <circle
+                cx={x(i)}
+                cy={Math.max(7, Math.min(H - 18, cy))}
+                r={6}
+                fill={buy ? "var(--accent)" : "var(--red)"}
+              />
+              <text
+                x={x(i)}
+                y={Math.max(7, Math.min(H - 18, cy)) + 3}
+                textAnchor="middle"
+                fontSize={8}
+                fontWeight={800}
+                fill={buy ? "var(--accent-ink)" : "#ffffff"}
+                fontFamily="var(--font-mono)"
+              >
+                {buy ? "B" : "S"}
+              </text>
+            </g>
+          );
+        })}
+      <text x={PAD} y={H - 3} fill="var(--faint)" fontSize={8.5} fontFamily="var(--font-mono)">
+        ${fmtPrice(min)}
+      </text>
+      <text
+        x={W - PAD}
+        y={11}
+        textAnchor="end"
+        fill="var(--faint)"
+        fontSize={8.5}
+        fontFamily="var(--font-mono)"
+      >
+        ${fmtPrice(max)}
+      </text>
+      <text
+        x={x(historyCount - 1) + step / 2 + 3}
+        y={H - 3}
+        fill="var(--gold)"
+        fontSize={8.5}
+        fontWeight={700}
+        fontFamily="var(--font-mono)"
+      >
+        cut
+      </text>
+    </svg>
+  );
+}
+
+// Order Book Depth — "Buyers vs Sellers" (Trade tab sheet). A
+// read-only snapshot of the real Coinbase BTC-USD level-2 book,
+// aggregated server-side into price buckets. Snapshot only: it
+// loads when opened and when Refresh is tapped, shows its age,
+// and never pretends to stream. A failed refresh keeps the last
+// good snapshot labeled stale; a failed first load shows an
+// honest unavailable state. No coins or orders ever move here.
+type OrderBook = ApiResponse<typeof api, "getOrderBook">;
+type OrderBookBucket = OrderBook["bids"][number];
+
+function OrderBookSheet({ onClose }: { onClose: () => void }) {
+  const query = useQuery({
+    queryKey: ["order-book"],
+    queryFn: () => api.getOrderBook({}),
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+  });
+  const [good, setGood] = useState<OrderBook | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (query.data?.ok) setGood(query.data);
+  }, [query.data]);
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  const book = good;
+  const refreshFailed =
+    book != null && !query.isFetching && (query.isError || (query.data != null && !query.data.ok));
+  const ageSec =
+    book?.snapshot_at != null
+      ? Math.max(0, Math.floor((nowMs - new Date(book.snapshot_at).getTime()) / 1000))
+      : null;
+  const ageLabel =
+    ageSec == null ? "" : ageSec < 60 ? `${ageSec}s ago` : `${Math.floor(ageSec / 60)}m ${ageSec % 60}s ago`;
+  const maxBtc = book
+    ? Math.max(0.0001, ...book.bids.map((b) => b.btc), ...book.asks.map((b) => b.btc))
+    : 1;
+  const fmtBtc = (n: number) =>
+    n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtEdge = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 0 });
+
+  const bucketRow = (b: OrderBookBucket, side: "bid" | "ask") => (
+    <div
+      key={`${side}-${b.price_low}`}
+      className="relative flex items-center gap-2 overflow-hidden rounded-lg px-2 py-[5px]"
+      aria-label={`${side === "bid" ? "Buy" : "Sell"} bucket $${fmtEdge(b.price_low)} to $${fmtEdge(b.price_high)}: ${fmtBtc(b.btc)} BTC across ${b.levels} price levels${b.is_wall ? ", the biggest wall on this side" : ""}`}
+    >
+      <span
+        aria-hidden
+        className="absolute inset-y-0 right-0 rounded-lg"
+        style={{
+          width: `${Math.max(b.btc > 0 ? 2 : 0, (b.btc / maxBtc) * 100)}%`,
+          background:
+            side === "bid" ? "rgba(198,241,53,0.20)" : "rgba(255,82,82,0.20)",
+        }}
+      />
+      <span className="mono relative w-[104px] shrink-0 text-[11px] font-semibold text-[var(--dim)]">
+        ${fmtEdge(b.price_low)}–{fmtEdge(b.price_high)}
+      </span>
+      {b.is_wall ? (
+        <span
+          className="mono relative shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-black tracking-wide uppercase"
+          style={{
+            background: side === "bid" ? "var(--accent)" : "var(--red)",
+            color: side === "bid" ? "var(--accent-ink)" : "#fff",
+          }}
+        >
+          Biggest wall
+        </span>
+      ) : null}
+      <span
+        className="mono relative ml-auto shrink-0 text-[12px] font-bold"
+        style={{ color: side === "bid" ? "var(--accent)" : "var(--red)" }}
+      >
+        {fmtBtc(b.btc)} BTC
+      </span>
+    </div>
+  );
+
+  return (
+    <BottomSheet
+      label="Buyers vs Sellers order book"
+      title="Buyers vs Sellers"
+      subtitle="Coinbase BTC/USD order book · snapshot, not a stream"
+      onClose={onClose}
+    >
+      {book == null ? (
+        <div className="px-1 py-2">
+          {query.isFetching ? (
+            <p className="text-sm text-[var(--dim)]">Loading the Coinbase order book…</p>
+          ) : (
+            <>
+              <p className="text-sm font-semibold">Order book unavailable right now.</p>
+              <p className="mt-1 text-sm text-[var(--dim)]">
+                {query.data && !query.data.ok
+                  ? query.data.message
+                  : "Couldn't reach Coinbase for the book — no levels are shown rather than invented ones."}
+              </p>
+              <button
+                type="button"
+                className={`${primaryBtn} mt-4`}
+                onClick={() => query.refetch()}
+                aria-label="Retry loading the Coinbase order book"
+              >
+                Try again
+              </button>
+            </>
+          )}
+        </div>
+      ) : (
+        <div>
+          <div className="grid grid-cols-3 gap-2 text-center">
+            <div className="rounded-2xl bg-[var(--surface2)] px-2 py-2.5">
+              <div className="text-[10px] font-bold tracking-[0.08em] text-[var(--dim)] uppercase">Best bid</div>
+              <div className="mono mt-0.5 text-[15px] font-black text-[var(--accent)]">
+                ${fmtPrice(book.best_bid ?? 0)}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-[var(--surface2)] px-2 py-2.5">
+              <div className="text-[10px] font-bold tracking-[0.08em] text-[var(--dim)] uppercase">Spread</div>
+              <div className="mono mt-0.5 text-[15px] font-black">
+                ${fmtPrice(book.spread_usd ?? 0)}
+              </div>
+              <div className="mono text-[10px] font-semibold text-[var(--dim)]">
+                {(book.spread_pct ?? 0) < 0.001 ? (book.spread_pct ?? 0).toFixed(6) : (book.spread_pct ?? 0).toFixed(4)}%
+              </div>
+            </div>
+            <div className="rounded-2xl bg-[var(--surface2)] px-2 py-2.5">
+              <div className="text-[10px] font-bold tracking-[0.08em] text-[var(--dim)] uppercase">Best ask</div>
+              <div className="mono mt-0.5 text-[15px] font-black text-[var(--red)]">
+                ${fmtPrice(book.best_ask ?? 0)}
+              </div>
+            </div>
+          </div>
+
+          <p className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)] px-3 py-2.5 text-[13px] leading-snug font-semibold">
+            {book.lean === "bids"
+              ? `More buy orders stacked below (${fmtBtc(book.bid_total_btc)} BTC) than sell orders above (${fmtBtc(book.ask_total_btc)} BTC) in the shown buckets.`
+              : book.lean === "asks"
+                ? `More sell orders stacked above (${fmtBtc(book.ask_total_btc)} BTC) than buy orders below (${fmtBtc(book.bid_total_btc)} BTC) in the shown buckets.`
+                : `Buy orders below (${fmtBtc(book.bid_total_btc)} BTC) and sell orders above (${fmtBtc(book.ask_total_btc)} BTC) are about evenly stacked in the shown buckets.`}
+          </p>
+
+          <div className="mt-3" role="img" aria-label={`Order book depth: ${book.asks.length} sell buckets above the spread, ${book.bids.length} buy buckets below`}>
+            <div className="mono mb-1 flex justify-between text-[10px] font-bold tracking-[0.08em] text-[var(--dim)] uppercase">
+              <span>Sellers above</span>
+            </div>
+            {[...book.asks].reverse().map((b) => bucketRow(b, "ask"))}
+            <div className="mono my-1.5 flex items-center gap-2 text-[10px] font-bold text-[var(--faint)]">
+              <span className="h-px flex-1 bg-[var(--border-strong)]" />
+              spread
+              <span className="h-px flex-1 bg-[var(--border-strong)]" />
+            </div>
+            {book.bids.map((b) => bucketRow(b, "bid"))}
+            <div className="mono mt-1 flex justify-between text-[10px] font-bold tracking-[0.08em] text-[var(--dim)] uppercase">
+              <span>Buyers below</span>
+            </div>
+          </div>
+
+          {refreshFailed ? (
+            <p className="mt-3 rounded-2xl border border-[var(--red)] px-3 py-2 text-[12px] font-semibold text-[var(--red)]">
+              Refresh failed — this snapshot is {ageLabel} old. Levels shown are the last real
+              Coinbase book received, not new ones.
+            </p>
+          ) : null}
+
+          <div className="mt-4 flex items-center gap-3">
+            <p className="mono min-w-0 flex-1 text-[11px] leading-snug font-semibold text-[var(--dim)]">
+              Snapshot{" "}
+              {book.snapshot_at
+                ? new Date(book.snapshot_at).toLocaleTimeString("en-US", {
+                    timeZone: "America/Detroit",
+                    hour: "numeric",
+                    minute: "2-digit",
+                    second: "2-digit",
+                  })
+                : "—"}{" "}
+              Detroit · {ageLabel} · ${fmtEdge(book.bucket_width ?? 0)} buckets ·{" "}
+              {book.bid_levels + book.ask_levels} levels counted
+            </p>
+            <button
+              type="button"
+              className={`${ghostBtn} flex shrink-0 items-center gap-1.5`}
+              disabled={query.isFetching}
+              onClick={() => query.refetch()}
+              aria-label="Refresh the order book snapshot from Coinbase"
+            >
+              <Icon name="refresh" size={15} />
+              {query.isFetching ? "Refreshing…" : "Refresh"}
+            </button>
+          </div>
+          <p className="mt-2 text-[11px] text-[var(--faint)]">
+            Read-only market depth — opening or refreshing this sheet moves no coins and places
+            no orders.
+          </p>
+        </div>
+      )}
+    </BottomSheet>
+  );
+}
+
+function ReplaySheet({
+  status,
+  onClose,
+  onChanged,
+}: {
+  status: ReplayStatus | null;
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  const [session, setSession] = useState<ReplaySession | null>(null);
+  const [call, setCall] = useState<"buy" | "sell" | "hold">("hold");
+  const [error, setError] = useState("");
+
+  const startMut = useMutation({
+    mutationFn: () => api.startReplay({}),
+    onSuccess: (r) => {
+      if (r.ok && r.session_id != null) {
+        setError("");
+        setCall("hold");
+        setSession(r);
+        onChanged();
+      } else {
+        setError(r.message);
+      }
+    },
+    onError: (e) =>
+      setError(e.message || "That didn't go through — check your connection and try again."),
+  });
+
+  const stepMut = useMutation({
+    mutationFn: (c: "buy" | "sell" | "hold") =>
+      api.stepReplay({ sessionId: session?.session_id ?? 0, call: c }),
+    onSuccess: (r) => {
+      if (r.ok) {
+        setError("");
+        setCall("hold");
+        setSession(r);
+        onChanged();
+      } else {
+        setError(r.message);
+      }
+    },
+    onError: (e) =>
+      setError(e.message || "That step didn't go through — try the call again."),
+  });
+
+  const scoredDone = status?.scored_done_today ?? false;
+  const xp = status?.xp_per_scored ?? 10;
+  const stack = status?.practice_stack ?? 1000;
+  const reveal = session?.reveal ?? null;
+  const lastCall = session?.calls[session.calls.length - 1];
+  const inBtc = (session?.btc_qty ?? 0) > 0;
+  const equityDelta = session ? session.equity - session.practice_stack : 0;
+
+  const callBtn = (
+    c: "buy" | "sell" | "hold",
+    label: string,
+    sub: string,
+    activeStyle: CSSProperties,
+  ) => (
+    <button
+      type="button"
+      onClick={() => setCall(c)}
+      aria-pressed={call === c}
+      aria-label={`Call ${label} — ${sub} at the last shown close, practice stack only`}
+      className="min-w-0 flex-1 rounded-2xl border px-2 py-3 text-center disabled:opacity-50"
+      style={
+        call === c
+          ? activeStyle
+          : {
+              borderColor: "var(--border)",
+              background: "var(--surface2)",
+              color: "var(--dim)",
+            }
+      }
+    >
+      <span className="font-display block text-base leading-tight font-black">
+        {label}
+      </span>
+      <span className="mono block text-[10px] leading-tight font-semibold">
+        {sub}
+      </span>
+    </button>
+  );
+
+  return (
+    <BottomSheet
+      label="Bar Replay Trainer"
+      title="Bar Replay Trainer"
+      subtitle="Real BTC/USD history · dates hidden until the reveal"
+      onClose={onClose}
+    >
+      {!session ? (
+        <>
+          <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+            <p className="font-display text-lg leading-tight font-black">
+              Trade a chart you've never seen
+            </p>
+            <p className="mt-1 text-sm leading-snug text-[var(--dim)]">
+              The server cuts a real stretch of Coinbase hourly candles
+              off at a past point — 24 candles to read, then 12 steps.
+              Each step: call Buy, Sell, or Hold at the last close shown,
+              tap Next candle, and your stack marks at the next real
+              close. The date stays hidden until the end screen.
+            </p>
+          </div>
+
+          <div className="mt-3 flex flex-wrap gap-2">
+            <span className="mono rounded-full bg-[var(--gold)] px-3 py-1.5 text-[11px] font-black text-[var(--accent-ink)] uppercase">
+              Practice stack · {stack.toLocaleString()} coins
+            </span>
+            {scoredDone ? (
+              <span className="mono rounded-full bg-[var(--surface3)] px-3 py-1.5 text-[11px] font-bold text-[var(--dim)] uppercase">
+                Practice-only today
+              </span>
+            ) : (
+              <span className="mono rounded-full bg-[var(--accent)] px-3 py-1.5 text-[11px] font-black text-[var(--accent-ink)] uppercase">
+                Scored replay · +{xp} XP
+              </span>
+            )}
+          </div>
+
+          <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
+            {scoredDone
+              ? `Today's scored replay is already earned, so this run is practice-only — no second credit, and replays never pay coins.`
+              : `Finish all 12 steps to earn +${xp} Trader Level XP — once per Detroit day, no coin prize, nothing to farm.`}{" "}
+            Buy goes all-in, Sell goes all-out, Hold keeps your position.
+            At the end you're graded against buy-and-hold over the exact
+            same window.
+          </p>
+          <p className="mono mt-2 text-[11px] leading-relaxed font-semibold text-[var(--faint)]">
+            Practice coins only — separate from your wallet. No wallet
+            coins are won, lost, or spent in the trainer, ever.
+          </p>
+
+          {status?.last_result ? (
+            <p className="mono mt-3 text-[11px] font-semibold text-[var(--dim)]">
+              Last replay: practice {fmtPractice(status.last_result.final_equity)}{" "}
+              vs buy-and-hold {fmtPractice(status.last_result.buy_hold_equity)}
+              {status.last_result.credit_awarded ? ` · +${xp} XP earned` : " · practice-only"}
+            </p>
+          ) : null}
+
+          <button
+            type="button"
+            disabled={startMut.isPending}
+            onClick={() => startMut.mutate()}
+            aria-label={
+              scoredDone
+                ? "Start a practice-only bar replay — today's scored XP is already earned"
+                : `Start today's scored bar replay — finish to earn ${xp} XP`
+            }
+            className="font-display mt-4 w-full rounded-[var(--radius)] bg-[var(--accent)] py-4 text-lg font-black tracking-wide text-[var(--accent-ink)] disabled:opacity-50"
+          >
+            {startMut.isPending
+              ? "Dealing real candles…"
+              : scoredDone
+                ? "Start practice replay"
+                : "Start scored replay"}
+          </button>
+        </>
+      ) : reveal ? (
+        <>
+          {/* ===== End screen: result vs buy-and-hold + the reveal ===== */}
+          <div
+            className={`${reveal.final_equity >= reveal.buy_hold_equity ? "gold-wash" : "purple-card"} mt-4 rounded-[var(--radius)] p-4`}
+          >
+            <p className="font-display text-lg leading-tight font-black">
+              {reveal.final_equity > reveal.buy_hold_equity
+                ? `You beat buy-and-hold by ${fmtPractice(reveal.final_equity - reveal.buy_hold_equity)} practice coins`
+                : reveal.final_equity < reveal.buy_hold_equity
+                  ? `Buy-and-hold beat you by ${fmtPractice(reveal.buy_hold_equity - reveal.final_equity)} practice coins`
+                  : "Dead even with buy-and-hold"}
+            </p>
+            <p className="mt-1 text-sm leading-snug text-[var(--dim)]">
+              {session.credit_awarded
+                ? `+${session.xp_credit} XP earned — today's scored replay is banked.`
+                : "Practice-only run — no XP credit, and replays never pay coins."}{" "}
+              No wallet coins were won, lost, or spent.
+            </p>
+          </div>
+
+          <div className="mt-3 grid grid-cols-2 gap-2.5">
+            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface2)] p-3.5">
+              <p className="mono text-[10px] font-bold tracking-wide text-[var(--dim)] uppercase">
+                Your practice stack
+              </p>
+              <p className="font-display mt-1 text-xl leading-none font-black">
+                {fmtPractice(reveal.final_equity)}
+              </p>
+              <p
+                className="mono mt-1 text-[11px] font-bold"
+                style={{
+                  color: reveal.practice_pct >= 0 ? "var(--accent)" : "var(--red)",
+                }}
+              >
+                {reveal.practice_pct >= 0 ? "+" : "−"}
+                {Math.abs(reveal.practice_pct).toFixed(2)}% from{" "}
+                {session.practice_stack.toLocaleString()}
+              </p>
+            </div>
+            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface2)] p-3.5">
+              <p className="mono text-[10px] font-bold tracking-wide text-[var(--dim)] uppercase">
+                Buy-and-hold
+              </p>
+              <p className="font-display mt-1 text-xl leading-none font-black">
+                {fmtPractice(reveal.buy_hold_equity)}
+              </p>
+              <p
+                className="mono mt-1 text-[11px] font-bold"
+                style={{
+                  color: reveal.buy_hold_pct >= 0 ? "var(--accent)" : "var(--red)",
+                }}
+              >
+                {reveal.buy_hold_pct >= 0 ? "+" : "−"}
+                {Math.abs(reveal.buy_hold_pct).toFixed(2)}% held the window
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] p-3">
+            <ReplayChart
+              candles={session.candles}
+              historyCount={session.history_count}
+              calls={session.calls}
+            />
+            <p className="mono mt-1.5 text-[11px] leading-snug font-semibold text-[var(--dim)]">
+              The reveal: {fmtDetroitDateTime(reveal.start_t)} →{" "}
+              {fmtDetroitDateTime(reveal.end_t)} Detroit · cut at{" "}
+              {fmtDetroitDateTime(reveal.cut_t)} (${fmtPrice(reveal.cut_price)})
+              → final close ${fmtPrice(reveal.final_price)} · B/S markers
+              are your calls
+            </p>
+          </div>
+
+          <p className={`${labelCls} mt-4`}>Your calls</p>
+          <div className="overflow-hidden rounded-2xl border border-[var(--border)]">
+            {session.calls.map((c, i) => (
+              <div
+                key={c.step}
+                className={`flex items-center gap-3 bg-[var(--surface2)] px-3.5 py-2.5 ${i > 0 ? "border-t border-[var(--border)]" : ""}`}
+              >
+                <span
+                  className="mono grid h-7 w-7 shrink-0 place-items-center rounded-full text-[11px] font-black"
+                  style={{
+                    background:
+                      c.call === "buy"
+                        ? "var(--accent)"
+                        : c.call === "sell"
+                          ? "var(--red)"
+                          : "var(--surface3)",
+                    color:
+                      c.call === "buy"
+                        ? "var(--accent-ink)"
+                        : c.call === "sell"
+                          ? "#ffffff"
+                          : "var(--dim)",
+                  }}
+                  aria-hidden
+                >
+                  {c.call === "buy" ? "B" : c.call === "sell" ? "S" : "H"}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="font-display block text-sm leading-tight font-bold capitalize">
+                    Step {c.step} · {c.call}
+                  </span>
+                  <span className="mono block text-[11px] leading-snug font-semibold text-[var(--dim)]">
+                    at ${fmtPrice(c.exec_price)} → next close $
+                    {fmtPrice(c.revealed_close)}
+                  </span>
+                </span>
+                <span className="mono shrink-0 text-right text-[11px] font-bold text-[var(--dim)]">
+                  stack
+                  <span className="block text-sm text-[var(--text)]">
+                    {fmtPractice(c.equity)}
+                  </span>
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            disabled={startMut.isPending}
+            onClick={() => startMut.mutate()}
+            aria-label="Play another bar replay — practice-only, no second XP credit today"
+            className="font-display mt-4 w-full rounded-[var(--radius)] bg-[var(--accent)] py-4 text-lg font-black tracking-wide text-[var(--accent-ink)] disabled:opacity-50"
+          >
+            {startMut.isPending ? "Dealing real candles…" : "Replay again · practice"}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Done — close the Bar Replay Trainer"
+            className={`${ghostBtn} mt-2.5 w-full py-3`}
+          >
+            Done
+          </button>
+        </>
+      ) : (
+        <>
+          {/* ===== Live replay: chart, practice stack, the call ===== */}
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <span className="mono rounded-full bg-[var(--gold)] px-3 py-1.5 text-[11px] font-black text-[var(--accent-ink)] uppercase">
+              Practice stack
+            </span>
+            {session.scored_eligible ? (
+              <span className="mono rounded-full bg-[var(--accent)] px-3 py-1.5 text-[11px] font-black text-[var(--accent-ink)] uppercase">
+                Scored · +{xp} XP on finish
+              </span>
+            ) : (
+              <span className="mono rounded-full bg-[var(--surface3)] px-3 py-1.5 text-[11px] font-bold text-[var(--dim)] uppercase">
+                Practice-only · no credit
+              </span>
+            )}
+            <span className="mono ml-auto text-[11px] font-bold text-[var(--dim)]">
+              Step {session.step} of {session.total_steps}
+            </span>
+          </div>
+
+          <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] p-3">
+            <ReplayChart
+              candles={session.candles}
+              historyCount={session.history_count}
+              calls={session.calls}
+            />
+            <p className="mono mt-1.5 text-[11px] leading-snug font-semibold text-[var(--dim)]">
+              BTC/USD hourly · date hidden · gold line = the cut · last
+              close ${fmtPrice(session.mark_price)}
+            </p>
+          </div>
+
+          <div className="mt-3 flex items-end justify-between gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)] p-3.5">
+            <div className="min-w-0">
+              <p className="mono text-[10px] font-bold tracking-wide text-[var(--dim)] uppercase">
+                Practice stack · marked at last close
+              </p>
+              <p className="font-display mt-1 text-2xl leading-none font-black">
+                {fmtPractice(session.equity)}
+                <span
+                  className="mono ml-2 align-middle text-[12px] font-bold"
+                  style={{
+                    color: equityDelta >= 0 ? "var(--accent)" : "var(--red)",
+                  }}
+                >
+                  {equityDelta >= 0 ? "+" : "−"}
+                  {fmtPractice(Math.abs(equityDelta))}
+                </span>
+              </p>
+              <p className="mono mt-1.5 text-[11px] font-semibold text-[var(--dim)]">
+                {inBtc
+                  ? `${session.btc_qty.toFixed(6)} BTC · ${fmtPractice(session.cash)} cash`
+                  : `${fmtPractice(session.cash)} practice cash · flat`}
+              </p>
+            </div>
+            <span
+              className="mono shrink-0 rounded-full px-2.5 py-1 text-[11px] font-black uppercase"
+              style={
+                inBtc
+                  ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                  : { background: "var(--surface3)", color: "var(--dim)" }
+              }
+            >
+              {inBtc ? "All-in BTC" : "Flat"}
+            </span>
+          </div>
+
+          {lastCall ? (
+            <p className="mono mt-2.5 text-[11px] leading-snug font-semibold text-[var(--dim)]">
+              Step {lastCall.step}: {lastCall.note} · marked{" "}
+              {fmtPractice(lastCall.equity)} at ${fmtPrice(lastCall.revealed_close)}
+            </p>
+          ) : (
+            <p className="mono mt-2.5 text-[11px] leading-snug font-semibold text-[var(--dim)]">
+              Read the 24 candles, make your call, then step. Calls execute
+              at the last close shown — no peeking, the future candles
+              aren't on your device.
+            </p>
+          )}
+
+          <p className={`${labelCls} mt-4`}>
+            Your call at ${fmtPrice(session.mark_price)}
+          </p>
+          <div className="flex gap-2.5">
+            {callBtn("buy", "Buy", inBtc ? "already all-in" : "all-in", {
+              borderColor: "var(--accent)",
+              background: "var(--accent)",
+              color: "var(--accent-ink)",
+            })}
+            {callBtn("hold", "Hold", inBtc ? "keep BTC" : "keep cash", {
+              borderColor: "var(--violet, #8b5cf6)",
+              background: "var(--surface3)",
+              color: "var(--text)",
+            })}
+            {callBtn("sell", "Sell", inBtc ? "all-out" : "already flat", {
+              borderColor: "var(--red)",
+              background: "var(--red)",
+              color: "#ffffff",
+            })}
+          </div>
+
+          <button
+            type="button"
+            disabled={stepMut.isPending}
+            onClick={() => stepMut.mutate(call)}
+            aria-label={`Next candle — execute your ${call} call at ${fmtPrice(session.mark_price)} dollars and reveal the next real hourly candle`}
+            className="font-display mt-3 w-full rounded-[var(--radius)] bg-[var(--accent)] py-4 text-lg font-black tracking-wide text-[var(--accent-ink)] disabled:opacity-50"
+          >
+            {stepMut.isPending
+              ? "Revealing…"
+              : session.step >= session.total_steps - 1
+                ? "Next candle · final"
+                : "Next candle →"}
+          </button>
+          <p className="mono mt-2 text-[11px] leading-relaxed font-semibold text-[var(--faint)]">
+            Practice coins only — your wallet, position, and ledger are
+            untouched. Closing the trainer abandons this run with no
+            credit and no loss.
+          </p>
+        </>
+      )}
+
+      {error ? (
+        <p role="status" className="mono mt-3 text-[13px] font-semibold text-[var(--red)]">
+          {error}
+        </p>
+      ) : null}
+    </BottomSheet>
+  );
+}
+
 function PatternHunterSheet({
   patternState,
   onClose,
@@ -11355,14 +26284,19 @@ function PatternHunterSheet({
 }: {
   patternState: PatternState;
   onClose: () => void;
-  onAnswered: () => void;
+  onAnswered: (
+    reward: number,
+    origin: { x: number; y: number } | null,
+  ) => void;
 }) {
+  const answerOriginRef = useRef<{ x: number; y: number } | null>(null);
   const rounds = patternState.rounds;
   const firstOpen = rounds.findIndex((r) => !r.answered);
   const [roundIdx, setRoundIdx] = useState(firstOpen === -1 ? 0 : firstOpen);
   const [showSummary, setShowSummary] = useState(firstOpen === -1);
   const [reveal, setReveal] = useState<PatternAnswer | null>(null);
   const [error, setError] = useState("");
+  const [libraryOpen, setLibraryOpen] = useState(false);
 
   const answerMut = useMutation({
     mutationFn: (choice: string) =>
@@ -11371,7 +26305,7 @@ function PatternHunterSheet({
       if (r.ok) {
         setError("");
         setReveal(r);
-        onAnswered();
+        onAnswered(r.reward, answerOriginRef.current);
       } else {
         setError(r.message);
       }
@@ -11628,7 +26562,10 @@ function PatternHunterSheet({
                     key={choice}
                     type="button"
                     disabled={answerMut.isPending}
-                    onClick={() => answerMut.mutate(choice)}
+                    onClick={(e) => {
+                      answerOriginRef.current = { x: e.clientX, y: e.clientY };
+                      answerMut.mutate(choice);
+                    }}
                     aria-label={`Answer round ${roundIdx + 1}: ${choice}`}
                     className="w-full rounded-2xl border border-[var(--border)] bg-[var(--surface2)] px-4 py-3.5 text-left font-display text-[15px] font-extrabold disabled:opacity-50"
                   >
@@ -11658,11 +26595,427 @@ function PatternHunterSheet({
         </>
       ) : null}
 
+      <button
+        type="button"
+        onClick={() => setLibraryOpen(true)}
+        aria-label="Open the Pattern Library — every pattern Pattern Radar detects, with a real example, its forward-4-hour record, and your Pattern Hunter hit rate"
+        className="mt-4 flex w-full items-center gap-3 rounded-2xl px-3.5 py-3 text-left"
+        style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+      >
+        <Icon name="candles" size={20} className="shrink-0 text-[var(--gold)]" />
+        <span className="min-w-0 flex-1">
+          <span className="font-display block text-[15px] leading-tight font-black">
+            Pattern Library
+          </span>
+          <span className="mono mt-0.5 block text-[11px] leading-snug text-[#c9bdf5]">
+            {showSummary
+              ? "See your hit rate on every Radar pattern, with real examples"
+              : "All 11 Radar patterns — real examples, forward-4h record, your hit rate"}
+          </span>
+        </span>
+        <span className="mono shrink-0 rounded-full bg-[var(--accent)] px-3 py-1.5 text-[11px] font-black text-[var(--accent-ink)]">
+          OPEN
+        </span>
+      </button>
+
       <p className="mt-4 text-xs leading-relaxed text-[var(--faint)]">
         Every snippet is a real stretch of BTC/USD hourly candles from
         Coinbase — the date under each chart is when it actually
         happened. One quiz per day; rewards pay into your wallet through
         the ledger, once per round.
+      </p>
+      {libraryOpen ? (
+        <PatternLibrarySheet onClose={() => setLibraryOpen(false)} />
+      ) : null}
+    </BottomSheet>
+  );
+}
+
+// ---------- Free Season Track sheet (Home row / Profile flair) ----------
+// The whole track in one sheet: progress ring + countdown, the exact
+// points table with the player's own counts, 10 tappable milestones
+// (tap = what earned it + claim), and past seasons with their final
+// standings snapshot. Free-only — the copy says so because there is
+// no premium tier to sell, ever. Claims go through
+// claimSeasonMilestone; locked taps surface the server's refusal.
+function SeasonSheet({
+  seasonState,
+  onClose,
+  onPaid,
+}: {
+  seasonState: SeasonState;
+  onClose: () => void;
+  onPaid: (
+    message: string,
+    gainOrigin?: { x: number; y: number } | null,
+  ) => void;
+}) {
+  const [error, setError] = useState("");
+  const [viewSeason, setViewSeason] = useState(seasonState.current.season);
+  const [openMilestone, setOpenMilestone] = useState<string | null>(null);
+  const claimOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const view: SeasonView =
+    viewSeason === seasonState.current.season
+      ? seasonState.current
+      : (seasonState.past.find((p) => p.season === viewSeason) ??
+        seasonState.current);
+  const nextMilestone = view.milestones.find((m) => m.state === "locked");
+  const claimableCount = view.milestones.filter(
+    (m) => m.state === "claimable",
+  ).length;
+  const ringR = 34;
+  const ringC = 2 * Math.PI * ringR;
+  const ringFrac = Math.min(1, view.points / 700);
+
+  const claimMut = useMutation({
+    mutationFn: (args: { season: number; milestoneId: string }) =>
+      api.claimSeasonMilestone(args),
+    onSuccess: (r, args) => {
+      if (r.ok) {
+        setError("");
+        const m = view.milestones.find((x) => x.id === args.milestoneId);
+        onPaid(r.message, m && m.coins > 0 ? claimOriginRef.current : null);
+      } else {
+        setError(r.message);
+      }
+    },
+    onError: (e) =>
+      setError(
+        e.message || "That didn't go through — check your connection and try again.",
+      ),
+  });
+
+  return (
+    <BottomSheet
+      label={`Season ${view.season} free track`}
+      title={`Season ${view.season} track`}
+      subtitle={`${fmtDate(`${view.start_day}T12:00:00`)} – ${fmtDate(`${view.end_day}T12:00:00`)} · 14 days, Detroit time · free for everyone`}
+      onClose={onClose}
+    >
+      {/* Past seasons stay viewable */}
+      {seasonState.past.length > 0 ? (
+        <div className="mt-4 flex flex-wrap gap-2">
+          {[seasonState.current, ...seasonState.past].map((s) => (
+            <button
+              key={s.season}
+              type="button"
+              onClick={() => {
+                setViewSeason(s.season);
+                setOpenMilestone(null);
+                setError("");
+              }}
+              aria-label={`View Season ${s.season}${s.is_current ? " (current)" : " (finished)"}`}
+              aria-pressed={view.season === s.season}
+              className="mono rounded-full px-3 py-1.5 text-[11px] font-bold"
+              style={
+                view.season === s.season
+                  ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                  : {
+                      background: "var(--surface3)",
+                      color: "var(--dim)",
+                      boxShadow: "inset 0 0 0 1px var(--border)",
+                    }
+              }
+            >
+              Season {s.season}
+              {s.is_current ? " · live" : ""}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {/* Progress ring + countdown */}
+      <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+        <div className="flex items-center gap-4">
+          <span className="relative grid h-[84px] w-[84px] shrink-0 place-items-center" aria-hidden>
+            <svg width="84" height="84" viewBox="0 0 84 84">
+              <circle cx="42" cy="42" r={ringR} fill="none" stroke="var(--surface3)" strokeWidth="8" />
+              <circle
+                cx="42"
+                cy="42"
+                r={ringR}
+                fill="none"
+                stroke="var(--accent)"
+                strokeWidth="8"
+                strokeLinecap="round"
+                strokeDasharray={ringC}
+                strokeDashoffset={ringC * (1 - ringFrac)}
+                transform="rotate(-90 42 42)"
+              />
+            </svg>
+            <span className="absolute inset-0 grid place-items-center text-center">
+              <span>
+                <span className="font-display block text-xl leading-none font-black">
+                  {view.points}
+                </span>
+                <span className="mono block text-[9px] font-bold tracking-wide text-[var(--dim)] uppercase">
+                  pts / 700
+                </span>
+              </span>
+            </span>
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="font-display text-lg leading-tight font-black">
+              {view.is_current
+                ? `Day ${view.day_number} of 14 · ${view.days_left} day${view.days_left === 1 ? "" : "s"} left`
+                : `Finished · ${view.points} Season Points`}
+            </p>
+            <p className="mt-1 text-[13px] leading-snug text-[var(--dim)]">
+              {view.is_current
+                ? `Ends ${fmtDate(`${view.end_day}T12:00:00`)} at midnight Detroit. Season ${view.season} started ${fmtDate(`${view.start_day}T12:00:00`)} — day 1 is the first Detroit day the track was live in your game, and only actions inside the window earn points.`
+                : `Ran ${fmtDate(`${view.start_day}T12:00:00`)} – ${fmtDate(`${view.end_day}T12:00:00`)}. Earned milestones below stay claimable.`}
+            </p>
+            {claimableCount > 0 ? (
+              <p className="mono mt-2 inline-flex items-center gap-1.5 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
+                <Coin size={12} />
+                {claimableCount} milestone{claimableCount === 1 ? "" : "s"} ready to claim
+              </p>
+            ) : nextMilestone ? (
+              <p className="mono mt-2 text-[11px] font-semibold text-[var(--dim)]">
+                Next: {nextMilestone.name} at {nextMilestone.threshold} pts —{" "}
+                {nextMilestone.points_to_go} to go
+              </p>
+            ) : (
+              <p className="mono mt-2 text-[11px] font-semibold text-[var(--accent)]">
+                Track complete — every milestone earned
+              </p>
+            )}
+          </div>
+        </div>
+        <div className="mt-3 h-2 overflow-hidden rounded-full bg-[var(--surface3)]" aria-hidden>
+          <div
+            className="bar-anim h-full rounded-full bg-[var(--accent)]"
+            style={{ width: `${Math.min(100, (view.points / 700) * 100)}%` }}
+          />
+        </div>
+        <p className="mono mt-3 flex items-start gap-1.5 text-[11px] leading-snug font-semibold text-[var(--dim)]">
+          <Icon name="shield" size={13} className="mt-px shrink-0" />
+          Free track only — there is no premium tier, points can't be bought,
+          and nothing pays out until you tap Claim.
+        </p>
+      </div>
+
+      {/* Exact points table + your counts */}
+      <p className="font-display mt-5 mb-2.5 text-[13px] font-extrabold tracking-[0.16em] uppercase">
+        How points are earned
+      </p>
+      <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface2)] px-3.5 py-1.5">
+        {view.breakdown.map((b) => (
+          <div
+            key={b.key}
+            className="flex items-center gap-3 border-b border-[var(--border)] py-2.5 last:border-b-0"
+          >
+            <span className="min-w-0 flex-1 text-[13px] leading-snug font-semibold">
+              {b.label}
+            </span>
+            <span className="mono shrink-0 text-[11px] font-bold text-[var(--dim)]">
+              +{b.per} each
+            </span>
+            <span className="mono w-[86px] shrink-0 text-right text-[11px] font-bold">
+              × {b.count} = {b.points} pts
+            </span>
+          </div>
+        ))}
+        <div className="flex items-center gap-3 py-2.5">
+          <span className="min-w-0 flex-1 text-[13px] font-extrabold">
+            Season {view.season} total
+          </span>
+          <span className="mono shrink-0 text-[12px] font-black text-[var(--accent)]">
+            {view.points} pts
+          </span>
+        </div>
+      </div>
+
+      {/* Milestones */}
+      <p className="font-display mt-5 mb-2.5 text-[13px] font-extrabold tracking-[0.16em] uppercase">
+        Milestones
+      </p>
+      {error ? (
+        <p
+          role="status"
+          className="mono mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] px-3 py-2.5 text-[13px]"
+        >
+          {error}
+        </p>
+      ) : null}
+      <div className="flex flex-col gap-2.5">
+        {view.milestones.map((m) => {
+          const open = openMilestone === m.id;
+          return (
+            <div
+              key={m.id}
+              className="rounded-2xl border border-[var(--border)] bg-[var(--surface2)] p-3.5"
+            >
+              <div className="flex items-start gap-3">
+                <button
+                  type="button"
+                  onClick={() => setOpenMilestone(open ? null : m.id)}
+                  aria-expanded={open}
+                  aria-label={`${m.name} milestone — ${m.threshold} Season Points, ${m.flair_label ? `${m.flair_label} flair` : `${m.coins} coins`}, ${m.state === "claimed" ? "claimed" : m.state === "claimable" ? "ready to claim" : `locked, ${m.points_to_go} points to go`}. ${open ? "Hide" : "Show"} details.`}
+                  className="flex min-w-0 flex-1 items-start gap-3 text-left"
+                >
+                  <span
+                    className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl"
+                    style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                    aria-hidden
+                  >
+                    <Icon
+                      name={m.state === "claimed" ? "check" : m.flair_label ? "medal" : m.state === "locked" ? "lock" : "trophy"}
+                      size={19}
+                      className={
+                        m.state === "claimed"
+                          ? "text-[var(--accent)]"
+                          : m.state === "locked"
+                            ? "text-[var(--faint)]"
+                            : "text-[var(--gold)]"
+                      }
+                    />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-display block text-sm leading-tight font-bold break-words">
+                      {m.name} · {m.threshold} pts
+                    </span>
+                    <span className="mono mt-0.5 block text-[11px] font-semibold text-[var(--dim)]">
+                      {m.flair_label
+                        ? `${m.flair_label} flair · Profile + title history`
+                        : `${m.coins} coins · house-paid`}
+                      {m.state === "locked" ? ` · ${m.points_to_go} pts to go` : ""}
+                    </span>
+                  </span>
+                  <Icon
+                    name="chevron"
+                    size={16}
+                    className="mt-1 shrink-0 text-[var(--faint)]"
+                  />
+                </button>
+                {m.state === "claimed" ? (
+                  <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent)]">
+                    <Icon name="check" size={12} strokeWidth={2.6} />
+                    Claimed
+                  </span>
+                ) : m.state === "claimable" ? (
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-full bg-[var(--accent)] px-3.5 py-1.5 font-display text-xs font-black text-[var(--accent-ink)] disabled:opacity-40"
+                    disabled={claimMut.isPending}
+                    aria-label={`Claim ${m.name} milestone${m.flair_label ? ` — ${m.flair_label} flair` : ` — ${m.coins} coins`}`}
+                    onClick={(e) => {
+                      claimOriginRef.current = { x: e.clientX, y: e.clientY };
+                      claimMut.mutate({ season: view.season, milestoneId: m.id });
+                    }}
+                  >
+                    {claimMut.isPending &&
+                    claimMut.variables?.milestoneId === m.id
+                      ? "Claiming…"
+                      : "Claim"}
+                  </button>
+                ) : null}
+              </div>
+              {open ? (
+                <div className="mt-3 border-t border-[var(--border)] pt-3">
+                  <p className="text-[13px] leading-relaxed text-[var(--dim)]">
+                    {m.state === "claimed"
+                      ? `Claimed${m.claimed_at ? ` ${fmtDate(m.claimed_at)}` : ""} — paid once${m.flair_label ? ", flair is on your Profile and in title history" : ", through your coin ledger"}. It never pays again.`
+                      : m.state === "claimable"
+                        ? `Earned: your ${view.points} Season Points pass the ${m.threshold}-point mark. Tap Claim and ${m.flair_label ? `the ${m.flair_label} flair lands on your Profile and in title history` : `${m.coins} coins land in your wallet through the ledger`} — once, by your tap only.`
+                        : `Locked: needs ${m.threshold} Season Points, you have ${view.points} — ${m.points_to_go} to go. Points come only from the table above, inside Season ${view.season}'s window.`}
+                  </p>
+                  {view.events.length > 0 ? (
+                    <>
+                      <p className="mono mt-3 text-[11px] font-bold tracking-wide text-[var(--dim)] uppercase">
+                        What earned your points
+                      </p>
+                      <div className="mt-1.5 flex flex-col">
+                        {view.events.slice(0, 8).map((ev, i) => (
+                          <div
+                            key={`${ev.day_key}-${i}`}
+                            className="flex items-center gap-2 py-1.5"
+                          >
+                            <span className="min-w-0 flex-1 text-[12px] leading-snug font-semibold break-words">
+                              {ev.label}
+                              <span className="mono ml-1.5 text-[10px] font-semibold text-[var(--faint)]">
+                                {fmtDate(`${ev.day_key}T12:00:00`)}
+                              </span>
+                            </span>
+                            <span className="mono shrink-0 text-[11px] font-bold text-[var(--accent)]">
+                              +{ev.points}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                      {view.events.length > 8 ? (
+                        <p className="mono mt-1 text-[10px] font-semibold text-[var(--faint)]">
+                          Latest 8 shown — the table above counts every point.
+                        </p>
+                      ) : null}
+                    </>
+                  ) : (
+                    <p className="mono mt-2 text-[11px] font-semibold text-[var(--dim)]">
+                      No points yet this season — finish a duel, claim a quest,
+                      answer Pattern Hunter, settle a Daily Pick, or sell BTC.
+                    </p>
+                  )}
+                  {m.state === "locked" ? (
+                    <button
+                      type="button"
+                      className={`${ghostBtn} mt-3 w-full`}
+                      disabled={claimMut.isPending}
+                      aria-label={`Try to claim locked ${m.name} milestone`}
+                      onClick={(e) => {
+                        claimOriginRef.current = { x: e.clientX, y: e.clientY };
+                        claimMut.mutate({ season: view.season, milestoneId: m.id });
+                      }}
+                    >
+                      Claim
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Final standings snapshot (finished seasons) */}
+      {view.final ? (
+        <>
+          <p className="font-display mt-5 mb-2.5 text-[13px] font-extrabold tracking-[0.16em] uppercase">
+            Final standings
+          </p>
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface2)] px-3.5 py-1.5">
+            <p className="mono py-2.5 text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+              Season {view.season} closed at {view.final.points} Season Points ·{" "}
+              {view.final.milestones_claimed} of 10 milestones claimed ·{" "}
+              {view.final.coins_claimed} coins claimed. League stacks at the
+              close:
+            </p>
+            {view.final.standings.map((s, i) => (
+              <div
+                key={`${s.name}-${i}`}
+                className="flex items-center gap-3 border-t border-[var(--border)] py-2.5"
+              >
+                <span className="mono w-6 shrink-0 text-[11px] font-bold text-[var(--faint)]">
+                  {i + 1}
+                </span>
+                <span
+                  className={`min-w-0 flex-1 text-[13px] font-semibold break-words ${s.is_you ? "text-[var(--accent)]" : ""}`}
+                >
+                  {s.name}
+                  {s.is_you ? " (you)" : ""}
+                </span>
+                <span className="mono flex shrink-0 items-center gap-1 text-[11px] font-bold">
+                  <Coin size={12} />
+                  {s.stack.toLocaleString()}
+                </span>
+              </div>
+            ))}
+          </div>
+        </>
+      ) : null}
+
+      <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
+        When Season {view.season} ends, its final points and standings stay
+        here and the next 14-day season starts clean. Earned, never bought.
       </p>
     </BottomSheet>
   );
@@ -11672,14 +27025,20 @@ function QuestSheet({
   questState,
   balance,
   onClose,
+  onOpenStreakCalendar,
   onPaid,
 }: {
   questState: QuestState;
   balance: number;
   onClose: () => void;
-  onPaid: (message: string) => void;
+  onOpenStreakCalendar: () => void;
+  onPaid: (
+    message: string,
+    gainOrigin?: { x: number; y: number } | null,
+  ) => void;
 }) {
   const [error, setError] = useState("");
+  const claimOriginRef = useRef<{ x: number; y: number } | null>(null);
   const streak = questState.streak;
   const buybackCost = streak.buyback_cost ?? 0;
 
@@ -11688,7 +27047,8 @@ function QuestSheet({
     onSuccess: (r) => {
       if (r.ok) {
         setError("");
-        onPaid(r.message);
+        // Reward coins just landed — fly them from the Claim tap.
+        onPaid(r.message, claimOriginRef.current);
       } else {
         setError(r.message);
       }
@@ -11751,6 +27111,16 @@ function QuestSheet({
             ? "This week's streak freeze has been used — a missed day now costs coins to save."
             : "Weekly streak freeze ready — one missed day a week is forgiven free."}
         </p>
+        <button
+          type="button"
+          onClick={onOpenStreakCalendar}
+          aria-label="Open streak calendar"
+          className="mono mt-3 flex items-center gap-1.5 rounded-full bg-[var(--surface3)] px-3 py-1.5 text-[11px] font-bold text-[var(--text)]"
+        >
+          <Icon name="flame" size={12} className="text-[var(--gold)]" />
+          Streak calendar
+          <Icon name="chevron" size={12} className="text-[var(--faint)]" />
+        </button>
       </div>
 
       {/* Streak at risk — buy the freeze back or lose the streak */}
@@ -11788,7 +27158,7 @@ function QuestSheet({
       {/* Milestone celebration */}
       {streak.milestone != null ? (
         <div className="gold-wash mt-3 flex items-center gap-3 rounded-[var(--radius)] p-4">
-          <Icon name="trophy" size={28} className="shrink-0 text-[var(--gold)]" />
+          <Trophy3D size={34} />
           <div className="min-w-0">
             <p className="font-display leading-tight font-black">
               {streak.milestone}-day streak milestone
@@ -11823,7 +27193,7 @@ function QuestSheet({
                   </p>
                 </div>
                 <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--gold)]">
-                  <Icon name="coin" size={12} />
+                  <Coin size={12} />
                   {q.reward}
                 </span>
                 {q.claimed ? (
@@ -11836,7 +27206,10 @@ function QuestSheet({
                     type="button"
                     className="shrink-0 rounded-full bg-[var(--accent)] px-3.5 py-1.5 font-display text-xs font-black text-[var(--accent-ink)] disabled:opacity-40"
                     disabled={claimMut.isPending}
-                    onClick={() => claimMut.mutate(q.key)}
+                    onClick={(e) => {
+                      claimOriginRef.current = { x: e.clientX, y: e.clientY };
+                      claimMut.mutate(q.key);
+                    }}
                   >
                     {claimMut.isPending && claimMut.variables === q.key
                       ? "Claiming…"
@@ -11873,6 +27246,455 @@ function QuestSheet({
   );
 }
 
+// ---------- streak calendar sheet (Home — streak flame) ----------
+// The Duolingo-style calendar behind the flame: the current Detroit
+// month as glowing played / frozen / missed / today / future cells,
+// current vs best streak side by side, and a 12-week activity heat
+// strip. Every cell, count, and detail line comes from the server's
+// read-only derivation over the real record (getStreakCalendar) —
+// the lit current-run days are the same counted set the flame
+// number walks, so the calendar and the flame always agree.
+// Opening or tapping this sheet calls no mutation: no coins move
+// and no freeze is consumed. The Daily quests button is the way
+// back to quest claims and the freeze buyback.
+
+function fmtDayKey(dayKey: string): string {
+  return new Date(`${dayKey}T12:00:00Z`).toLocaleDateString("en-US", {
+    timeZone: "UTC",
+    month: "short",
+    day: "numeric",
+  });
+}
+
+function fmtDayKeyLong(dayKey: string): string {
+  return new Date(`${dayKey}T12:00:00Z`).toLocaleDateString("en-US", {
+    timeZone: "UTC",
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+  });
+}
+
+const STREAK_STATUS_LABEL: Record<StreakDay["status"], string> = {
+  played: "Played",
+  frozen: "Frozen — saved by a freeze",
+  missed: "Missed",
+  today: "Today — not played yet",
+  future: "Still to come",
+  before: "Before your record",
+};
+
+function streakCellStyle(day: StreakDay, selected: boolean): CSSProperties {
+  const base: CSSProperties = {};
+  if (day.status === "played" && day.in_current_streak) {
+    base.background = "var(--accent)";
+    base.color = "var(--accent-ink)";
+    base.boxShadow = "0 0 14px rgba(198,241,53,0.45)";
+  } else if (day.status === "played") {
+    base.background = "rgba(198,241,53,0.16)";
+    base.color = "var(--accent)";
+    base.boxShadow = "inset 0 0 0 1px rgba(198,241,53,0.35)";
+  } else if (day.status === "frozen") {
+    base.background = "rgba(56,189,248,0.22)";
+    base.color = "#7dd3fc";
+    base.boxShadow =
+      "inset 0 0 0 1px rgba(56,189,248,0.65), 0 0 12px rgba(56,189,248,0.35)";
+  } else if (day.status === "today") {
+    base.background = "var(--surface2)";
+    base.color = "var(--gold)";
+    base.boxShadow = "inset 0 0 0 2px var(--gold)";
+  } else if (day.status === "missed") {
+    base.background = "var(--surface2)";
+    base.color = "var(--faint)";
+    base.boxShadow = "inset 0 0 0 1px var(--border)";
+  } else if (day.status === "before") {
+    base.background = "transparent";
+    base.color = "var(--faint)";
+    base.opacity = 0.55;
+    base.boxShadow = "inset 0 0 0 1px var(--border)";
+  } else {
+    // future
+    base.background = "transparent";
+    base.color = "var(--faint)";
+    base.opacity = 0.35;
+  }
+  if (day.is_today && (day.status === "played" || day.status === "frozen")) {
+    base.boxShadow = `${base.boxShadow ?? ""}, inset 0 0 0 2px var(--gold)`;
+  }
+  if (selected) {
+    base.outline = "2px solid #ffffff";
+    base.outlineOffset = "2px";
+  }
+  return base;
+}
+
+const HEAT_FILLS = [
+  "var(--surface2)",
+  "rgba(198,241,53,0.25)",
+  "rgba(198,241,53,0.45)",
+  "rgba(198,241,53,0.7)",
+  "var(--accent)",
+];
+
+function StreakCalendarSheet({
+  onClose,
+  onOpenQuests,
+}: {
+  onClose: () => void;
+  onOpenQuests: () => void;
+}) {
+  const calQ = useQuery({
+    queryKey: ["streakCalendar"],
+    queryFn: () => api.getStreakCalendar({}),
+    staleTime: 0,
+    retry: 2,
+  });
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const data = calQ.data;
+  const monthDays = data?.days.filter((d) => d.in_month) ?? [];
+  const heatDays = data?.days.filter((d) => d.in_heat) ?? [];
+  const selected =
+    data?.days.find((d) => d.day_key === selectedKey) ??
+    data?.days.find((d) => d.is_today) ??
+    null;
+  const firstWeekday = monthDays[0]?.weekday_mon ?? 0;
+
+  const dayAria = (day: StreakDay) =>
+    `${fmtDayKeyLong(day.day_key)} — ${STREAK_STATUS_LABEL[day.status]}${
+      day.is_today && day.status !== "today" ? ", today" : ""
+    }${
+      day.in_current_streak ? ", counted in your current streak" : ""
+    }. ${day.detail}`;
+
+  return (
+    <BottomSheet
+      label="Streak calendar"
+      title="Streak calendar"
+      subtitle={
+        data ? `${data.month_label} · Detroit time` : "Detroit time"
+      }
+      onClose={onClose}
+    >
+      {calQ.isPending ? (
+        <p className="mono mt-6 text-center text-sm font-semibold text-[var(--dim)]">
+          Loading your streak record…
+        </p>
+      ) : calQ.isError || !data ? (
+        <div className="mt-6 text-center">
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            Your streak record didn't load — nothing was changed. Try
+            again in a moment.
+          </p>
+          <button
+            type="button"
+            className={`${primaryBtn} mt-4`}
+            onClick={() => calQ.refetch()}
+          >
+            Try again
+          </button>
+        </div>
+      ) : (
+        <>
+          {/* Current vs best, side by side */}
+          <div className="purple-card mt-4 grid grid-cols-2 rounded-[var(--radius)] p-4">
+            <div className="pr-3">
+              <p className="mono flex items-center gap-1.5 text-[11px] font-bold tracking-[0.14em] text-[var(--dim)] uppercase">
+                <Icon
+                  name="flame"
+                  size={14}
+                  className={
+                    data.at_risk
+                      ? "text-[var(--red)]"
+                      : data.current_streak > 0
+                        ? "text-[var(--gold)]"
+                        : "text-[var(--faint)]"
+                  }
+                />
+                Current streak
+              </p>
+              <p className="font-display mt-1 text-4xl leading-none font-black">
+                {data.current_streak}
+                <span className="mono ml-1.5 text-xs font-bold text-[var(--dim)]">
+                  {data.current_streak === 1 ? "day" : "days"}
+                </span>
+              </p>
+              <p className="mt-1.5 text-xs leading-snug text-[var(--dim)]">
+                {data.at_risk
+                  ? "At risk — a missed day needs saving"
+                  : data.played_today
+                    ? "Played today — the streak is safe"
+                    : data.current_streak > 0
+                      ? "Play today to keep it alive"
+                      : "Trade or enter a duel to start it"}
+              </p>
+            </div>
+            <div
+              className="pl-4"
+              style={{ borderLeft: "1px solid rgba(255,255,255,0.12)" }}
+            >
+              <p className="mono flex items-center gap-1.5 text-[11px] font-bold tracking-[0.14em] text-[var(--dim)] uppercase">
+                <Icon name="trophy" size={14} className="text-[var(--gold)]" />
+                Best streak
+              </p>
+              <p className="font-display mt-1 text-4xl leading-none font-black">
+                {data.best_streak}
+                <span className="mono ml-1.5 text-xs font-bold text-[var(--dim)]">
+                  {data.best_streak === 1 ? "day" : "days"}
+                </span>
+              </p>
+              <p className="mt-1.5 text-xs leading-snug text-[var(--dim)]">
+                {data.best_is_current
+                  ? "This run is your best yet"
+                  : data.best_end
+                    ? `Best run ended ${fmtDayKey(data.best_end)}`
+                    : "No counted days yet"}
+              </p>
+            </div>
+          </div>
+          <p className="mono mt-2.5 text-[11px] leading-snug font-semibold text-[var(--dim)]">
+            {data.counted_current} counted{" "}
+            {data.counted_current === 1 ? "day" : "days"} in this run — the
+            same number as your flame.
+          </p>
+
+          {data.at_risk ? (
+            <div
+              className="mt-3 rounded-[var(--radius)] border bg-[var(--surface)] p-4"
+              style={{ borderColor: "rgba(255,82,82,0.55)" }}
+            >
+              <p className="font-display font-extrabold text-[var(--red)]">
+                Your streak is on the line
+              </p>
+              <p className="mt-1 text-sm leading-snug text-[var(--dim)]">
+                {data.at_risk_gap_day
+                  ? `${fmtDayKey(data.at_risk_gap_day)} was missed and this week's free freeze is already used. `
+                  : "A day was missed and this week's free freeze is already used. "}
+                Buy the freeze back in Daily quests to keep the{" "}
+                {data.current_streak}-day streak — otherwise it resets.
+              </p>
+            </div>
+          ) : null}
+
+          {/* This month */}
+          <div className="mt-5 flex items-center gap-2">
+            <p className="font-display text-[13px] font-extrabold tracking-[0.16em] uppercase">
+              This month
+            </p>
+            <span className="mono ml-auto flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-[10px] font-bold text-[var(--dim)]">
+              <Icon name="shield" size={11} className="text-[#7dd3fc]" />
+              {data.freeze_used_this_week
+                ? "Freeze used this week"
+                : "Weekly freeze ready"}
+            </span>
+          </div>
+          <div
+            className="mono mt-2.5 grid grid-cols-7 gap-1.5 text-center text-[10px] font-bold text-[var(--faint)]"
+            aria-hidden
+          >
+            {["M", "T", "W", "T", "F", "S", "S"].map((d, i) => (
+              <span key={i}>{d}</span>
+            ))}
+          </div>
+          <div className="mt-1.5 grid grid-cols-7 gap-1.5">
+            {Array.from({ length: firstWeekday }, (_, i) => (
+              <span key={`blank-${i}`} aria-hidden />
+            ))}
+            {monthDays.map((day) => {
+              const isSelected = selected?.day_key === day.day_key;
+              return (
+                <button
+                  key={day.day_key}
+                  type="button"
+                  disabled={day.status === "future"}
+                  aria-label={dayAria(day)}
+                  aria-pressed={isSelected}
+                  onClick={() => setSelectedKey(day.day_key)}
+                  className="font-display relative grid aspect-square place-items-center rounded-xl text-sm font-extrabold"
+                  style={streakCellStyle(day, isSelected)}
+                >
+                  {day.day_of_month}
+                  {day.status === "frozen" ? (
+                    <Icon
+                      name="shield"
+                      size={10}
+                      strokeWidth={2.4}
+                      className="absolute right-0.5 bottom-0.5"
+                    />
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+          <div className="mono mt-2.5 flex flex-wrap gap-x-3 gap-y-1 text-[10px] font-semibold text-[var(--dim)]">
+            <span className="flex items-center gap-1">
+              <span
+                className="h-2.5 w-2.5 rounded-[3px]"
+                style={{ background: "var(--accent)" }}
+                aria-hidden
+              />
+              Played
+            </span>
+            <span className="flex items-center gap-1">
+              <span
+                className="h-2.5 w-2.5 rounded-[3px]"
+                style={{ background: "rgba(56,189,248,0.55)" }}
+                aria-hidden
+              />
+              Frozen
+            </span>
+            <span className="flex items-center gap-1">
+              <span
+                className="h-2.5 w-2.5 rounded-[3px] bg-[var(--surface3)]"
+                aria-hidden
+              />
+              Missed
+            </span>
+            <span className="flex items-center gap-1">
+              <span
+                className="h-2.5 w-2.5 rounded-[3px]"
+                style={{ boxShadow: "inset 0 0 0 2px var(--gold)" }}
+                aria-hidden
+              />
+              Today
+            </span>
+            <span className="flex items-center gap-1">
+              <span
+                className="h-2.5 w-2.5 rounded-[3px] opacity-40"
+                style={{ boxShadow: "inset 0 0 0 1px var(--faint)" }}
+                aria-hidden
+              />
+              Still to come
+            </span>
+          </div>
+
+          {/* Selected day — what actually happened, one line */}
+          {selected ? (
+            <div
+              className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] p-3.5"
+              aria-live="polite"
+            >
+              <p className="text-sm leading-snug">
+                <span className="font-display font-extrabold">
+                  {fmtDayKey(selected.day_key)}
+                  {selected.is_today ? " · Today" : ""} —{" "}
+                </span>
+                <span className="text-[var(--dim)]">{selected.detail}</span>
+              </p>
+              <p className="mono mt-1.5 text-[10px] font-bold tracking-[0.12em] text-[var(--faint)] uppercase">
+                {STREAK_STATUS_LABEL[selected.status]}
+                {selected.in_current_streak
+                  ? " · counted in this run"
+                  : ""}
+              </p>
+            </div>
+          ) : null}
+          <p className="mono mt-2 text-[11px] font-semibold text-[var(--faint)]">
+            Tap any day to see what happened.
+          </p>
+
+          {/* 12-week activity heat strip */}
+          <div className="mt-5 flex items-baseline gap-2">
+            <p className="font-display text-[13px] font-extrabold tracking-[0.16em] uppercase">
+              Last 12 weeks
+            </p>
+            <span className="mono ml-auto text-[10px] font-semibold text-[var(--faint)]">
+              activity per day
+            </span>
+          </div>
+          <div
+            className="mt-2.5 grid"
+            style={{
+              gridTemplateColumns: "repeat(12, minmax(0, 1fr))",
+              gridTemplateRows: "repeat(7, minmax(0, 1fr))",
+              gridAutoFlow: "column",
+              gap: 3,
+            }}
+          >
+            {heatDays.map((day) => {
+              const isSelected = selected?.day_key === day.day_key;
+              return (
+                <button
+                  key={day.day_key}
+                  type="button"
+                  disabled={day.status === "future"}
+                  aria-label={dayAria(day)}
+                  aria-pressed={isSelected}
+                  onClick={() => setSelectedKey(day.day_key)}
+                  className="aspect-square w-full rounded-[4px]"
+                  style={{
+                    background:
+                      day.status === "before"
+                        ? "transparent"
+                        : (HEAT_FILLS[day.activity_level] ??
+                          "var(--surface2)"),
+                    boxShadow:
+                      day.status === "frozen"
+                        ? "inset 0 0 0 1.5px rgba(56,189,248,0.8)"
+                        : day.status === "before"
+                          ? "inset 0 0 0 1px var(--border)"
+                          : day.activity_level === 4
+                            ? "0 0 8px rgba(198,241,53,0.4)"
+                            : undefined,
+                    opacity: day.status === "future" ? 0.35 : 1,
+                    outline: isSelected
+                      ? "1.5px solid #ffffff"
+                      : undefined,
+                    outlineOffset: isSelected ? "1px" : undefined,
+                  }}
+                />
+              );
+            })}
+          </div>
+          <div className="mono mt-2 flex items-center gap-1.5 text-[10px] font-semibold text-[var(--faint)]">
+            <span>Less</span>
+            {HEAT_FILLS.map((fill, i) => (
+              <span
+                key={i}
+                className="h-2.5 w-2.5 rounded-[3px]"
+                style={{ background: fill }}
+                aria-hidden
+              />
+            ))}
+            <span>More</span>
+            <span className="ml-auto">
+              {fmtDayKey(data.heat_start)} – {fmtDayKey(data.today)}
+            </span>
+          </div>
+
+          <p className="mt-4 text-xs leading-relaxed text-[var(--faint)]">
+            How it counts: a day counts when you make a BTC trade or enter
+            a duel that day, Detroit time. One missed day a week can be
+            saved by a freeze — frozen days count too and show in blue.
+            Quests, Pattern Hunter, and the Daily Pick fill in a day's
+            detail and heat, but they don't count toward the streak on
+            their own. Solid lime is this run; softer lime is an earlier
+            played day.
+          </p>
+          <button
+            type="button"
+            onClick={onOpenQuests}
+            aria-label={
+              data.at_risk
+                ? "Save the streak in Daily quests — freeze buyback"
+                : "Open Daily quests and freeze"
+            }
+            className={
+              data.at_risk
+                ? `${primaryBtn} mt-4 flex w-full items-center justify-center gap-2`
+                : "font-display mt-4 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--surface3)] px-5 py-3 text-sm font-black text-[var(--text)]"
+            }
+          >
+            <Icon name="target" size={16} />
+            {data.at_risk
+              ? "Save the streak in Daily quests"
+              : "Daily quests & freeze"}
+          </button>
+        </>
+      )}
+    </BottomSheet>
+  );
+}
+
 // ---------- avatar picker (bottom sheet, opened from the Profile
 // player card) ----------
 // Pick an illustrated avatar + ring color, preview it live in the
@@ -11897,20 +27719,21 @@ function AvatarPickerSheet({
     RING_COLORS.find((r) => r.id === currentRingId)?.id ?? "lime",
   );
   const [error, setError] = useState("");
-  const [dragY, setDragY] = useState<number | null>(null);
-  const dragStart = useRef<number | null>(null);
 
   // Same shared lock as every other sheet: page frozen behind,
   // gestures scroll this sheet's own data-sheet-scroll area only.
   useSheetScrollLock();
+  const exit = useSheetExit(onClose);
+  const sheetDrag = useSheetDrag(exit.requestClose);
+  useSheetFocus(sheetDrag.panelRef);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") exit.requestClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [exit.requestClose]);
 
   const saveMut = useMutation({
     mutationFn: (args: { avatarId: AvatarId; ringColor: RingColorId }) =>
@@ -11926,52 +27749,30 @@ function AvatarPickerSheet({
       setError(e.message || "Avatar didn't save — check your connection and try again."),
   });
 
-  const onDragStart = (e: ReactPointerEvent) => {
-    dragStart.current = e.clientY;
-    setDragY(0);
-    (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-  };
-  const onDragMove = (e: ReactPointerEvent) => {
-    if (dragStart.current == null) return;
-    setDragY(Math.max(0, e.clientY - dragStart.current));
-  };
-  const onDragEnd = () => {
-    if (dragStart.current == null) return;
-    const dy = dragY ?? 0;
-    dragStart.current = null;
-    setDragY(null);
-    if (dy > 90) onClose();
-  };
+  const dragging = sheetDrag.dragging;
 
-  const dragging = dragY != null;
-
-  return (
+  return createPortal(
     <div className="fixed inset-0 z-50" role="dialog" aria-modal="true" aria-label="Choose your avatar">
       <button
         type="button"
         aria-label="Dismiss avatar picker"
-        className="backdrop-in absolute inset-0 h-full w-full cursor-default bg-black/70"
-        onClick={onClose}
+        className={sheetBackdropCls(exit.closing)}
+        onClick={() => exit.requestClose()}
       />
       <div className="pointer-events-none relative mx-auto flex h-full w-full max-w-[430px] flex-col justify-end">
         <div
+          ref={sheetDrag.panelRef}
           data-sheet-scroll
-          className={`sheet-scroll pointer-events-auto max-h-[88vh] touch-pan-y overflow-y-auto overscroll-contain rounded-t-[24px] border-t border-r border-l border-[var(--border-strong)] bg-[var(--surface)] px-5 pt-2 pb-8 ${dragging ? "" : "sheet-in"}`}
-          style={
-            dragging
-              ? { transform: `translateY(${dragY}px)`, animation: "none" }
-              : undefined
-          }
+          tabIndex={-1}
+          className={sheetPanelCls(exit.closing, dragging)}
+          style={sheetPanelStyle(exit.closing, exit.exitFrom, dragging)}
         >
-          {/* Drag handle — swipe down here (or tap the backdrop) to dismiss */}
+          {/* Drag handle — the sheet follows the finger from here */}
           <div
             className="cursor-grab touch-none px-2 pt-1.5 pb-2 active:cursor-grabbing"
-            onPointerDown={onDragStart}
-            onPointerMove={onDragMove}
-            onPointerUp={onDragEnd}
-            onPointerCancel={onDragEnd}
+            {...sheetDrag.dragHandlers}
           >
-            <span className="mx-auto block h-1.5 w-11 rounded-full bg-[var(--border-strong)]" aria-hidden />
+            <span className={sheetGrabberCls} aria-hidden />
           </div>
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -11982,7 +27783,7 @@ function AvatarPickerSheet({
             </div>
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => exit.requestClose()}
               aria-label="Close avatar picker"
               className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface2)] text-[var(--dim)]"
               style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
@@ -12079,13 +27880,14 @@ function AvatarPickerSheet({
           <button
             type="button"
             className="mt-2 w-full py-2 text-center text-sm font-bold text-[var(--dim)]"
-            onClick={onClose}
+            onClick={() => exit.requestClose()}
           >
             Cancel
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -12121,6 +27923,36 @@ const SHOP_ITEMS: ShopItem[] = [
   { id: "plate-glow", kind: "nameplate", name: "Lime Glow nameplate", blurb: "Your name in glowing lime on the standings rows.", price: 75, equip: "glow" },
 ];
 
+// Collection sets: the shop + level-grant cosmetics grouped into
+// three named sets — one ring, one frame, one nameplate that belong
+// together. Ids, membership, and bonuses mirror the server
+// (server/src/actions.ts COSMETIC_SETS) — the server pays from its
+// own list, so the bonus shown here is the bonus that lands. Every
+// piece is buyable below and granted free on the Trader Level
+// ladder; the Ember ring stands alone as the shop's coin-only top
+// ring, in no set. Completing a set makes its bonus claimable once
+// (the player's own tap — nothing auto-pays); set state touches no
+// duel, trade, or stat.
+interface CosmeticSet {
+  id: string;
+  name: string;
+  bonus: number;
+  accent: string;
+  itemIds: string[];
+}
+
+const COSMETIC_SETS: CosmeticSet[] = [
+  { id: "lime-surge", name: "Lime Surge", bonus: 25, accent: "#c6f135", itemIds: ["ring-teal", "frame-lime", "plate-glow"] },
+  { id: "violet-aura", name: "Violet Aura", bonus: 30, accent: "#c4b5fd", itemIds: ["ring-frost", "frame-violet", "plate-violet"] },
+  { id: "champion-gold", name: "Champion Gold", bonus: 50, accent: "#ffc93c", itemIds: ["ring-crimson", "frame-gold", "plate-gold"] },
+];
+
+const SET_KIND_LABEL: Record<CosmeticKind, string> = {
+  ring: "Ring",
+  frame: "Card frame",
+  nameplate: "Nameplate",
+};
+
 // Player-card frame → the card's edge treatment. "default" is the
 // teal glow the card has always worn; bought frames swap it.
 function cardFrameClass(frame: string | undefined): string {
@@ -12136,13 +27968,29 @@ function cardFrameClass(frame: string | undefined): string {
   }
 }
 
+// The Profile player card is that screen's one hero glow, in the
+// equipped frame's hue. Shop preview tiles keep the flat edge
+// (cardFrameClass) so the sheet doesn't glow ten times over.
+function cardFrameHeroClass(frame: string | undefined): string {
+  switch (frame) {
+    case "lime":
+      return "hero-glow-lime";
+    case "violet":
+      return "hero-glow-violet";
+    case "gold":
+      return "hero-glow-gold";
+    default:
+      return "hero-glow-teal";
+  }
+}
+
 // Standings nameplate → the style on your name in the rows.
 function nameplateStyle(style: string | undefined): CSSProperties | undefined {
   switch (style) {
     case "gold":
       return { color: "var(--gold)" };
     case "violet":
-      return { color: "#b7a6ff" };
+      return { color: "#c4b5fd" };
     case "glow":
       return { color: "var(--accent)", textShadow: "0 0 10px rgba(198,241,53,0.55)" };
     default:
@@ -12159,6 +28007,7 @@ function CosmeticsSheet({
   owned,
   levelGranted,
   levelUnlocks,
+  claimedSets,
   balance,
   onClose,
   onChanged,
@@ -12169,6 +28018,9 @@ function CosmeticsSheet({
   frame: string;
   nameplate: string;
   owned: string[];
+  // Collection sets whose one-time bonus is already paid — shown
+  // claimed, never offered again (server: cosmetic_set_claims).
+  claimedSets: string[];
   // Items that arrived as Trader Level unlocks (owned at price 0)
   // and the ladder rung each shop item unlocks at — so an earned
   // item reads as a level reward here, never as a purchase, and an
@@ -12180,8 +28032,12 @@ function CosmeticsSheet({
   onChanged: (message: string) => void;
 }) {
   const [error, setError] = useState("");
+  // The set whose bonus just landed in this sheet session — its card
+  // carries the completion moment until the sheet closes.
+  const [celebratedSet, setCelebratedSet] = useState<string | null>(null);
   const ownedSet = new Set(owned);
   const levelGrantedSet = new Set(levelGranted);
+  const claimedSetIds = new Set(claimedSets);
 
   const buyMut = useMutation({
     mutationFn: (itemId: string) => api.buyCosmetic({ itemId }),
@@ -12209,7 +28065,21 @@ function CosmeticsSheet({
     onError: (e) =>
       setError(e.message || "That didn't equip — check your connection and try again."),
   });
-  const busy = buyMut.isPending || equipMut.isPending;
+  const claimMut = useMutation({
+    mutationFn: (setId: string) => api.claimCosmeticSet({ setId }),
+    onSuccess: (r, setId) => {
+      if (r.ok) {
+        setError("");
+        setCelebratedSet(setId);
+        onChanged(r.message);
+      } else {
+        setError(r.message);
+      }
+    },
+    onError: (e) =>
+      setError(e.message || "The bonus didn't claim — check your connection and try again."),
+  });
+  const busy = buyMut.isPending || equipMut.isPending || claimMut.isPending;
 
   const equippedOf = (item: ShopItem): boolean =>
     item.kind === "ring"
@@ -12218,26 +28088,135 @@ function CosmeticsSheet({
         ? frame === item.equip
         : nameplate === item.equip;
 
-  const preview = (item: ShopItem) => {
+  const preview = (item: ShopItem, size = 52) => {
     if (item.kind === "ring") {
-      return <AvatarFace avatarId={avatarId} ring={ringHex(item.equip)} size={52} />;
+      return <AvatarFace avatarId={avatarId} ring={ringHex(item.equip)} size={size} />;
     }
     if (item.kind === "frame") {
       return (
         <span
-          className={`${cardFrameClass(item.equip)} grid h-[52px] w-[52px] shrink-0 place-items-center rounded-2xl bg-[var(--surface2)]`}
+          className={`${cardFrameClass(item.equip)} grid shrink-0 place-items-center rounded-2xl bg-[var(--surface2)]`}
+          style={{ height: size, width: size }}
           aria-hidden
         >
-          <AvatarFace avatarId={avatarId} ring={ringHex(ringId)} size={32} />
+          <AvatarFace avatarId={avatarId} ring={ringHex(ringId)} size={Math.round(size * 0.62)} />
         </span>
       );
     }
     return (
-      <span className="grid h-[52px] w-[52px] shrink-0 place-items-center rounded-2xl bg-[var(--surface2)] px-1" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }} aria-hidden>
-        <span className="font-display max-w-full text-center text-[11px] leading-tight font-extrabold break-words" style={nameplateStyle(item.equip)}>
+      <span className="grid shrink-0 place-items-center overflow-hidden rounded-2xl bg-[var(--surface2)] px-1" style={{ height: size, width: size, boxShadow: "inset 0 0 0 1px var(--border)" }} aria-hidden>
+        <span className={`font-display max-w-full text-center leading-tight font-extrabold break-words ${size < 52 ? "text-[8px]" : "text-[11px]"}`} style={nameplateStyle(item.equip)}>
           {name}
         </span>
       </span>
+    );
+  };
+
+  // One collection-set card: the three pieces filled when owned,
+  // "still to find" with shop price + free level source when missing,
+  // the progress count, and the one-time bonus — claimable by tap
+  // only when the set is complete and unclaimed.
+  const setCard = (set: CosmeticSet) => {
+    const pieces = set.itemIds
+      .map((id) => SHOP_ITEMS.find((i) => i.id === id))
+      .filter((i): i is ShopItem => i != null);
+    const ownedCount = pieces.filter((i) => ownedSet.has(i.id)).length;
+    const complete = ownedCount === pieces.length;
+    const claimed = claimedSetIds.has(set.id);
+    return (
+      <div
+        key={set.id}
+        className="rounded-2xl bg-[var(--surface2)] p-3.5"
+        style={{
+          boxShadow: complete
+            ? `inset 0 0 0 1px ${set.accent}`
+            : "inset 0 0 0 1px var(--border)",
+        }}
+      >
+        <div className="flex items-center gap-2">
+          <p className="font-display min-w-0 flex-1 text-[16px] leading-tight font-black break-words" style={{ color: set.accent }}>
+            {set.name} set
+          </p>
+          <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold" aria-label={`${ownedCount} of ${pieces.length} pieces owned`}>
+            {ownedCount} of {pieces.length}
+          </span>
+        </div>
+        <div className="mt-2 flex gap-1.5" aria-hidden>
+          {pieces.map((i) => (
+            <span
+              key={i.id}
+              className="h-1.5 flex-1 rounded-full"
+              style={{ background: ownedSet.has(i.id) ? set.accent : "var(--surface3)" }}
+            />
+          ))}
+        </div>
+        <div className="mt-2.5 space-y-2">
+          {pieces.map((item) => {
+            const isOwned = ownedSet.has(item.id);
+            const unlock = levelUnlocks[item.id];
+            return (
+              <div key={item.id} className="flex items-center gap-2.5" style={{ opacity: isOwned ? 1 : 0.72 }}>
+                {preview(item, 38)}
+                <div className="min-w-0 flex-1">
+                  <p className="font-display text-sm leading-tight font-extrabold break-words">
+                    {item.name}
+                    <span className="mono ml-1.5 text-[10px] font-bold tracking-wide text-[var(--dim)] uppercase">
+                      {SET_KIND_LABEL[item.kind]}
+                    </span>
+                  </p>
+                  <p className="mono mt-0.5 text-[11px] leading-snug font-semibold break-words" style={{ color: isOwned ? "var(--accent)" : "var(--dim)" }}>
+                    {isOwned
+                      ? levelGrantedSet.has(item.id)
+                        ? `Yours — level reward${unlock ? ` · Level ${unlock.level} · ${unlock.levelName}` : ""}`
+                        : "Yours"
+                      : `Still to find — ${item.price} coins in the shop${unlock ? ` · or free at Level ${unlock.level} · ${unlock.levelName}` : ""}`}
+                  </p>
+                </div>
+                {isOwned ? (
+                  <span className="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-[var(--accent-ink)]" aria-hidden>
+                    <Icon name="check" size={13} strokeWidth={2.8} />
+                  </span>
+                ) : (
+                  <span className="mono shrink-0 text-[10px] font-bold tracking-wide text-[var(--dim)] uppercase">
+                    Missing
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        {celebratedSet === set.id ? (
+          <div className="mt-3 flex items-center gap-2.5 rounded-2xl bg-[var(--surface3)] px-3.5 py-3" style={{ boxShadow: `inset 0 0 0 1px ${set.accent}` }} role="status">
+            <Coin size={22} />
+            <p className="min-w-0 flex-1 text-sm leading-snug font-bold break-words">
+              Set complete — {set.name}!{" "}
+              <span style={{ color: set.accent }}>+{set.bonus} coins</span> landed in your
+              wallet, paid once through your ledger.
+            </p>
+          </div>
+        ) : claimed ? (
+          <p className="mono mt-3 flex items-center gap-1.5 text-[11px] font-bold text-[var(--dim)]">
+            <Icon name="check" size={12} strokeWidth={2.6} />
+            Bonus claimed — +{set.bonus} coins, paid once
+          </p>
+        ) : complete ? (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => claimMut.mutate(set.id)}
+            aria-label={`Claim the ${set.name} set completion bonus of ${set.bonus} coins`}
+            className="mono mt-3 flex w-full items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] py-3 text-sm font-black text-[var(--accent-ink)] uppercase disabled:opacity-40"
+          >
+            <Coin size={15} />
+            Set complete — claim +{set.bonus} coins
+          </button>
+        ) : (
+          <p className="mono mt-3 flex items-center gap-1.5 text-[11px] font-semibold text-[var(--dim)]">
+            <Coin size={13} />
+            Complete the set to claim +{set.bonus} coins — once, ever
+          </p>
+        )}
+      </div>
     );
   };
 
@@ -12288,7 +28267,7 @@ function CosmeticsSheet({
             aria-label={`Buy the ${item.name} for ${item.price} coins`}
             className="mono flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 py-2 text-xs font-bold text-[var(--accent-ink)] disabled:opacity-40"
           >
-            <Icon name="coin" size={13} />
+            <Coin size={13} />
             {item.price}
           </button>
         )}
@@ -12354,10 +28333,18 @@ function CosmeticsSheet({
       <div className="mt-4 flex items-center justify-between rounded-2xl bg-[var(--surface2)] px-4 py-3" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
         <span className="text-sm font-semibold text-[var(--dim)]">Your free coins</span>
         <span className="mono flex items-center gap-1.5 font-display text-lg font-black">
-          <Icon name="coin" size={16} className="text-[var(--gold)]" />
+          <Coin size={16} />
           {balance.toLocaleString()}
         </span>
       </div>
+
+      <p className={`${labelCls} mt-5`}>Collection sets</p>
+      <div className="space-y-2">{COSMETIC_SETS.map(setCard)}</div>
+      <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+        Own all three pieces of a set — bought below or earned free at Trader Levels — and
+        its bonus is yours to claim here, once per set, through your wallet ledger. The
+        Ember ring stands alone: the shop's coin-only top ring, in no set.
+      </p>
 
       {sections.map((s) => (
         <div key={s.kind}>
@@ -12378,7 +28365,9 @@ function CosmeticsSheet({
       <p className="mono mt-5 text-[11px] leading-relaxed text-[var(--dim)]">
         Purely cosmetic — nothing in this shop changes a duel, a trade, or a stat. Every
         coin purchase is charged through your wallet ledger, like every other coin move;
-        level rewards are granted free by your XP and never touch your wallet. Equipping
+        level rewards are granted free by your XP and never touch your wallet. A completed
+        set's bonus is the only coins a set ever moves — claimed by your tap, once per set.
+        Equipping
         is free forever. The five standard ring colors stay free in the avatar picker.
       </p>
     </BottomSheet>
@@ -12531,7 +28520,7 @@ function LevelsSheet({
                   </span>
                 ) : (
                   <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface3)] px-2.5 py-1.5 text-[10px] font-bold text-[var(--dim)] uppercase">
-                    <Icon name="lock" size={11} /> Locked
+                    <Lock3D size={13} dim /> Locked
                   </span>
                 )
               ) : null}
@@ -12561,10 +28550,19 @@ function LevelsSheet({
   );
 }
 
-// ---------- the collectible player card ----------
-
+// The collectible player card (A5.4): drag to tilt it up to 8
+// degrees (pointer drag, never gyroscope), tap to flip to the
+// stats back, springs flat on release. The avatar breaks the
+// card's top edge by 12px over a soft shadow (A2). Content and
+// data are the card's own record exactly as before — the back
+// only re-presents the same numbers, and the full player-card
+// sheet stays one tap away from the back. Reduced motion: no
+// tilt, the flip is a fade.
 function PlayerCard({
   name,
+  homeMarket,
+  leagueTitles,
+  bestStreak,
   avatarId,
   ring,
   frame,
@@ -12574,9 +28572,12 @@ function PlayerCard({
   losses,
   trades,
   xpInfo,
+  division,
   tier,
   totalWon,
   badges,
+  titles,
+  solvedVs,
   onChallenge,
   onAvatarTap,
   onOpenLevels,
@@ -12593,171 +28594,438 @@ function PlayerCard({
   losses: number;
   trades: number;
   xpInfo: TraderLevel | null;
+  division: string | null;
   tier: string;
   totalWon: number;
   badges: Badge[];
+  titles: string[];
+  solvedVs: string[];
   onChallenge: () => void;
   onAvatarTap: () => void;
   onOpenLevels: () => void;
   onOpenCard: () => void;
   onBadgeTap: (b: Badge) => void;
+  homeMarket: string;
+  leagueTitles: Titles;
+  bestStreak: number;
 }) {
   const completed = wins + losses;
   const wr = completed > 0 ? Math.round((wins / completed) * 100) : null;
+  // Fighter-card title state (Board 8): chip reads real state only —
+  // Champion / Crown holder when earned, Contender otherwise.
+  const isChampion = leagueTitles.belt.holder_is_you;
+  const isCrownHolder = leagueTitles.crown.holder_is_you;
+  const titleChip = isChampion && isCrownHolder
+    ? "Champion · Crown holder"
+    : isChampion
+      ? "Champion"
+      : isCrownHolder
+        ? "Crown holder"
+        : "Contender";
+  const reducedMotion = usePrefersReducedMotion();
+  const [flipped, setFlipped] = useState(false);
+  const [tilt, setTilt] = useState({ x: 0, y: 0 });
+  const [dragging, setDragging] = useState(false);
+  const dragRef = useRef<{
+    id: number;
+    x: number;
+    y: number;
+    t: number;
+    moved: boolean;
+  } | null>(null);
+
+  const endDrag = (flipIfTap: boolean) => {
+    const d = dragRef.current;
+    dragRef.current = null;
+    setDragging(false);
+    setTilt({ x: 0, y: 0 });
+    if (flipIfTap && d && !d.moved && Date.now() - d.t < 450) {
+      setFlipped((f) => !f);
+    }
+  };
+
+  const faceCls = `${cardFrameHeroClass(frame)} card-lit rounded-[var(--radius)] bg-[var(--surface)]`;
+  const backStats: Array<{ label: string; value: string; gold?: boolean }> = [
+    { label: "MMR", value: `${mmr}` },
+    ...(division ? [{ label: "Division", value: division }] : []),
+    { label: "Free coins", value: balance.toLocaleString(), gold: true },
+    { label: "Duel record", value: `${wins} – ${losses}` },
+    { label: "Best win streak", value: `${bestStreak}` },
+    {
+      label: "Champion Belt",
+      value: isChampion
+        ? `Yours · ${leagueTitles.belt.defenses} defenses`
+        : `${leagueTitles.belt.holder_name} (BOT)`,
+      gold: isChampion,
+    },
+    {
+      label: "Richest Crown",
+      value: isCrownHolder
+        ? `Yours · ${leagueTitles.crown.holder_stack.toLocaleString()} coins`
+        : `${leagueTitles.crown.holder_name} (BOT) · ${leagueTitles.crown.coins_to_crown.toLocaleString()} to go`,
+      gold: isCrownHolder,
+    },
+    { label: "Win rate", value: wr != null ? `${wr}%` : "—" },
+    { label: "Total won", value: totalWon.toLocaleString(), gold: true },
+    { label: "Trades", value: `${trades}` },
+    {
+      label: "Trader Level",
+      value: xpInfo ? `${xpInfo.level} · ${xpInfo.level_name}` : tier,
+    },
+    {
+      label: "XP",
+      value: xpInfo ? xpInfo.xp.toLocaleString() : "—",
+    },
+    {
+      label: "Badges earned",
+      value: `${badges.filter((b) => b.earned).length} of ${badges.length}`,
+    },
+    {
+      label: "Titles",
+      value:
+        titles.length > 0
+          ? titles.map((t) => TITLE_LABELS[t] ?? t).join(" · ")
+          : "None yet",
+    },
+  ];
+
   return (
-    <section>
-      <div
-        className={`${cardFrameClass(frame)} elev-pop cursor-pointer overflow-hidden rounded-[var(--radius)] bg-[var(--surface)]`}
-        role="button"
-        tabIndex={0}
-        aria-label={`Your player card — ${name}, ${tier} tier${xpInfo ? `, Trader Level ${xpInfo.level} ${xpInfo.level_name}` : ""}. Opens your full player card.`}
-        onClick={onOpenCard}
-        onKeyDown={(e) => {
-          if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
-            e.preventDefault();
-            onOpenCard();
-          }
-        }}
-      >
-        <div className="relative px-5 pt-6 pb-5">
-          <div className="flex items-center justify-between">
-            <span className="mono rounded-full bg-[var(--surface2)] px-3 py-1 text-[10px] font-bold tracking-[0.18em] uppercase">
-              Season 1 · Player card
-            </span>
-            <span className="mono rounded-full bg-[var(--surface2)] px-3 py-1 text-[10px] font-bold tracking-[0.18em] text-[var(--gold)] uppercase">
-              {tier} tier
-            </span>
-          </div>
-          <div className="relative mx-auto mt-5 w-fit">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onOpenLevels();
-              }}
-              className="block rounded-full"
-              aria-label={
-                xpInfo
-                  ? `Trader Level ${xpInfo.level} ${xpInfo.level_name} — ${xpInfo.xp.toLocaleString()} XP${xpInfo.next_level_name && xpInfo.next_threshold != null ? `, ${xpInfo.next_threshold - xpInfo.xp} XP to ${xpInfo.next_level_name}` : ", top of the ladder"}. Opens your Trader Levels.`
-                  : "Trader Levels — loading your XP. Opens your Trader Levels."
-              }
-            >
-              <LevelRing progress={xpInfo?.progress ?? 0} size={120}>
-                <AvatarFace avatarId={avatarId} ring={ring} size={104} />
-              </LevelRing>
-            </button>
-            {xpInfo ? (
-              <span className="mono absolute -right-2 -bottom-1 grid h-8 w-8 place-items-center rounded-full bg-[var(--accent)] text-[13px] font-black text-[var(--accent-ink)]" style={{ boxShadow: "0 0 14px rgba(198,241,53,0.5)" }} aria-label={`Trader Level ${xpInfo.level}`}>
-                {xpInfo.level}
-              </span>
-            ) : null}
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onAvatarTap();
-              }}
-              className="mono absolute -bottom-1 -left-2 rounded-full bg-[var(--surface3)] px-2 py-1 text-[9px] font-bold tracking-widest text-[var(--dim)] uppercase"
-              style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
-              aria-label={`Change avatar — currently ${avatarById(avatarId).name}. Opens the avatar picker.`}
-            >
-              Edit
-            </button>
-          </div>
-          <p className="font-display mt-3 text-center text-[30px] leading-none font-black">
-            {name}
-          </p>
-          <p className="mt-1.5 text-center text-sm font-semibold text-[var(--accent)]">
-            {xpInfo
-              ? `${xpInfo.level_name} · Trader Level ${xpInfo.level}`
-              : `${tier} tier`}
-          </p>
-          <p className="mono mt-1 text-center text-[11px] text-[var(--dim)]">
-            MMR {mmr} · {trades} trades on record · {balance.toLocaleString()} coins
-          </p>
-          {xpInfo ? (
-            <div className="mx-auto mt-3 max-w-[280px]">
-              <div className="flex justify-between text-[11px] font-semibold text-[var(--dim)]">
-                <span>
-                  {xpInfo.next_level_name
-                    ? `XP to ${xpInfo.next_level_name}`
-                    : "Legend — top of the ladder"}
+    <section className="mt-4">
+      <div style={{ perspective: 900 }}>
+        <div
+          className="relative cursor-pointer touch-pan-y"
+          role="button"
+          tabIndex={0}
+          aria-pressed={flipped}
+          aria-label={`Your fighter card — ${name}, ${titleChip}${division ? `, ${division} division` : ""}${homeMarket ? `, ${homeMarket}` : ""}, ${tier} tier${xpInfo ? `, Trader Level ${xpInfo.level} ${xpInfo.level_name}` : ""}, stack ${leagueTitles.crown.player_stack.toLocaleString()} coins. ${flipped ? "Showing stats. Tap to flip back to the front." : "Drag to tilt, tap to flip to your stats."}`}
+          style={{
+            transform: `rotateY(${(flipped ? 180 : 0) + tilt.y}deg) rotateX(${tilt.x}deg)`,
+            transformStyle: "preserve-3d",
+            transition:
+              dragging || reducedMotion
+                ? "none"
+                : "transform 560ms cubic-bezier(0.34, 1.3, 0.64, 1)",
+          }}
+          onPointerDown={(e) => {
+            if ((e.target as HTMLElement).closest("button")) return;
+            dragRef.current = {
+              id: e.pointerId,
+              x: e.clientX,
+              y: e.clientY,
+              t: Date.now(),
+              moved: false,
+            };
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            const d = dragRef.current;
+            if (!d || d.id !== e.pointerId) return;
+            const dx = e.clientX - d.x;
+            const dy = e.clientY - d.y;
+            if (!d.moved && Math.hypot(dx, dy) > 7) {
+              d.moved = true;
+              setDragging(true);
+            }
+            if (d.moved && !reducedMotion) {
+              setTilt({
+                y: clamp(dx / 14, -8, 8),
+                x: clamp(-dy / 14, -8, 8),
+              });
+            }
+          }}
+          onPointerUp={(e) => {
+            if ((e.target as HTMLElement).closest("button")) {
+              dragRef.current = null;
+              return;
+            }
+            endDrag(true);
+          }}
+          onPointerCancel={() => endDrag(false)}
+          onKeyDown={(e) => {
+            if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+              e.preventDefault();
+              setFlipped((f) => !f);
+            }
+          }}
+        >
+          {/* Front face */}
+          <div
+            className={`${faceCls} relative`}
+            inert={flipped}
+            style={{
+              backfaceVisibility: "hidden",
+              WebkitBackfaceVisibility: "hidden",
+              pointerEvents: flipped ? "none" : undefined,
+              opacity: reducedMotion && flipped ? 0 : 1,
+              transition: reducedMotion ? "opacity 240ms ease-out" : undefined,
+            }}
+          >
+            {/* Avatar breaks the top edge by 12px (A2) */}
+            <div className="relative z-[2] mx-auto w-fit" style={{ marginTop: -12 }}>
+              <AvatarBreak shadowWidth={64}>
+                <span className="relative block">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenLevels();
+                    }}
+                    className="block rounded-full"
+                    aria-label={
+                      xpInfo
+                        ? `Trader Level ${xpInfo.level} ${xpInfo.level_name} — ${xpInfo.xp.toLocaleString()} XP${xpInfo.next_level_name && xpInfo.next_threshold != null ? `, ${xpInfo.next_threshold - xpInfo.xp} XP to ${xpInfo.next_level_name}` : ", top of the ladder"}. Opens your Trader Levels.`
+                        : "Trader Levels — loading your XP. Opens your Trader Levels."
+                    }
+                  >
+                    <LevelRing progress={xpInfo?.progress ?? 0} size={120}>
+                      <AvatarFace avatarId={avatarId} ring={ring} size={104} />
+                    </LevelRing>
+                  </button>
+                  {xpInfo ? (
+                    <span className="mono absolute -right-2 -bottom-1 grid h-8 w-8 place-items-center rounded-full bg-[var(--accent)] text-[13px] font-black text-[var(--accent-ink)]" style={{ boxShadow: "0 0 14px rgba(198,241,53,0.5)" }} aria-label={`Trader Level ${xpInfo.level}`}>
+                      {xpInfo.level}
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onAvatarTap();
+                    }}
+                    className="mono absolute -bottom-1 -left-2 rounded-full bg-[var(--surface3)] px-2 py-1 text-[9px] font-bold tracking-widest text-[var(--dim)] uppercase"
+                    style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+                    aria-label={`Change avatar — currently ${avatarById(avatarId).name}. Opens the avatar picker.`}
+                  >
+                    Edit
+                  </button>
                 </span>
-                <span className="mono">
-                  {xpInfo.xp_span != null
-                    ? `${xpInfo.xp_into_level}/${xpInfo.xp_span} XP`
-                    : `${xpInfo.xp.toLocaleString()} XP`}
+              </AvatarBreak>
+            </div>
+            <div className="relative px-5 pb-5">
+              <div className="mt-3 flex items-center justify-between">
+                <span className="mono rounded-full bg-[var(--surface2)] px-3 py-1 text-[10px] font-bold tracking-[0.18em] uppercase">
+                  Season 1 · Player card
+                </span>
+                <span className="mono rounded-full bg-[var(--surface2)] px-3 py-1 text-[10px] font-bold tracking-[0.18em] text-[var(--gold)] uppercase">
+                  {tier} tier
                 </span>
               </div>
-              <div className="mt-1 h-2.5 overflow-hidden rounded-full bg-[var(--surface2)]">
-                <div
-                  className="bar-anim h-full rounded-full bg-[var(--accent)]"
-                  style={{ width: `${Math.max(xpInfo.progress * 100, xpInfo.xp > 0 ? 4 : 0)}%` }}
-                />
+              <p className="font-display mt-3 text-center text-[30px] leading-none font-black">
+                {name}
+              </p>
+              <p className="mt-1.5 text-center text-sm font-semibold text-[var(--accent)]">
+                {homeMarket ? `${homeMarket} · ` : ""}
+                {xpInfo
+                  ? `${xpInfo.level_name} · Trader Level ${xpInfo.level}`
+                  : `${tier} tier`}
+              </p>
+              <p className="mt-2.5 flex flex-wrap justify-center gap-1.5">
+                <span
+                  className="mono rounded-full px-2.5 py-1 text-[10px] font-black tracking-wide uppercase"
+                  style={
+                    isChampion || isCrownHolder
+                      ? { background: "var(--gold)", color: "#171100" }
+                      : { background: "var(--surface2)", color: "var(--gold)", boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.5)" }
+                  }
+                >
+                  {titleChip}
+                </span>
+                <span className="mono flex items-center gap-1 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-[10px] font-black tracking-wide uppercase" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
+                  <Coin size={12} /> {leagueTitles.crown.player_stack.toLocaleString()} stack
+                </span>
+                {division ? (
+                  <span className="mono flex items-center gap-1 rounded-full bg-[var(--surface2)] px-2 py-0.5 text-[10px] font-black tracking-wide uppercase" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }} aria-label={`${division} division`}>
+                    <DivisionMedallion3D division={division} size={18} /> {division}
+                  </span>
+                ) : null}
+                {!isChampion ? (
+                  <span className="mono rounded-full bg-[var(--surface2)] px-2.5 py-1 text-[10px] font-black tracking-wide uppercase" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
+                    Shot {leagueTitles.shot.qualified ? "earned" : `${leagueTitles.shot.progress}/3`}
+                  </span>
+                ) : null}
+              </p>
+              {isChampion ? (
+                <span className="mt-2 flex flex-col items-center">
+                  <Belt3D size={120} />
+                  <span className="mono -mt-1 text-[11px] font-bold" style={{ color: "var(--gold)" }}>
+                    Champion Belt · {leagueTitles.belt.defenses} defense{leagueTitles.belt.defenses === 1 ? "" : "s"}
+                  </span>
+                </span>
+              ) : isCrownHolder ? (
+                <span className="mt-2 flex flex-col items-center">
+                  <RichestCrown3D size={96} />
+                  <span className="mono -mt-1 text-[11px] font-bold" style={{ color: "var(--gold)" }}>
+                    Richest Crown · biggest real stack
+                  </span>
+                </span>
+              ) : null}
+              <p className="mono mt-2 text-center text-[11px] text-[var(--dim)]">
+                MMR {mmr} · {balance.toLocaleString()} free coins
+                {leagueTitles.crown.player_position_cost > 0
+                  ? ` · ${leagueTitles.crown.player_position_cost.toLocaleString()} in BTC at cost`
+                  : ""}
+              </p>
+              {titles.length > 0 ? (
+                <p className="mt-2.5 flex flex-wrap justify-center gap-1.5" aria-label={`Titles earned: ${titles.map((t) => TITLE_LABELS[t] ?? t).join(", ")}`}>
+                  {titles.map((t) => (
+                    <span key={t} className="mono rounded-full px-2.5 py-1 text-[10px] font-black tracking-wide uppercase" style={{ background: "var(--gold)", color: "#171100" }}>
+                      {TITLE_LABELS[t] ?? t}{t === "solved" && solvedVs.length > 0 ? ` · ${solvedVs.join(", ")}` : ""}
+                    </span>
+                  ))}
+                </p>
+              ) : null}
+              {xpInfo ? (
+                <div className="mx-auto mt-3 max-w-[280px]">
+                  <div className="flex justify-between text-[11px] font-semibold text-[var(--dim)]">
+                    <span>
+                      {xpInfo.next_level_name
+                        ? `XP to ${xpInfo.next_level_name}`
+                        : "Legend — top of the ladder"}
+                    </span>
+                    <span className="mono">
+                      {xpInfo.xp_span != null
+                        ? `${xpInfo.xp_into_level}/${xpInfo.xp_span} XP`
+                        : `${xpInfo.xp.toLocaleString()} XP`}
+                    </span>
+                  </div>
+                  <div className="mt-1 h-2.5 overflow-hidden rounded-full bg-[var(--surface2)]">
+                    <div
+                      className="bar-anim h-full rounded-full bg-[var(--accent)]"
+                      style={{ width: `${Math.max(xpInfo.progress * 100, xpInfo.xp > 0 ? 4 : 0)}%` }}
+                    />
+                  </div>
+                </div>
+              ) : null}
+              <div className="mt-5 grid grid-cols-3 gap-2 text-center">
+                <div className="rounded-2xl bg-[var(--surface2)] px-2 py-3">
+                  <p className="mono font-display text-xl leading-none font-black">{wins} – {losses}</p>
+                  <p className="mt-1.5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">Record</p>
+                </div>
+                <div className="rounded-2xl bg-[var(--surface2)] px-2 py-3">
+                  <p className="mono font-display text-xl leading-none font-black" style={isChampion ? { color: "var(--gold)" } : undefined}>
+                    {isChampion ? leagueTitles.belt.defenses : "—"}
+                  </p>
+                  <p className="mt-1.5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">Defenses</p>
+                </div>
+                <div className="rounded-2xl bg-[var(--surface2)] px-2 py-3">
+                  <p className="mono font-display text-xl leading-none font-black">{bestStreak}</p>
+                  <p className="mt-1.5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">Best Streak</p>
+                </div>
               </div>
-            </div>
-          ) : null}
-          <div className="mt-5 grid grid-cols-3 gap-2 text-center">
-            <div className="rounded-2xl bg-[var(--surface2)] px-2 py-3">
-              <p className="mono font-display text-xl leading-none font-black">{wins} – {losses}</p>
-              <p className="mt-1.5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">Duel Record</p>
-            </div>
-            <div className="rounded-2xl bg-[var(--surface2)] px-2 py-3">
-              <p className="mono font-display text-xl leading-none font-black">{wr != null ? `${wr}%` : "—"}</p>
-              <p className="mt-1.5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">Win Rate</p>
-            </div>
-            <div className="rounded-2xl bg-[var(--surface2)] px-2 py-3">
-              <p className="mono font-display text-xl leading-none font-black text-[var(--gold)]">{totalWon.toLocaleString()}</p>
-              <p className="mt-1.5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">Total Won</p>
-            </div>
-          </div>
-          <p className="mono mt-2 text-center text-[11px] text-[var(--dim)]">
-            {completed === 0
-              ? "No finished duels yet — record, win rate, and total won start with your first result. (1 void duel on file, fully refunded.)"
-              : "From your finished duels only — voids never count."}
-          </p>
-          {/* Hex badges — tap one for its detail sheet */}
-          <div className="mt-4 flex flex-wrap justify-center gap-2.5" role="list" aria-label="Badges">
-            {badges.map((b) => (
+              <p className="mono mt-2 text-center text-[11px] text-[var(--dim)]">
+                {completed === 0
+                  ? "No finished duels yet — record and best streak start with your first result."
+                  : `From your finished duels only — voids never count.${wr != null ? ` Win rate ${wr}%.` : ""}`}
+              </p>
+              {/* Hex badges — tap one for its detail sheet */}
+              <div className="mt-4 flex flex-wrap justify-center gap-2.5" role="list" aria-label="Badges">
+                {badges.map((b) => (
+                  <button
+                    key={b.name}
+                    type="button"
+                    role="listitem"
+                    className="flex w-[68px] flex-col items-center"
+                    aria-label={`${b.earned ? `Badge earned: ${b.name}` : `Badge locked: ${b.name} — ${b.req}`}. Opens the badge details.`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onBadgeTap(b);
+                    }}
+                  >
+                    <span
+                      className="hex-badge grid h-12 w-12 place-items-center"
+                      style={{
+                        background: b.earned ? "linear-gradient(150deg,#d9ff5c,#8fbf14)" : "var(--surface3)",
+                        color: b.earned ? "#0a0f00" : "var(--faint)",
+                      }}
+                    >
+                      {b.earned ? <Icon name="medal" size={20} /> : <Lock3D size={20} dim />}
+                    </span>
+                    <p className="mt-1.5 text-center text-[10px] leading-tight font-bold break-words">{b.name}</p>
+                  </button>
+                ))}
+              </div>
+              <p className="mono mt-4 text-center text-[10px] font-bold tracking-[0.14em] text-[var(--faint)] uppercase" aria-hidden>
+                Drag to tilt · tap card to flip
+              </p>
               <button
-                key={b.name}
                 type="button"
-                role="listitem"
-                className="flex w-[68px] flex-col items-center"
-                aria-label={`${b.earned ? `Badge earned: ${b.name}` : `Badge locked: ${b.name} — ${b.req}`}. Opens the badge details.`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onBadgeTap(b);
+                  onChallenge();
                 }}
+                className="mt-3 w-full rounded-full py-4 font-display text-base font-black tracking-wide uppercase"
+                style={{ background: "var(--teal)", color: "#03211c", boxShadow: "0 0 26px rgba(0,229,199,0.35)" }}
+                aria-label="Challenge a rival — go to the Battle tab"
               >
-                <span
-                  className="hex-badge grid h-12 w-12 place-items-center"
-                  style={{
-                    background: b.earned ? "linear-gradient(150deg,#d9ff5c,#8fbf14)" : "var(--surface3)",
-                    color: b.earned ? "#0a0f00" : "var(--faint)",
-                  }}
-                >
-                  <Icon name={b.earned ? "medal" : "lock"} size={20} />
-                </span>
-                <p className="mt-1.5 text-center text-[10px] leading-tight font-bold break-words">{b.name}</p>
+                Challenge Me
               </button>
-            ))}
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onChallenge();
+
+          {/* Back face — the same record, as stats */}
+          <div
+            className={`${faceCls} absolute inset-0 flex flex-col px-5 py-6`}
+            inert={!flipped}
+            style={{
+              transform: "rotateY(180deg)",
+              backfaceVisibility: "hidden",
+              WebkitBackfaceVisibility: "hidden",
+              pointerEvents: flipped ? undefined : "none",
+              opacity: reducedMotion && !flipped ? 0 : 1,
+              transition: reducedMotion ? "opacity 240ms ease-out" : undefined,
             }}
-            className="mt-5 w-full rounded-full py-4 font-display text-base font-black tracking-wide uppercase"
-            style={{ background: "var(--teal)", color: "#03211c", boxShadow: "0 0 26px rgba(0,229,199,0.35)" }}
-            aria-label="Challenge a rival — go to the Battle tab"
           >
-            Challenge Me
-          </button>
+            <div className="flex items-center justify-between">
+              <span className="mono rounded-full bg-[var(--surface2)] px-3 py-1 text-[10px] font-bold tracking-[0.18em] uppercase">
+                Season 1 · Stats
+              </span>
+              <span className="mono rounded-full bg-[var(--surface2)] px-3 py-1 text-[10px] font-bold tracking-[0.18em] text-[var(--gold)] uppercase">
+                {tier} tier
+              </span>
+            </div>
+            <p className="font-display mt-4 text-center text-[24px] leading-none font-black">
+              {name}
+            </p>
+            <p className="mt-1.5 text-center text-sm font-semibold text-[var(--accent)]">
+              {xpInfo
+                ? `${xpInfo.level_name} · Trader Level ${xpInfo.level}`
+                : `${tier} tier`}
+            </p>
+            <div className="mt-5 grid grid-cols-2 gap-2">
+              {backStats.map((st) => (
+                <div key={st.label} className="rounded-2xl bg-[var(--surface2)] px-3 py-3">
+                  <p
+                    className="mono font-display text-[17px] leading-tight font-black break-words"
+                    style={st.gold ? { color: "var(--gold)" } : undefined}
+                  >
+                    {st.value}
+                  </p>
+                  <p className="mt-1 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+                    {st.label}
+                  </p>
+                </div>
+              ))}
+            </div>
+            <div className="mt-auto pt-5">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenCard();
+                }}
+                className="w-full rounded-full bg-[var(--surface3)] py-3.5 font-display text-sm font-black tracking-wide uppercase"
+                style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+                aria-label="Open your full player card"
+              >
+                Full player card
+              </button>
+              <p className="mono mt-3 text-center text-[10px] font-bold tracking-[0.14em] text-[var(--faint)] uppercase" aria-hidden>
+                Tap card to flip back
+              </p>
+            </div>
+          </div>
         </div>
       </div>
     </section>
   );
 }
-

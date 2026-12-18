@@ -15,8 +15,67 @@ z,
 type ActionsModule,
 type Ctx,
 } from "@hatch/space-sdk";
-import { asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
+import {
+  BOT_DAILY_BANK,
+  BOUNTY_MIN_STREAK,
+  COMEBACK_MAX_PAID_WINS_PER_DAY,
+  COMEBACK_WALLET_UNDER,
+  COMEBACK_WIN_COINS,
+  NEMESIS_XP_BONUS,
+  DUEL_BUYING_POWER,
+  MAX_DUELS_PER_HOUR,
+  MAX_TRADES_PER_HOUR,
+  ORDER_LOCK_SEC,
+  REVEAL_PAUSE_MS,
+  RIVAL_REVEAL_DELAY_SEC,
+  SEALED_SECONDS,
+  SNAPSHOT_SEC,
+  SPRINT_SECONDS,
+  assessSettlementWindow,
+  bankState,
+  botMoveOffsetsSec,
+  botPickPct,
+  botStyleFor,
+  bountyDecision,
+  botSeed,
+  botTargetPct,
+  clampN,
+  comebackPaidWinsOnDay,
+  crownTransfer,
+  shotStreak,
+  computeLaps,
+  consistencyRawFromEquities,
+  isQualifyingTrade,
+  opponentCapReached,
+  opponentGamesLast24h,
+  pointsFromReturnPct,
+  quarterRequirement,
+  quarterRuleOk,
+  riskRawFromEquities,
+  rivalryStatus,
+  scoreParts,
+  seededRnd,
+  seriesState,
+  settleDecision,
+  sideTapped,
+  bestWinStreak,
+  winStreak,
+  type DuelRecordRow,
+  type DuelTickPoint,
+} from "./duelLogic";
+import {
+  DIVISIONS,
+  DIVISION_BEST_N,
+  DIVISION_MIN_DUELS,
+  divisionDecision,
+  divisionIndex,
+  divisionTable,
+  leagueWeekKey,
+  type DivisionDuel,
+} from "./divisionLogic";
 
 const okResponse = z.object({ ok: z.boolean(), message: z.string() });
 
@@ -72,12 +131,56 @@ function cosmeticById(id: string): CosmeticItem | undefined {
   return COSMETIC_CATALOG.find((i) => i.id === id);
 }
 
+// ---------- cosmetic collection sets (Profile → Customize) ----------
+// Three named sets grouping the shop + Trader Level cosmetics: each
+// set is one ring + one frame + one nameplate that belong together.
+// Every piece is in COSMETIC_CATALOG, so every piece is buyable in
+// the shop today and (all nine) also granted free on the level
+// ladder — no piece sits behind an unbuilt feature. ring-ember is
+// deliberately in no set: it stays the shop's coin-only top ring,
+// exactly as the level ladder already treats it. Completing a set
+// pays its fixed bonus ONCE, claimed by the player's own tap in the
+// Customize sheet (claimCosmeticSet) through the wallet ledger;
+// cosmetic_set_claims' unique set_id makes a second payment
+// impossible. Set state is read by nothing in duel/trade/scoring
+// code — the bonus is the only coin movement sets ever cause.
+const COSMETIC_SETS = [
+  {
+    id: "lime-surge",
+    name: "Lime Surge",
+    bonus: 25,
+    itemIds: ["ring-teal", "frame-lime", "plate-glow"],
+  },
+  {
+    id: "violet-aura",
+    name: "Violet Aura",
+    bonus: 30,
+    itemIds: ["ring-frost", "frame-violet", "plate-violet"],
+  },
+  {
+    id: "champion-gold",
+    name: "Champion Gold",
+    bonus: 50,
+    itemIds: ["ring-crimson", "frame-gold", "plate-gold"],
+  },
+] as const;
+
+type CosmeticSet = (typeof COSMETIC_SETS)[number];
+
+function cosmeticSetById(id: string): CosmeticSet | undefined {
+  return COSMETIC_SETS.find((set) => set.id === id);
+}
+
 // Trade-chart indicator settings (stored as JSON on the player card).
 // Every period is bounded to the range the settings sheet offers, so
 // a stored setting always names a computable indicator: RSI runs the
 // full 2–100, EMA 2–200, MACD fast/slow/signal, Bollinger period +
 // standard deviations, Stochastic %K/%D. `oscillator` picks the ONE
 // sub-panel pane shown under the price chart (rsi | macd | stoch).
+// VWAP is a main-chart overlay: vwapOn toggles the anchored
+// volume-weighted line, vwapAnchor names where its accumulation
+// starts (Detroit day / week / month, or the last hourly swing
+// high / low), and vwapBands toggles its ±1σ bands.
 const indicatorSettingsSchema = z.object({
   emaOn: z.boolean(),
   emaPeriod: z.number().int().min(2).max(200),
@@ -91,6 +194,20 @@ const indicatorSettingsSchema = z.object({
   stochKPeriod: z.number().int().min(2).max(100),
   stochDPeriod: z.number().int().min(1).max(50),
   oscillator: z.enum(["rsi", "macd", "stoch"]),
+  vwapOn: z.boolean(),
+  vwapAnchor: z.enum(["day", "week", "month", "swing_high", "swing_low"]),
+  vwapBands: z.boolean(),
+  // ATR Risk Planner (Trade → Read → ATR Risk Planner): Wilder ATR
+  // period on closed hourly candles, the stop multiplier, and the
+  // flat-coin risk budget the buy size is solved from.
+  atrPeriod: z.number().int().min(2).max(100),
+  atrMultiplier: z.number().min(0.5).max(3),
+  atrRiskCoins: z.number().int().min(1).max(1000),
+  // Auto Fibonacci Levels (Trade main-chart overlay): fibOn toggles
+  // the retracement lines, fibLookback is how many CLOSED hourly
+  // candles back the swing high/low anchors scan (168 = one week).
+  fibOn: z.boolean(),
+  fibLookback: z.number().int().min(24).max(720),
 });
 
 type IndicatorSettings = z.infer<typeof indicatorSettingsSchema>;
@@ -108,6 +225,23 @@ const DEFAULT_INDICATOR_SETTINGS: IndicatorSettings = {
   stochKPeriod: 14,
   stochDPeriod: 3,
   oscillator: "rsi",
+  // VWAP ships OFF with the session (Detroit day) anchor, so a
+  // profile stored before VWAP existed loads with its chart
+  // unchanged until the player taps the VWAP chip.
+  vwapOn: false,
+  vwapAnchor: "day",
+  vwapBands: false,
+  // ATR Risk Planner factory setup: ATR(14), a 1.5× stop, and a
+  // 10-coin risk budget — a profile stored before the planner
+  // existed loads with exactly this plan.
+  atrPeriod: 14,
+  atrMultiplier: 1.5,
+  atrRiskCoins: 10,
+  // Fib ships OFF at the one-week (168 closed hourly candles)
+  // lookback, so a profile stored before it existed loads with
+  // its chart unchanged until the player taps the Fib chip.
+  fibOn: false,
+  fibLookback: 168,
 };
 
 // Stored JSON → typed settings. Anything missing or out of range
@@ -122,6 +256,68 @@ function parseIndicatorSettings(raw: string): IndicatorSettings {
   } catch {
     return { ...DEFAULT_INDICATOR_SETTINGS };
   }
+}
+
+// Saved Chart Templates + Candle Themes (Trade -> Templates sheet).
+// A template is a named snapshot of the FULL indicator-settings
+// object above — overlays on/off, oscillator pane choice, and every
+// exact number (periods, VWAP anchor + bands, Fib lookback, ATR
+// planner settings) — stored in chart_templates, max 5 rows.
+// Saving under an existing name (case-insensitive) overwrites that
+// template; the sheet states that rule before the tap. The candle
+// theme lives on the player card: classic (locked lime/red),
+// blue_orange (color-blind set), hollow (hollow up / solid down,
+// hue-independent). Both are chart state only — no coin, order, or
+// duel code path reads them.
+const candleThemeSchema = z.enum(["classic", "blue_orange", "hollow"]);
+type CandleTheme = z.infer<typeof candleThemeSchema>;
+
+const MAX_CHART_TEMPLATES = 5;
+
+const chartTemplatesResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  candle_theme: candleThemeSchema,
+  max_templates: z.number(),
+  templates: z.array(
+    z.object({
+      id: z.number(),
+      name: z.string(),
+      settings: indicatorSettingsSchema,
+      created_at: z.string(),
+      updated_at: z.string(),
+    }),
+  ),
+});
+type ChartTemplatesResponse = z.infer<typeof chartTemplatesResponse>;
+
+async function loadChartTemplates(
+  ctx: Ctx,
+): Promise<ChartTemplatesResponse> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.chartTemplates)
+    .orderBy(asc(schema.chartTemplates.id));
+  const profRows = await db.select().from(schema.playerProfile);
+  const rawTheme = profRows[0]?.candleTheme;
+  const theme: CandleTheme =
+    rawTheme === "blue_orange" || rawTheme === "hollow"
+      ? rawTheme
+      : "classic";
+  return {
+    ok: true,
+    message: "Chart templates loaded.",
+    candle_theme: theme,
+    max_templates: MAX_CHART_TEMPLATES,
+    templates: rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      settings: parseIndicatorSettings(r.settings),
+      created_at: r.createdAt.toISOString(),
+      updated_at: r.updatedAt.toISOString(),
+    })),
+  };
 }
 
 // Guest access (platform v27) — action classification for this game:
@@ -238,6 +434,8 @@ const BTC_ONLY_MESSAGE =
   "This edition trades BTC/USD only — more pairs arrive in a later edition. Nothing was recorded.";
 
 const stateResponse = z.object({
+  // Server clock, so duel countdowns never skew with the client.
+  server_now: z.string(),
   profile: z
     .object({
       handle: z.string(),
@@ -252,8 +450,14 @@ const stateResponse = z.object({
       // purchases — the shop labels them "Level reward" so the two
       // ways of owning are never confused.
       level_cosmetics: z.array(z.string()),
+      // Collection sets whose one-time completion bonus is already
+      // paid (cosmetic_set_claims rows) — the Customize sheet shows
+      // those as claimed and never offers the bonus again.
+      claimed_cosmetic_sets: z.array(z.string()),
       indicator_settings: indicatorSettingsSchema,
       onboarded: z.boolean(),
+      // Coached first duel: pending (offered) | skipped | done.
+      coach_duel_state: z.string(),
     })
     .nullable(),
   wallet: z.object({ balance: z.number(), mmr: z.number() }),
@@ -300,6 +504,37 @@ const stateResponse = z.object({
       winner: z.string().nullable(),
       your_score: z.number().nullable(),
       opp_score: z.number().nullable(),
+      // Final points — the number that settled the duel (null on
+      // duels settled before points ruled).
+      your_points: z.number().nullable(),
+      opp_points: z.number().nullable(),
+      // Sprint/series state. opp_pick_pct stays null until the sealed
+      // picks flip — the client can never see the bot's pick early.
+      series_id: z.string().nullable(),
+      game_number: z.number(),
+      phase: z.string(),
+      buying_power: z.number(),
+      sealed_ends_at: z.string().nullable(),
+      sprint_started_at: z.string().nullable(),
+      sprint_ends_at: z.string().nullable(),
+      your_pick_pct: z.number().nullable(),
+      opp_pick_pct: z.number().nullable(),
+      opening_price: z.number().nullable(),
+      your_cash: z.number(),
+      your_btc: z.number(),
+      opp_cash: z.number(),
+      opp_btc: z.number(),
+      result_reason: z.string().nullable(),
+      settlement_price: z.number().nullable(),
+      settlement_tick_count: z.number().nullable(),
+      kind: z.string(),
+      title_kind: z.string().nullable(),
+      bounty_coins: z.number(),
+      bounty_holder: z.string().nullable(),
+      xp_bonus: z.number(),
+      earned_titles: z.string(),
+      bank_broken: z.boolean(),
+      payout_coins: z.number().nullable(),
       created_at: z.string(),
       completed_at: z.string().nullable(),
     }),
@@ -326,44 +561,752 @@ const stateResponse = z.object({
       status_note: z.string(),
     }),
   ),
+  // Stage 3 duel meta, derived server-side from the FULL duel record
+  // (the duels list above is capped): bot habits + daily banks,
+  // rivalry status, streaks/bounties, earned titles, comeback room.
+  duel_meta: z.object({
+    rivals: z.array(
+      z.object({
+        name: z.string(),
+        style: z.string(),
+        habit: z.string(),
+        bank_remaining: z.number(),
+        bank_lost: z.number(),
+        bank_total: z.number(),
+        resting: z.boolean(),
+        wins: z.number(),
+        losses: z.number(),
+        meetings: z.number(),
+        rivalry: z.string(),
+        memory: z.string(),
+        bot_streak: z.number(),
+        bounty_on_bot: z.boolean(),
+        // Real finite stack (Phase 1): free coins right now; duel
+        // escrow comes out of it and settlement pays back into it.
+        stack: z.number(),
+        seeded_stack: z.number(),
+      }),
+    ),
+    player_streak: z.number(),
+    // Longest completed-duel win run in the full record (Profile
+    // fighter card trio) — derived server-side, never client-capped.
+    best_win_streak: z.number(),
+    titles: z.array(z.string()),
+    solved_vs: z.array(z.string()),
+    comeback: z.object({
+      eligible: z.boolean(),
+      paid_wins_today: z.number(),
+      paid_wins_left: z.number(),
+      win_coins: z.number(),
+    }),
+  }),
+  // Massive Upgrade Phase 1: the two titles, server-owned. Belt =
+  // skill title (Nova opens as House Champion, BOT); Crown = biggest
+  // real stack (HodlQueen opens at 2,500). Shot progress derives from
+  // the duel record; crown figures are free coins + BTC at cost.
+  titles: z.object({
+    belt: z.object({
+      holder_name: z.string(),
+      holder_is_bot: z.boolean(),
+      holder_is_you: z.boolean(),
+      defenses: z.number(),
+      since: z.string().nullable(),
+      defense_due_at: z.string().nullable(),
+      defense_deadline_at: z.string().nullable(),
+      challenger_name: z.string().nullable(),
+      defense_overdue: z.boolean(),
+    }),
+    shot: z.object({
+      streak: z.number(),
+      rivals_beaten: z.number(),
+      progress: z.number(),
+      qualified: z.boolean(),
+      qualified_via: z.string().nullable(),
+      power_rank: z.number().nullable(),
+      needs_different_rival: z.boolean(),
+    }),
+    crown: z.object({
+      holder_name: z.string(),
+      holder_is_bot: z.boolean(),
+      holder_is_you: z.boolean(),
+      holder_stack: z.number(),
+      player_stack: z.number(),
+      player_free_coins: z.number(),
+      player_position_cost: z.number(),
+      coins_to_crown: z.number(),
+      check_pending: z.boolean(),
+      since: z.string().nullable(),
+    }),
+    history: z.array(
+      z.object({
+        id: z.number(),
+        title: z.string(),
+        event: z.string(),
+        from_kind: z.string().nullable(),
+        from_name: z.string().nullable(),
+        to_kind: z.string(),
+        to_name: z.string(),
+        opponent: z.string().nullable(),
+        score: z.string().nullable(),
+        amount_from: z.number().nullable(),
+        amount_to: z.number().nullable(),
+        detail: z.string(),
+        created_at: z.string(),
+      }),
+    ),
+  }),
 });
 
 type StateResponse = z.infer<typeof stateResponse>;
 
 type DuelRow = typeof schema.duels.$inferSelect;
 
-// Record the bot rival's matched escrow. Rivals in this single-user
-// edition are bots (no human invite / deep link exists here), so the
-// accept step is: the named bot rival accepts and escrows a matching
-// wager on the game side. That escrow is written on the duel row AND
-// as a zero-amount ledger entry — zero because it is not the user's
-// money and must never move the user's balance; the row exists so
-// both sides of the pot are visible in the coin ledger. Idempotent.
+// Record the bot rival's matched escrow. Phase 1: the escrow is REAL
+// — the wager (plus a bounty the bot carries, which is the bot's own
+// money) leaves the bot's finite stack the moment it accepts, and
+// settlement pays back into that stack under the bot_stack_settled
+// claim. The zero-amount wallet ledger row stays so both sides of the
+// pot are visible in the player's coin ledger without moving the
+// player's balance; the bot-side move is ledgered in bot_wallet_txns.
+// Returns false when there is nothing to escrow (free rooms) or the
+// bot's stack cannot cover the stake — callers must then refuse
+// honestly rather than invent coins. Idempotent via bot_escrow_debited
+// (pre-Phase-1 rows with opponent_escrow already set are left alone:
+// their escrow was game-side and never debits a stack retroactively).
 async function recordBotEscrow(ctx: Ctx, d: DuelRow): Promise<boolean> {
-  if (d.opponentEscrow > 0) return false;
+  if (d.wager <= 0) return true; // comeback/title: free, no escrow either side
+  if (d.botEscrowDebited === 1) return true;
+  if (d.opponentEscrow > 0) return true; // legacy escrow, pre-stack
   const db = ctx.db<typeof schema>();
+  await ensureTitleFoundation(ctx);
+  const botBounty = d.bountyHolder === "opponent" ? d.bountyCoins : 0;
+  const debit = d.wager + botBounty;
+  const stackAfter = await moveBotStack(
+    ctx,
+    d.opponent,
+    -debit,
+    "escrow",
+    d.id,
+    `${canonicalRivalName(d.opponent)} (BOT) escrows ${d.wager} coins${botBounty > 0 ? ` plus its ${botBounty}-coin bounty` : ""} from its stack — pot ${d.wager * 2}`,
+  );
+  if (stackAfter == null) return false; // stack cannot cover the stake
   await db
     .update(schema.duels)
-    .set({ opponentEscrow: d.wager, opponentEscrowAt: new Date() })
+    .set({
+      opponentEscrow: d.wager,
+      opponentEscrowAt: new Date(),
+      botEscrowDebited: 1,
+      botBountyEscrow: botBounty,
+    })
     .where(eq(schema.duels.id, d.id));
+  d.opponentEscrow = d.wager;
+  d.botEscrowDebited = 1;
+  d.botBountyEscrow = botBounty;
   await db.insert(schema.walletTxns).values({
     type: "opponent_escrow",
     amount: 0,
-    label: `${d.opponent} (bot rival) accepted & matched escrow — ${d.wager} coins into the pot (bot side, not your wallet) · pot now ${d.wager * 2}`,
+    label: `${d.opponent} (bot rival) accepted & matched escrow — ${d.wager} coins from its own stack into the pot (bot side, not your wallet) · pot now ${d.wager * 2} · ${canonicalRivalName(d.opponent)} stack ${stackAfter.toLocaleString()}`,
   });
   return true;
 }
 
-// Ledger note when a voided duel releases the bot's escrow back to the
-// game side. Zero-amount for the same reason as recordBotEscrow.
+// Release a voided/cancelled duel's bot escrow back into the bot's
+// stack, exactly once (bot_stack_settled claim). Legacy escrow that
+// never debited a stack only gets the ledger note, as before.
 async function releaseBotEscrow(ctx: Ctx, d: DuelRow): Promise<void> {
-  if (d.opponentEscrow <= 0) return;
+  if (d.opponentEscrow <= 0 && d.botEscrowDebited !== 1) return;
   const db = ctx.db<typeof schema>();
+  if (d.botEscrowDebited === 1 && d.botStackSettled !== 1) {
+    const back = d.opponentEscrow + (d.botBountyEscrow ?? 0);
+    if (back > 0) {
+      await moveBotStack(
+        ctx,
+        d.opponent,
+        back,
+        "escrow_release",
+        d.id,
+        `${canonicalRivalName(d.opponent)} (BOT) escrow of ${back} coins released back to its stack — duel voided`,
+      );
+    }
+    await db
+      .update(schema.duels)
+      .set({ botStackSettled: 1 })
+      .where(eq(schema.duels.id, d.id));
+    d.botStackSettled = 1;
+  }
   await db.insert(schema.walletTxns).values({
     type: "opponent_escrow_release",
     amount: 0,
-    label: `${d.opponent} (bot rival) escrow of ${d.opponentEscrow} coins released — duel voided (bot side, not your wallet)`,
+    label: `${d.opponent} (bot rival) escrow of ${d.opponentEscrow} coins released back to its stack — duel voided (bot side, not your wallet)`,
   });
+}
+
+
+// ---------- sprint duel engine ----------
+// A sprint duel is self-contained: sealed opening (10s secret pick of
+// 0/25/50/100% in BTC, both sides fill at ONE live Coinbase price),
+// then a 3-minute sprint where both sides trade an isolated duel
+// portfolio with identical buying power (DUEL_BUYING_POWER duel
+// coins) — never the wallet, never the Trade-tab position, so wallet
+// size cannot buy an edge. Bot moves execute lazily on the live
+// room's poll (tickDuel) at the real spot price at that moment,
+// decided from the bot's published style + the price move since the
+// opening fill; they never read the player's pick or exposure.
+
+type DuelTradeRow = typeof schema.duelTrades.$inferSelect;
+type DuelTickRow = typeof schema.duelTicks.$inferSelect;
+
+async function loadDuel(ctx: Ctx, id: number): Promise<DuelRow | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.duels).where(eq(schema.duels.id, id));
+  return rows[0] ?? null;
+}
+
+// The four named bets, in the player's words. Server messages speak
+// these names, never bare percents.
+function betName(pct: number): string {
+  return pct <= 0 ? "Out" : pct <= 25 ? "¼ in" : pct <= 50 ? "½ in" : "All in";
+}
+function betDeltaName(deltaPct: number): string {
+  const d = Math.abs(Math.round(deltaPct));
+  return d >= 100 ? "all" : d >= 75 ? "¾" : d >= 50 ? "½" : "¼";
+}
+
+// Move one side's BTC exposure to targetPct of buying power at the
+// given live price. Mutates the in-memory duel row's portfolio fields
+// (the caller persists them) and records the trade row. Returns the
+// duel coins moved (0 when already at the target).
+async function applyExposureTrade(
+  ctx: Ctx,
+  d: DuelRow,
+  side: "you" | "opponent",
+  targetPct: number,
+  price: number,
+  kind: "sealed_open" | "buy" | "sell",
+): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const power = d.buyingPower || DUEL_BUYING_POWER;
+  const cash = side === "you" ? d.yourCash : d.oppCash;
+  const btc = side === "you" ? d.yourBtc : d.oppBtc;
+  const targetValue = (clampN(targetPct, 0, 100) / 100) * power;
+  const currentValue = btc * price;
+  let coins = 0;
+  let qty = 0;
+  let tradeKind: "sealed_open" | "buy" | "sell" = kind;
+  if (targetValue > currentValue + 0.01) {
+    coins = Math.min(targetValue - currentValue, cash);
+    if (coins <= 0.01) return 0;
+    qty = coins / price;
+    if (kind !== "sealed_open") tradeKind = "buy";
+    if (side === "you") {
+      d.yourCash = cash - coins;
+      d.yourBtc = btc + qty;
+    } else {
+      d.oppCash = cash - coins;
+      d.oppBtc = btc + qty;
+    }
+  } else if (currentValue > targetValue + 0.01) {
+    coins = Math.min(currentValue - targetValue, currentValue);
+    qty = coins / price;
+    if (kind !== "sealed_open") tradeKind = "sell";
+    if (side === "you") {
+      d.yourCash = cash + coins;
+      d.yourBtc = Math.max(0, btc - qty);
+    } else {
+      d.oppCash = cash + coins;
+      d.oppBtc = Math.max(0, btc - qty);
+    }
+  } else {
+    return 0;
+  }
+  await db.insert(schema.duelTrades).values({
+    duelId: d.id,
+    side,
+    kind: tradeKind,
+    coins: Math.round(coins * 100) / 100,
+    qty: round8(qty),
+    price,
+    qualifying: isQualifyingTrade(coins, power, tradeKind) ? 1 : 0,
+  });
+  return coins;
+}
+
+async function persistDuelPortfolio(ctx: Ctx, d: DuelRow): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.duels)
+    .set({
+      phase: d.phase,
+      yourCash: d.yourCash,
+      yourBtc: d.yourBtc,
+      oppCash: d.oppCash,
+      oppBtc: d.oppBtc,
+      botMovesDone: d.botMovesDone,
+      yourPickPct: d.yourPickPct,
+      oppPickPct: d.oppPickPct,
+      pickRevealedAt: d.pickRevealedAt,
+      openingPrice: d.openingPrice,
+      sprintStartedAt: d.sprintStartedAt,
+      sprintEndsAt: d.sprintEndsAt,
+    })
+    .where(eq(schema.duels.id, d.id));
+}
+
+async function recordDuelTick(
+  ctx: Ctx,
+  d: DuelRow,
+  price: number,
+  force = false,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  if (!force) {
+    const ticks = await db
+      .select()
+      .from(schema.duelTicks)
+      .where(eq(schema.duelTicks.duelId, d.id))
+      .orderBy(desc(schema.duelTicks.id))
+      .limit(1);
+    const last = ticks[0];
+    // Final bell: from the 2:50 order lock the room polls every
+    // second and ticks sample at that rate, so the final-10s
+    // settlement average is built from ~1 tick/sec of real prices.
+    const inFinalStretch =
+      d.sprintEndsAt != null &&
+      Date.now() >= d.sprintEndsAt.getTime() - (SPRINT_SECONDS - ORDER_LOCK_SEC) * 1000;
+    const minGapMs = inFinalStretch ? 900 : 1800;
+    if (last && Date.now() - last.createdAt.getTime() < minGapMs) return;
+  }
+  await db.insert(schema.duelTicks).values({
+    duelId: d.id,
+    price,
+    yourEquity: d.yourCash + d.yourBtc * price,
+    oppEquity: d.oppCash + d.oppBtc * price,
+  });
+}
+
+// Advance a sprint duel to "now": flip the sealed picks when the
+// clock hits zero (both fill at the same live price; the 3 minutes
+// start at the fill), execute any due bot moves at the live price,
+// and sample a tick for the sprint line. When Coinbase is
+// unreachable nothing advances and price comes back null — the duel
+// waits rather than filling at an invented price.
+async function tickDuel(
+  ctx: Ctx,
+  d: DuelRow,
+): Promise<{ duel: DuelRow; price: number | null; changed: boolean }> {
+  if (d.phase !== "sealed" && d.phase !== "live") {
+    return { duel: d, price: null, changed: false };
+  }
+  const now = Date.now();
+  if (d.phase === "sealed" && d.sealedEndsAt && now < d.sealedEndsAt.getTime()) {
+    const price = await fetchBtcSpotPrice();
+    return { duel: d, price, changed: false };
+  }
+  const price = await fetchBtcSpotPrice();
+  if (price == null) return { duel: d, price: null, changed: false };
+  let changed = false;
+  if (d.phase === "sealed") {
+    // Reveal: no pick = 0%. Both fills use this one price.
+    const yourPct = d.yourPickPct ?? 0;
+    const oppPct = d.oppPickPct ?? 0;
+    d.yourPickPct = yourPct;
+    d.oppPickPct = oppPct;
+    d.pickRevealedAt = new Date(now);
+    d.openingPrice = price;
+    d.phase = "live";
+    // Cards flip + shared fill price land first; the 3-minute clock
+    // starts REVEAL_PAUSE_MS later (duelTrade refuses until then).
+    d.sprintStartedAt = new Date(now + REVEAL_PAUSE_MS);
+    d.sprintEndsAt = new Date(now + REVEAL_PAUSE_MS + SPRINT_SECONDS * 1000);
+    await applyExposureTrade(ctx, d, "you", yourPct, price, "sealed_open");
+    await applyExposureTrade(ctx, d, "opponent", oppPct, price, "sealed_open");
+    await persistDuelPortfolio(ctx, d);
+    await recordDuelTick(ctx, d, price, true);
+    changed = true;
+  }
+  if (d.phase === "live" && d.sprintStartedAt && now >= d.sprintStartedAt.getTime()) {
+    const startMs = d.sprintStartedAt.getTime();
+    const moveOffsets = botMoveOffsetsSec(d.opponent);
+    while (
+      d.botMovesDone < moveOffsets.length &&
+      now >= startMs + (moveOffsets[d.botMovesDone] ?? 0) * 1000
+    ) {
+      const power = d.buyingPower || DUEL_BUYING_POWER;
+      const currentExposurePct = ((d.oppBtc * price) / power) * 100;
+      const priceMovePct =
+        d.openingPrice && d.openingPrice > 0
+          ? ((price - d.openingPrice) / d.openingPrice) * 100
+          : 0;
+      const target = botTargetPct({
+        opponent: d.opponent,
+        moveIndex: d.botMovesDone,
+        priceMovePct,
+        currentExposurePct,
+        seed: botSeed(d.id, d.opponent),
+      });
+      await applyExposureTrade(ctx, d, "opponent", target, price, "buy");
+      d.botMovesDone += 1;
+      changed = true;
+    }
+    if (changed) await persistDuelPortfolio(ctx, d);
+    await recordDuelTick(ctx, d, price);
+  }
+  return { duel: d, price, changed };
+}
+
+type SprintSideScore = {
+  equity: number;
+  returnPct: number;
+  points: number;
+  exposurePct: number;
+  // Taps = sealed pick above Out (its trade row) + exposure changes.
+  // Feeds the activity badge and the never-tapped forfeit only.
+  taps: number;
+  tapped: boolean;
+  parts: ReturnType<typeof scoreParts>["parts"];
+  baseTotal: number;
+};
+
+// Live/final score build-up for both sides at a given price, from
+// the stored duel portfolios, duel trades, and tick record.
+function sprintScores(
+  d: DuelRow,
+  trades: DuelTradeRow[],
+  ticks: DuelTickRow[],
+  price: number,
+): { you: SprintSideScore; opp: SprintSideScore } {
+  const power = d.buyingPower || DUEL_BUYING_POWER;
+  const side = (
+    cash: number,
+    btc: number,
+    sideKey: "you" | "opponent",
+    equities: number[],
+  ): SprintSideScore => {
+    const equity = cash + btc * price;
+    const returnPct = ((equity - power) / power) * 100;
+    const points = pointsFromReturnPct(returnPct);
+    const sideTrades = trades.filter((t) => t.side === sideKey);
+    const taps = sideTrades.length;
+    const tapped = sideTapped({
+      pickPct: sideKey === "you" ? d.yourPickPct : d.oppPickPct,
+      exposureChanges: sideTrades.filter((t) => t.kind !== "sealed_open").length,
+    });
+    const { parts, total } = scoreParts({
+      points,
+      riskRaw: riskRawFromEquities([...equities, equity], power),
+      consistencyRaw: consistencyRawFromEquities(equities, power),
+      taps,
+      winner: false,
+    });
+    return {
+      equity,
+      returnPct,
+      points,
+      exposurePct: ((btc * price) / power) * 100,
+      taps,
+      tapped,
+      parts,
+      baseTotal: total,
+    };
+  };
+  return {
+    you: side(d.yourCash, d.yourBtc, "you", ticks.map((t) => t.yourEquity)),
+    opp: side(d.oppCash, d.oppBtc, "opponent", ticks.map((t) => t.oppEquity)),
+  };
+}
+
+async function loadDuelTradesTicks(
+  ctx: Ctx,
+  duelId: number,
+): Promise<{ trades: DuelTradeRow[]; ticks: DuelTickRow[] }> {
+  const db = ctx.db<typeof schema>();
+  const [trades, ticks] = await Promise.all([
+    db
+      .select()
+      .from(schema.duelTrades)
+      .where(eq(schema.duelTrades.duelId, duelId))
+      .orderBy(asc(schema.duelTrades.id)),
+    db
+      .select()
+      .from(schema.duelTicks)
+      .where(eq(schema.duelTicks.duelId, duelId))
+      .orderBy(asc(schema.duelTicks.id)),
+  ]);
+  return { trades, ticks };
+}
+
+function tickPoints(ticks: DuelTickRow[]): DuelTickPoint[] {
+  return ticks.map((t) => ({
+    tMs: t.createdAt.getTime(),
+    price: t.price,
+    yourEquity: t.yourEquity,
+    oppEquity: t.oppEquity,
+  }));
+}
+
+// The 2:30 holdings snapshot, derived exactly from the stored record:
+// each side's BTC quantity from its duel trades at or before the
+// snapshot mark, priced at the sampled tick nearest the mark. Null
+// before the mark, and null if no tick landed near it (the UI says
+// the snapshot was missed rather than inventing holdings).
+function duelSnapshot(
+  d: DuelRow,
+  trades: DuelTradeRow[],
+  ticks: DuelTickRow[],
+  nowMs: number,
+): { yourExposurePct: number; oppExposurePct: number; price: number } | null {
+  if (!d.sprintStartedAt) return null;
+  const markMs = d.sprintStartedAt.getTime() + SNAPSHOT_SEC * 1000;
+  const done = d.status === "completed" || d.status === "void";
+  if (!done && nowMs < markMs) return null;
+  let best: DuelTickRow | null = null;
+  for (const t of ticks) {
+    const dt = Math.abs(t.createdAt.getTime() - markMs);
+    if (dt > 8000) continue;
+    if (!best || dt < Math.abs(best.createdAt.getTime() - markMs)) best = t;
+  }
+  if (!best) return null;
+  const power = d.buyingPower || DUEL_BUYING_POWER;
+  const qtyAt = (side: "you" | "opponent") =>
+    trades
+      .filter((t) => t.side === side && t.createdAt.getTime() <= markMs)
+      .reduce(
+        (s, t) => s + (t.kind === "sell" ? -t.qty : t.qty),
+        0,
+      );
+  const exposure = (side: "you" | "opponent") =>
+    clampN(((Math.max(0, qtyAt(side)) * best.price) / power) * 100, 0, 100);
+  return {
+    yourExposurePct: exposure("you"),
+    oppExposurePct: exposure("opponent"),
+    price: best.price,
+  };
+}
+
+// Shared creation guards: 5 duels/hour and 3 games per opponent per
+// 24h (series games count, void games don't). Returns the refusal
+// message, or null when creation may proceed.
+function duelCreationRefusal(
+  allDuels: DuelRow[],
+  opponent: string,
+  nowMs: number,
+  opts?: { skipOpponentCap?: boolean },
+): string | null {
+  const createdLastHour = allDuels.filter(
+    (d) => nowMs - d.createdAt.getTime() < 3600_000,
+  ).length;
+  if (createdLastHour >= MAX_DUELS_PER_HOUR) {
+    return "Rate limit: 5 duels per hour max (blueprint anti-abuse). Your existing duels are untouched — try again in a bit.";
+  }
+  if (!opts?.skipOpponentCap && opponentCapReached(opponentGamesLast24h(allDuels, opponent, nowMs))) {
+    return `You've played ${opponent} 3 times in the last 24 hours — that's the per-opponent cap (a full best-of-3 series). Pick another rival, or run it back tomorrow. No coins moved.`;
+  }
+  return null;
+}
+
+
+// --- Stage 3: bank, bounty, streaks, rivalry -----------------------
+// All derived from the stored duel record. A bot's daily bank is its
+// NET loss to the player this Detroit day: standard wins cost it the
+// wager (plus a bounty it carried), losses to it refill the bank,
+// comeback wins cost it 25. Creation refuses a stake whose worst
+// case would push net loss past 500, so the cap can never be crossed
+// by settlement — and an emptied bank rests the bot until tomorrow.
+function completedDuels(all: DuelRow[]): DuelRow[] {
+  return all
+    .filter((d) => d.status === "completed" && d.winner != null)
+    .sort((a, b) => a.id - b.id);
+}
+function vsOpponent(all: DuelRow[], opponent: string): DuelRow[] {
+  const key = opponent.trim().toLowerCase();
+  return completedDuels(all).filter((d) => d.opponent.trim().toLowerCase() === key);
+}
+function recordRows(all: DuelRow[]): DuelRecordRow[] {
+  return all.map((d) => ({
+    opponent: d.opponent,
+    status: d.status,
+    winner: d.winner,
+    wager: d.wager,
+    kind: d.kind,
+    bountyCoins: d.bountyCoins,
+    bountyHolder: d.bountyHolder,
+    completedDayKey: d.completedAt ? detroitDayKey(d.completedAt) : null,
+  }));
+}
+function playerWinStreak(all: DuelRow[]): number {
+  return winStreak(recordRows(all), "you");
+}
+function botWinStreakVs(all: DuelRow[], opponent: string): number {
+  return winStreak(recordRows(all), "opponent", opponent);
+}
+function botBank(all: DuelRow[], opponent: string, dayKey: string) {
+  return bankState(recordRows(all), opponent, dayKey);
+}
+function bountyPaidToday(all: DuelRow[], opponent: string, dayKey: string): boolean {
+  return recordRows(all).some(
+    (d) =>
+      d.opponent.trim().toLowerCase() === opponent.trim().toLowerCase() &&
+      (d.bountyCoins ?? 0) > 0 &&
+      d.bountyHolder != null &&
+      d.winner !== d.bountyHolder &&
+      d.status === "completed" &&
+      d.completedDayKey === dayKey,
+  );
+}
+function bountyForNewDuel(all: DuelRow[], opponent: string, wager: number, dayKey: string) {
+  return bountyDecision(recordRows(all), opponent, wager, dayKey);
+}
+function botWorstCaseLoss(
+  wager: number,
+  bounty: { holder: string; coins: number } | null,
+): number {
+  return wager + (bounty?.holder === "opponent" ? bounty.coins : 0) -
+    (bounty?.holder === "you" ? bounty.coins : 0);
+}
+function comebackPaidWinsToday(all: DuelRow[], dayKey: string): number {
+  return comebackPaidWinsOnDay(recordRows(all), dayKey);
+}
+const RIVAL_NAMES = ["Nova", "BearTrap", "KasKing", "SteadyEddie", "PixelPete", "HodlQueen"];
+function duelMeta(all: DuelRow[], balance: number, wallets: BotWalletRow[] = []) {
+  const dayKey = detroitDayKey(new Date());
+  const titles = new Set<string>();
+  for (const d of all) {
+    for (const t of (d.earnedTitles ?? "").split(",")) if (t) titles.add(t);
+    if (d.bankBroken === 1) titles.add("bank_breaker");
+  }
+  // Solved is a standing title: leading any rival by 3.
+  const solvedVs: string[] = [];
+  const rivals = RIVAL_NAMES.map((name) => {
+    const meetings = vsOpponent(all, name);
+    const wins = meetings.filter((d) => d.winner === "you").length;
+    const losses = meetings.length - wins;
+    const status = rivalryStatus(wins, losses);
+    if (status === "solved") solvedVs.push(name);
+    const bank = botBank(all, name, dayKey);
+    const last = meetings[meetings.length - 1];
+    const margin =
+      last && last.yourPoints != null && last.oppPoints != null
+        ? Math.round(Math.abs(last.yourPoints - last.oppPoints) * 10) / 10
+        : last && last.yourScore != null && last.oppScore != null
+          ? Math.round(Math.abs(last.yourScore - last.oppScore) * 10) / 10
+          : null;
+    const memory = !last
+      ? "First meeting — no history yet."
+      : last.winner === "you"
+        ? `You beat ${name} last time${margin != null ? ` by ${margin} points` : ""}.`
+        : `${name} beat you last time${margin != null ? ` by ${margin} points` : ""}.`;
+    const botStreak = botWinStreakVs(all, name);
+    return {
+      name,
+      style: botStyleFor(name).style,
+      habit: botStyleFor(name).habit,
+      bank_remaining: bank.remaining,
+      bank_lost: bank.lost,
+      bank_total: BOT_DAILY_BANK,
+      resting: bank.resting,
+      wins,
+      losses,
+      meetings: meetings.length,
+      rivalry: status,
+      memory,
+      bot_streak: botStreak,
+      bounty_on_bot: botStreak >= BOUNTY_MIN_STREAK && !bountyPaidToday(all, name, dayKey),
+      stack: wallets.find((w) => w.name === name)?.stack ?? 0,
+      seeded_stack: wallets.find((w) => w.name === name)?.seededStack ?? 0,
+    };
+  });
+  if (solvedVs.length > 0) titles.add("solved");
+  const paidWins = comebackPaidWinsToday(all, dayKey);
+  return {
+    rivals,
+    player_streak: playerWinStreak(all),
+    best_win_streak: bestWinStreak(recordRows(all), "you"),
+    titles: [...titles],
+    solved_vs: solvedVs,
+    comeback: {
+      eligible: balance < COMEBACK_WALLET_UNDER,
+      paid_wins_today: paidWins,
+      paid_wins_left: Math.max(0, COMEBACK_MAX_PAID_WINS_PER_DAY - paidWins),
+      win_coins: COMEBACK_WIN_COINS,
+    },
+  };
+}
+
+// Stage 3 creation guards for a standard (wagered) duel: quarter
+// rule, bot bank (resting / stake would cross the 500 daily cap).
+// Returns the refusal, or the bounty this duel carries.
+function standardCreationCheck(
+  all: DuelRow[],
+  opponent: string,
+  wager: number,
+  balance: number,
+  botStack: number | null = null,
+): { refusal: string } | { bounty: ReturnType<typeof bountyForNewDuel> } {
+  if (!quarterRuleOk(balance, wager)) {
+    return {
+      refusal: `Quarter rule: a ${wager}-coin stake needs ${quarterRequirement(wager).toLocaleString()} coins in your wallet (stake at most 25% of your wallet) — you have ${balance.toLocaleString()} free. No coins moved.`,
+    };
+  }
+  const dayKey = detroitDayKey(new Date());
+  const bank = botBank(all, opponent, dayKey);
+  if (bank.resting) {
+    return {
+      refusal: `${opponent}'s bank is broken — it has lost its 500 coins for today and rests until tomorrow. Pick another rival. No coins moved.`,
+    };
+  }
+  const bounty = bountyForNewDuel(all, opponent, wager, dayKey);
+  // Phase 1: the bot's real finite stack must cover the stake (plus a
+  // bounty it carries). No top-ups — a short stack honestly cannot
+  // take the room.
+  if (botStack != null) {
+    const botNeeds = wager + (bounty?.holder === "opponent" ? bounty.coins : 0);
+    if (botStack < botNeeds) {
+      return {
+        refusal: `${opponent} (BOT) has ${botStack.toLocaleString()} coins in its stack — it cannot cover a ${wager}-coin stake${bounty?.holder === "opponent" ? ` plus its ${bounty.coins}-coin bounty` : ""}. Stake ${botStack.toLocaleString()} or less, or pick another rival. No coins moved.`,
+      };
+    }
+  }
+  const worst = botWorstCaseLoss(wager, bounty);
+  if (worst > bank.remaining) {
+    return {
+      refusal: `${opponent} has ${bank.remaining} coins left in today's bank — a ${wager}-coin stake${bounty?.holder === "opponent" ? ` plus its ${bounty.coins}-coin bounty` : ""} could take ${worst}, past the 500-a-day cap. Stake ${bank.remaining} or less, or pick another rival. No coins moved.`,
+    };
+  }
+  return { bounty };
+}
+
+// Put a duel into the sealed opening: bot escrow matched, identical
+// buying power both sides, the bot's secret pick generated now from
+// its style + seed (never from the player's pick), 10s sealed clock
+// (plus the VS-intro grace the client plays over the transition).
+async function beginSealedOpening(ctx: Ctx, d: DuelRow): Promise<DuelRow | null> {
+  const db = ctx.db<typeof schema>();
+  const escrowed = await recordBotEscrow(ctx, d);
+  if (!escrowed) return null; // bot stack cannot cover the stake
+  const now = Date.now();
+  const patch = {
+    status: "active" as const,
+    phase: "sealed" as const,
+    buyingPower: DUEL_BUYING_POWER,
+    yourCash: DUEL_BUYING_POWER,
+    yourBtc: 0,
+    oppCash: DUEL_BUYING_POWER,
+    oppBtc: 0,
+    botMovesDone: 0,
+    yourPickPct: null,
+    oppPickPct: botPickPct(d.opponent, botSeed(d.id, d.opponent)),
+    pickRevealedAt: null,
+    openingPrice: null,
+    sprintStartedAt: null,
+    sprintEndsAt: null,
+    settlementPrice: null,
+    settlementTickCount: null,
+    acceptedAt: new Date(now),
+    acceptDeadlineAt: new Date(now + 30_000),
+    sealedEndsAt: new Date(now + (SEALED_SECONDS + 1.2) * 1000),
+  };
+  await db.update(schema.duels).set(patch).where(eq(schema.duels.id, d.id));
+  return { ...d, ...patch, opponentEscrow: d.wager };
 }
 
 // Write only the profile's cosmetic columns (ring color, card
@@ -398,8 +1341,623 @@ async function applyCosmeticEquip(ctx: Ctx, item: CosmeticItem): Promise<void> {
   }
 }
 
+// ---------- Massive Upgrade Phase 1: bot wallets + title ledger ----------
+// Server foundation for the two titles (FINAL v1 merge record,
+// 2026-12-13). The six named rivals hold REAL finite coin stacks,
+// seeded once at the published opening amounts. After seeding a stack
+// moves ONLY through duel escrow/settlement — no top-ups in a season,
+// so the Richest Crown can never be bought. The 500/day bot bank cap
+// (derived, above) is a separate limit and stays exactly as-is.
+//
+// Where house coins come from (so bot stacks stay honest): the
+// Comeback room's +25, quest/pick/quiz rewards, and the starter grant
+// are paid by the league HOUSE, never debited from a bot stack. A
+// bounty a bot carries IS the bot's money: it escrows out of its stack
+// with the wager and pays the player only by leaving that stack. A
+// bounty the player carries escrows from the player's wallet (as
+// before) and credits the bot's stack when the bot collects it.
+//
+// Champion Belt: Nova opens as House Champion, 0 defenses, BOT-tagged
+// everywhere. A title shot is earned with 3 straight wagered-duel wins
+// against 2+ different rivals (Comeback/title games never count — the
+// shot can't be farmed free) OR the #1 Power Ranking. The title fight
+// is a free best-of-3 series vs the holder (run-it-back mechanics, no
+// escrow either side). Winning transfers the belt and resets defenses
+// to 0; every transfer is a permanent title_history row. While the
+// player holds it, a defense is due 3 days after the title fight with
+// 7 more days to play it, or the belt returns to the house (Nova) with
+// a permanent history entry. Losing a title fight/defense transfers
+// the belt to that bot and resets the shot streak (epoch move).
+//
+// Richest Crown: HodlQueen opens holding at 2,500. Crown value = free
+// coins + open BTC position AT COST (never live-marked, so price ticks
+// never flip it). Checked ONLY when a duel settles or a sale closes.
+// Ties stay with the holder; strictly greater takes it (2,501 takes it
+// from 2,500). Transfers are recorded permanently with amounts.
+
+const BOT_OPENING_STACKS: Array<{ name: string; stack: number }> = [
+  { name: "Nova", stack: 1800 },
+  { name: "BearTrap", stack: 1200 },
+  { name: "KasKing", stack: 1000 },
+  { name: "SteadyEddie", stack: 800 },
+  { name: "PixelPete", stack: 650 },
+  { name: "HodlQueen", stack: 2500 },
+];
+const HOUSE_CHAMPION = "Nova";
+const CROWN_OPENING_HOLDER = "HodlQueen";
+const CROWN_OPENING_STACK = 2500;
+const DEFENSE_DUE_DAYS = 3;
+const DEFENSE_GRACE_DAYS = 7;
+
+type BotWalletRow = typeof schema.botWallets.$inferSelect;
+type TitleStateRow = typeof schema.titleState.$inferSelect;
+
+function isLeagueRival(name: string): boolean {
+  return BOT_OPENING_STACKS.some(
+    (b) => b.name.toLowerCase() === name.trim().toLowerCase(),
+  );
+}
+function canonicalRivalName(name: string): string {
+  const hit = BOT_OPENING_STACKS.find(
+    (b) => b.name.toLowerCase() === name.trim().toLowerCase(),
+  );
+  return hit?.name ?? name.trim();
+}
+
+// Seed bot wallets + title state exactly once. Idempotent: existing
+// rows are never rewritten, so re-running (every read calls this)
+// changes nothing, and the player's own rows are never touched.
+async function ensureTitleFoundation(ctx: Ctx): Promise<{
+  wallets: BotWalletRow[];
+  title: TitleStateRow;
+}> {
+  const db = ctx.db<typeof schema>();
+  let wallets = await db.select().from(schema.botWallets);
+  for (const opening of BOT_OPENING_STACKS) {
+    if (wallets.some((w) => w.name === opening.name)) continue;
+    await db.insert(schema.botWallets).values({
+      name: opening.name,
+      style: botStyleFor(opening.name).style,
+      stack: opening.stack,
+      seededStack: opening.stack,
+    });
+    await db.insert(schema.botWalletTxns).values({
+      botName: opening.name,
+      duelId: null,
+      type: "seed",
+      amount: opening.stack,
+      balanceAfter: opening.stack,
+      label: `${opening.name} (BOT) opens the season with a ${opening.stack.toLocaleString()}-coin stack — finite, no top-ups`,
+    });
+  }
+  wallets = await db.select().from(schema.botWallets);
+  let titleRows = await db.select().from(schema.titleState);
+  if (titleRows.length === 0) {
+    const now = new Date();
+    await db.insert(schema.titleState).values({
+      id: 1,
+      beltHolderKind: "bot",
+      beltHolderName: HOUSE_CHAMPION,
+      beltDefenses: 0,
+      beltSince: now,
+      crownHolderKind: "bot",
+      crownHolderName: CROWN_OPENING_HOLDER,
+      crownStack: CROWN_OPENING_STACK,
+      crownSince: now,
+    });
+    await db.insert(schema.titleHistory).values([
+      {
+        title: "belt",
+        event: "opened",
+        fromKind: null,
+        fromName: null,
+        toKind: "bot",
+        toName: HOUSE_CHAMPION,
+        opponent: null,
+        score: null,
+        detail: `${HOUSE_CHAMPION} (BOT) opens as House Champion — a belt you take beats one you pick up. 0 defenses.`,
+      },
+      {
+        title: "crown",
+        event: "opened",
+        fromKind: null,
+        fromName: null,
+        toKind: "bot",
+        toName: CROWN_OPENING_HOLDER,
+        opponent: null,
+        score: null,
+        amountFrom: null,
+        amountTo: CROWN_OPENING_STACK,
+        detail: `${CROWN_OPENING_HOLDER} (BOT) opens holding the Richest Crown at ${CROWN_OPENING_STACK.toLocaleString()} coins — ${(
+          CROWN_OPENING_STACK + 1
+        ).toLocaleString()} takes it.`,
+      },
+    ]);
+    titleRows = await db.select().from(schema.titleState);
+  }
+  const title = titleRows[0];
+  if (!title) throw new Error("Title state failed to seed.");
+  return { wallets, title };
+}
+
+async function botStackOf(ctx: Ctx, name: string): Promise<number | null> {
+  const { wallets } = await ensureTitleFoundation(ctx);
+  const row = wallets.find(
+    (w) => w.name.toLowerCase() === name.trim().toLowerCase(),
+  );
+  return row?.stack ?? null;
+}
+
+// Move coins into/out of a bot stack with a ledger row. Returns the
+// new stack, or null when the bot is unknown or a debit would take
+// the stack negative (stacks are finite — never invented).
+async function moveBotStack(
+  ctx: Ctx,
+  name: string,
+  delta: number,
+  type: string,
+  duelId: number | null,
+  label: string,
+): Promise<number | null> {
+  const db = ctx.db<typeof schema>();
+  const canonical = canonicalRivalName(name);
+  const rows = await db
+    .select()
+    .from(schema.botWallets)
+    .where(eq(schema.botWallets.name, canonical));
+  const row = rows[0];
+  if (!row) return null;
+  const next = row.stack + delta;
+  if (next < 0) return null;
+  await db
+    .update(schema.botWallets)
+    .set({ stack: next, updatedAt: new Date() })
+    .where(eq(schema.botWallets.name, canonical));
+  await db.insert(schema.botWalletTxns).values({
+    botName: canonical,
+    duelId,
+    type,
+    amount: delta,
+    balanceAfter: next,
+    label,
+  });
+  return next;
+}
+
+// The player's crown stack: free coins + open BTC position at cost
+// basis (qty × avg cost, rounded to whole coins). Never live-marked.
+async function playerCrownStack(ctx: Ctx): Promise<{
+  free: number;
+  positionCost: number;
+  stack: number;
+  handle: string;
+}> {
+  const db = ctx.db<typeof schema>();
+  const [walletRows, positionRows, profileRows] = await Promise.all([
+    db.select().from(schema.wallet),
+    db.select().from(schema.positions),
+    db.select().from(schema.playerProfile),
+  ]);
+  const free = walletRows[0]?.balance ?? 0;
+  const positionCost = Math.round(
+    positionRows
+      .filter((p) => p.symbol.toUpperCase() === "BTC" && p.qty > 0)
+      .reduce((sum, p) => sum + p.qty * p.avgCost, 0),
+  );
+  return {
+    free,
+    positionCost,
+    stack: free + positionCost,
+    handle: profileRows[0]?.handle?.trim() || "You",
+  };
+}
+
+// Crown check — runs ONLY when a duel settles or a sale closes (the
+// callers are the settle path and the sell paths; reads never check).
+// Strictly greater than the holder's current stack takes the crown;
+// ties stay. Returns a plain-words note when the crown moved (or the
+// holder's recorded stack refreshed), else null.
+async function runCrownCheck(
+  ctx: Ctx,
+  trigger: "duel_settle" | "sale_close",
+): Promise<string | null> {
+  const db = ctx.db<typeof schema>();
+  const { wallets, title } = await ensureTitleFoundation(ctx);
+  const player = await playerCrownStack(ctx);
+  type Seat = { kind: "you" | "bot"; name: string; stack: number };
+  const seats: Seat[] = [
+    { kind: "you", name: player.handle, stack: player.stack },
+    ...wallets.map((w) => ({
+      kind: "bot" as const,
+      name: w.name,
+      stack: w.stack,
+    })),
+  ];
+  const holderSeat =
+    seats.find(
+      (s) =>
+        s.kind === title.crownHolderKind &&
+        (s.kind === "you" ||
+          s.name.toLowerCase() === title.crownHolderName.toLowerCase()),
+    ) ?? seats[0];
+  if (!holderSeat) return null;
+  const best = crownTransfer(seats, title.crownHolderKind, title.crownHolderName);
+  if (best) {
+    const now = new Date();
+    await db
+      .update(schema.titleState)
+      .set({
+        crownHolderKind: best.kind,
+        crownHolderName: best.name,
+        crownStack: best.stack,
+        crownSince: now,
+        updatedAt: now,
+      })
+      .where(eq(schema.titleState.id, 1));
+    await db.insert(schema.titleHistory).values({
+      title: "crown",
+      event: "transferred",
+      fromKind: holderSeat.kind,
+      fromName: holderSeat.name,
+      toKind: best.kind,
+      toName: best.name,
+      opponent: holderSeat.name,
+      amountFrom: holderSeat.stack,
+      amountTo: best.stack,
+      detail: `${best.name}${best.kind === "bot" ? " (BOT)" : ""} takes the Richest Crown at ${best.stack.toLocaleString()} coins, past ${holderSeat.name}${holderSeat.kind === "bot" ? " (BOT)" : ""} at ${holderSeat.stack.toLocaleString()} — checked when ${trigger === "duel_settle" ? "a duel settled" : "a sale closed"}.`,
+    });
+    ctx.invalidateQueries();
+    return best.kind === "you"
+      ? `Richest Crown is yours — your stack of ${best.stack.toLocaleString()} coins passed ${holderSeat.name} (BOT) at ${holderSeat.stack.toLocaleString()}.`
+      : `Richest Crown moves to ${best.name} (BOT) at ${best.stack.toLocaleString()} coins.`;
+  }
+  // No transfer: refresh the holder's recorded stack so the chase
+  // meter always counts from the last checked figure.
+  if (title.crownStack !== holderSeat.stack) {
+    await db
+      .update(schema.titleState)
+      .set({ crownStack: holderSeat.stack, updatedAt: new Date() })
+      .where(eq(schema.titleState.id, 1));
+  }
+  return null;
+}
+
+// Title-shot progress, derived from the duel record: trailing wins in
+// completed WAGERED duels after the shot epoch (Comeback and title
+// games never count, voids don't break the streak). Qualified at 3+
+// straight wins against 2+ different rivals, or #1 Power Ranking.
+function titleShotProgress(
+  allDuels: DuelRow[],
+  epochAfterDuelId: number,
+  youMmr: number,
+): {
+  streak: number;
+  rivalsBeaten: number;
+  progress: number;
+  qualified: boolean;
+  qualifiedVia: string | null;
+  powerRank: number | null;
+  needsDifferentRival: boolean;
+} {
+  const { streak, rivalsBeaten } = shotStreak(allDuels, epochAfterDuelId);
+  const rivals = { size: rivalsBeaten };
+  const rankings = powerRankings(allDuels, youMmr);
+  const yourRow = rankings.rows.find((r) => r.you);
+  const powerRank = yourRow?.power_rank ?? null;
+  const byStreak = streak >= 3 && rivals.size >= 2;
+  const byPower = powerRank === 1;
+  return {
+    streak,
+    rivalsBeaten: rivals.size,
+    progress: Math.min(streak, 3),
+    qualified: byStreak || byPower,
+    qualifiedVia: byStreak ? "streak" : byPower ? "power_ranking" : null,
+    powerRank,
+    needsDifferentRival: streak >= 3 && rivals.size < 2,
+  };
+}
+
+// Next defense challenger: the best bot the player has not yet beaten
+// for the title, then by ranking (Power Rankings order among bots,
+// MMR card order as the fallback). Bots the player already beat for
+// the belt only come back once every other bot has had its shot.
+async function nextChallenger(ctx: Ctx, allDuels: DuelRow[], youMmr: number): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const history = await db.select().from(schema.titleHistory);
+  const beatenForTitle = new Set(
+    history
+      .filter(
+        (h) =>
+          h.title === "belt" &&
+          h.toKind === "you" &&
+          (h.event === "won" || h.event === "defended") &&
+          h.opponent,
+      )
+      .map((h) => canonicalRivalName(h.opponent ?? "")),
+  );
+  const rankings = powerRankings(allDuels, youMmr);
+  const rankedBots = rankings.rows
+    .filter((r) => r.bot && r.power_rank != null)
+    .sort((a, b) => (a.power_rank ?? 99) - (b.power_rank ?? 99))
+    .map((r) => r.name);
+  const mmrOrder = [...BOT_LEAGUE_CARDS]
+    .sort((a, b) => b.mmr - a.mmr)
+    .map((c) => c.name);
+  const order = [...rankedBots, ...mmrOrder.filter((n) => !rankedBots.includes(n))];
+  return order.find((n) => !beatenForTitle.has(n)) ?? order[0] ?? HOUSE_CHAMPION;
+}
+
+// If the player holds the belt and the defense deadline has passed
+// with no defense series in progress, the belt returns to the house
+// (Nova) with a permanent history entry. Lazy, like daily-pick
+// settlement: checked on title reads and title-fight creation.
+async function expireDefenseIfDue(ctx: Ctx): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const { title } = await ensureTitleFoundation(ctx);
+  if (title.beltHolderKind !== "you" || !title.defenseDeadlineAt) return false;
+  if (Date.now() <= title.defenseDeadlineAt.getTime()) return false;
+  const allDuels = await db.select().from(schema.duels);
+  // A defense series between games is still being played — the
+  // belt never returns to the house mid-series.
+  const defenseGames = allDuels.filter(
+    (d) => d.kind === "title" && d.titleKind === "defense" && d.seriesId != null,
+  );
+  const latestDefense = [...defenseGames].sort((x, y) => y.id - x.id)[0];
+  const defenseInProgress =
+    latestDefense != null &&
+    !seriesState(
+      defenseGames.filter((d) => d.seriesId === latestDefense.seriesId),
+    ).decided;
+  if (defenseInProgress) return false;
+  const player = await playerCrownStack(ctx);
+  const now = new Date();
+  // The shot epoch moves to the latest duel so the returning champion
+  // re-earns the shot from scratch.
+  const maxDuelId = allDuels.reduce((m, d) => Math.max(m, d.id), 0);
+  await db
+    .update(schema.titleState)
+    .set({
+      beltHolderKind: "bot",
+      beltHolderName: HOUSE_CHAMPION,
+      beltDefenses: 0,
+      beltSince: now,
+      defenseDueAt: null,
+      defenseDeadlineAt: null,
+      challengerName: null,
+      shotResetAfterDuelId: Math.max(title.shotResetAfterDuelId, maxDuelId),
+      updatedAt: now,
+    })
+    .where(eq(schema.titleState.id, 1));
+  await db.insert(schema.titleHistory).values({
+    title: "belt",
+    event: "returned_to_house",
+    fromKind: "you",
+    fromName: player.handle,
+    toKind: "bot",
+    toName: HOUSE_CHAMPION,
+    opponent: title.challengerName,
+    score: null,
+    detail: `Defense not played within ${DEFENSE_GRACE_DAYS} days of the due date — the Champion Belt returns to the house (${HOUSE_CHAMPION}, BOT). ${title.beltDefenses} defense${title.beltDefenses === 1 ? "" : "s"} on record.`,
+  });
+  ctx.invalidateQueries();
+  return true;
+}
+
+// A title series just decided (called from settlement after the
+// deciding game lands). Transfers/defends the belt, schedules the
+// next defense, resets the shot epoch, and writes permanent history.
+// Returns a plain-words note for the settlement message.
+async function settleTitleSeries(
+  ctx: Ctx,
+  decidingDuel: DuelRow,
+  seriesGames: DuelRow[],
+): Promise<string | null> {
+  const db = ctx.db<typeof schema>();
+  const { title } = await ensureTitleFoundation(ctx);
+  const state = seriesState(seriesGames);
+  if (!state.decided || !state.seriesWinner) return null;
+  const player = await playerCrownStack(ctx);
+  const bot = canonicalRivalName(decidingDuel.opponent);
+  const score = `${state.yourWins}–${state.oppWins}`;
+  const now = new Date();
+  const dueAt = new Date(now.getTime() + DEFENSE_DUE_DAYS * 24 * 3600_000);
+  const deadlineAt = new Date(
+    dueAt.getTime() + DEFENSE_GRACE_DAYS * 24 * 3600_000,
+  );
+  const allDuels = await db.select().from(schema.duels);
+  const walletRows = await db.select().from(schema.wallet);
+  const youMmr = walletRows[0]?.mmr ?? 1000;
+
+  if (state.seriesWinner === "you" && decidingDuel.titleKind === "shot") {
+    const challenger = await nextChallenger(ctx, allDuels, youMmr);
+    await db
+      .update(schema.titleState)
+      .set({
+        beltHolderKind: "you",
+        beltHolderName: player.handle,
+        beltDefenses: 0,
+        beltSince: now,
+        defenseDueAt: dueAt,
+        defenseDeadlineAt: deadlineAt,
+        challengerName: challenger,
+        shotResetAfterDuelId: Math.max(
+          title.shotResetAfterDuelId,
+          decidingDuel.id,
+        ),
+        updatedAt: now,
+      })
+      .where(eq(schema.titleState.id, 1));
+    await db.insert(schema.titleHistory).values({
+      title: "belt",
+      event: "won",
+      fromKind: "bot",
+      fromName: bot,
+      toKind: "you",
+      toName: player.handle,
+      opponent: bot,
+      score,
+      detail: `${player.handle} took the Champion Belt from ${bot} (BOT), ${score} in the title fight. Defenses reset to 0; first defense due in ${DEFENSE_DUE_DAYS} days vs ${challenger} (BOT).`,
+    });
+    ctx.invalidateQueries();
+    return `NEW CHAMPION — you took the belt from ${bot} (BOT), ${score}. First defense due in ${DEFENSE_DUE_DAYS} days vs ${challenger} (BOT).`;
+  }
+  if (state.seriesWinner === "you" && decidingDuel.titleKind === "defense") {
+    const defenses = title.beltDefenses + 1;
+    const challenger = await nextChallenger(ctx, allDuels, youMmr);
+    await db
+      .update(schema.titleState)
+      .set({
+        beltDefenses: defenses,
+        defenseDueAt: dueAt,
+        defenseDeadlineAt: deadlineAt,
+        challengerName: challenger,
+        updatedAt: now,
+      })
+      .where(eq(schema.titleState.id, 1));
+    await db.insert(schema.titleHistory).values({
+      title: "belt",
+      event: "defended",
+      fromKind: "you",
+      fromName: player.handle,
+      toKind: "you",
+      toName: player.handle,
+      opponent: bot,
+      score,
+      detail: `${player.handle} defended the Champion Belt vs ${bot} (BOT), ${score} — defense #${defenses}. Next defense due in ${DEFENSE_DUE_DAYS} days vs ${challenger} (BOT).`,
+    });
+    ctx.invalidateQueries();
+    return `STILL CHAMPION — defense #${defenses} banked vs ${bot} (BOT), ${score}. Next defense due in ${DEFENSE_DUE_DAYS} days vs ${challenger} (BOT).`;
+  }
+  // The bot took the series: on a shot the holder keeps the belt; on a
+  // defense the challenger takes it. Either way defenses reset to 0
+  // for the bot holder and the player's shot streak resets.
+  const wasDefense = decidingDuel.titleKind === "defense";
+  await db
+    .update(schema.titleState)
+    .set({
+      beltHolderKind: "bot",
+      beltHolderName: bot,
+      beltDefenses: 0,
+      beltSince: wasDefense ? now : title.beltSince,
+      defenseDueAt: null,
+      defenseDeadlineAt: null,
+      challengerName: null,
+      shotResetAfterDuelId: Math.max(
+        title.shotResetAfterDuelId,
+        decidingDuel.id,
+      ),
+      updatedAt: now,
+    })
+    .where(eq(schema.titleState.id, 1));
+  await db.insert(schema.titleHistory).values({
+    title: "belt",
+    event: wasDefense ? "lost" : "defended",
+    fromKind: wasDefense ? "you" : "bot",
+    fromName: wasDefense ? player.handle : bot,
+    toKind: "bot",
+    toName: bot,
+    opponent: bot,
+    score,
+    detail: wasDefense
+      ? `${bot} (BOT) took the Champion Belt from ${player.handle}, ${score} in the defense. Defenses reset to 0; the shot must be re-earned.`
+      : `${bot} (BOT) defended the Champion Belt vs ${player.handle}, ${score} in the title fight. The shot streak resets — earn it again.`,
+  });
+  ctx.invalidateQueries();
+  return wasDefense
+    ? `${bot} (BOT) took the belt, ${score}. Respect — the shot resets; earn it again.`
+    : `${bot} (BOT) keeps the belt, ${score}. Your shot streak resets — 3 straight wins vs 2+ rivals earns another.`;
+}
+
+// The titles read model for getState (after seeding + defense expiry).
+async function titlesReadModel(
+  ctx: Ctx,
+  allDuels: DuelRow[],
+  youMmr: number,
+): Promise<StateResponse["titles"]> {
+  const db = ctx.db<typeof schema>();
+  await expireDefenseIfDue(ctx);
+  const { title } = await ensureTitleFoundation(ctx);
+  const player = await playerCrownStack(ctx);
+  const shot = titleShotProgress(allDuels, title.shotResetAfterDuelId, youMmr);
+  const history = await db
+    .select()
+    .from(schema.titleHistory)
+    .orderBy(desc(schema.titleHistory.id))
+    .limit(50);
+  const holderStack = title.crownStack;
+  const coinsToCrown =
+    title.crownHolderKind === "you"
+      ? 0
+      : Math.max(0, holderStack + 1 - player.stack);
+  return {
+    belt: {
+      holder_name:
+        title.beltHolderKind === "you" ? player.handle : title.beltHolderName,
+      holder_is_bot: title.beltHolderKind === "bot",
+      holder_is_you: title.beltHolderKind === "you",
+      defenses: title.beltDefenses,
+      since: title.beltSince ? title.beltSince.toISOString() : null,
+      defense_due_at: title.defenseDueAt
+        ? title.defenseDueAt.toISOString()
+        : null,
+      defense_deadline_at: title.defenseDeadlineAt
+        ? title.defenseDeadlineAt.toISOString()
+        : null,
+      challenger_name: title.challengerName,
+      defense_overdue:
+        title.beltHolderKind === "you" &&
+        title.defenseDueAt != null &&
+        Date.now() > title.defenseDueAt.getTime(),
+    },
+    shot: {
+      streak: shot.streak,
+      rivals_beaten: shot.rivalsBeaten,
+      progress: shot.progress,
+      qualified: shot.qualified && title.beltHolderKind === "bot",
+      qualified_via: shot.qualifiedVia,
+      power_rank: shot.powerRank,
+      needs_different_rival: shot.needsDifferentRival,
+    },
+    crown: {
+      holder_name:
+        title.crownHolderKind === "you"
+          ? player.handle
+          : title.crownHolderName,
+      holder_is_bot: title.crownHolderKind === "bot",
+      holder_is_you: title.crownHolderKind === "you",
+      holder_stack: holderStack,
+      player_stack: player.stack,
+      player_free_coins: player.free,
+      player_position_cost: player.positionCost,
+      coins_to_crown: coinsToCrown,
+      check_pending:
+        title.crownHolderKind === "bot" && player.stack > holderStack,
+      since: title.crownSince ? title.crownSince.toISOString() : null,
+    },
+    history: history.map((h) => ({
+      id: h.id,
+      title: h.title,
+      event: h.event,
+      from_kind: h.fromKind,
+      from_name: h.fromName,
+      to_kind: h.toKind,
+      to_name: h.toName,
+      opponent: h.opponent,
+      score: h.score,
+      amount_from: h.amountFrom,
+      amount_to: h.amountTo,
+      detail: h.detail,
+      created_at: h.createdAt.toISOString(),
+    })),
+  };
+}
+
 async function loadState(ctx: Ctx): Promise<StateResponse> {
   const db = ctx.db<typeof schema>();
+  // Phase 1 foundation: seed bot wallets/titles once (idempotent,
+  // never touches the player's rows), expire an unplayed defense.
+  const foundation = await ensureTitleFoundation(ctx);
+  await expireDefenseIfDue(ctx);
   let walletRows = await db.select().from(schema.wallet);
   if (walletRows.length === 0) {
     await db.insert(schema.wallet).values({ id: 1, balance: 0, mmr: 1000 });
@@ -415,6 +1973,12 @@ async function loadState(ctx: Ctx): Promise<StateResponse> {
     .from(schema.cosmeticPurchases)
     .orderBy(asc(schema.cosmeticPurchases.id));
 
+  const setClaims = await db
+    .select()
+    .from(schema.cosmeticSetClaims)
+    .orderBy(asc(schema.cosmeticSetClaims.id));
+
+  const allDuelsForMeta = await db.select().from(schema.duels);
   const [txns, positions, trades, duels, signals, milestones] =
     await Promise.all([
       db
@@ -441,6 +2005,7 @@ async function loadState(ctx: Ctx): Promise<StateResponse> {
     ]);
 
   return {
+    server_now: new Date().toISOString(),
     profile: prof
       ? {
           handle: prof.handle,
@@ -453,8 +2018,10 @@ async function loadState(ctx: Ctx): Promise<StateResponse> {
           level_cosmetics: ownedCosmetics
             .filter((c) => c.price === 0)
             .map((c) => c.itemId),
+          claimed_cosmetic_sets: setClaims.map((c) => c.setId),
           indicator_settings: parseIndicatorSettings(prof.indicatorSettings),
           onboarded: prof.onboardedAt != null,
+          coach_duel_state: prof.coachDuelState ?? "pending",
         }
       : null,
     wallet: { balance: w.balance, mmr: w.mmr },
@@ -496,6 +2063,33 @@ async function loadState(ctx: Ctx): Promise<StateResponse> {
       winner: d.winner ?? null,
       your_score: d.yourScore ?? null,
       opp_score: d.oppScore ?? null,
+      your_points: d.yourPoints ?? null,
+      opp_points: d.oppPoints ?? null,
+      series_id: d.seriesId ?? null,
+      game_number: d.gameNumber ?? 1,
+      phase: d.phase ?? "legacy",
+      buying_power: d.buyingPower ?? DUEL_BUYING_POWER,
+      sealed_ends_at: d.sealedEndsAt ? d.sealedEndsAt.toISOString() : null,
+      sprint_started_at: d.sprintStartedAt ? d.sprintStartedAt.toISOString() : null,
+      sprint_ends_at: d.sprintEndsAt ? d.sprintEndsAt.toISOString() : null,
+      your_pick_pct: d.yourPickPct ?? null,
+      opp_pick_pct: d.pickRevealedAt ? (d.oppPickPct ?? null) : null,
+      opening_price: d.openingPrice ?? null,
+      your_cash: d.yourCash ?? DUEL_BUYING_POWER,
+      your_btc: d.yourBtc ?? 0,
+      opp_cash: d.oppCash ?? DUEL_BUYING_POWER,
+      opp_btc: d.oppBtc ?? 0,
+      result_reason: d.resultReason ?? null,
+      settlement_price: d.settlementPrice ?? null,
+      settlement_tick_count: d.settlementTickCount ?? null,
+      kind: d.kind ?? "standard",
+      title_kind: d.titleKind ?? null,
+      bounty_coins: d.bountyCoins ?? 0,
+      bounty_holder: d.bountyHolder ?? null,
+      xp_bonus: d.xpBonus ?? 0,
+      earned_titles: d.earnedTitles ?? "",
+      bank_broken: d.bankBroken === 1,
+      payout_coins: d.payoutCoins ?? null,
       created_at: d.createdAt.toISOString(),
       completed_at: d.completedAt ? d.completedAt.toISOString() : null,
     })),
@@ -517,6 +2111,8 @@ async function loadState(ctx: Ctx): Promise<StateResponse> {
       status: m.status,
       status_note: m.statusNote,
     })),
+    duel_meta: duelMeta(allDuelsForMeta, w.balance, foundation.wallets),
+    titles: await titlesReadModel(ctx, allDuelsForMeta, w.mmr),
   };
 }
 
@@ -654,12 +2250,19 @@ type DailyPickRow = typeof schema.dailyPicks.$inferSelect;
 // pick day's closing midnight Detroit) and hasn't settled yet.
 // Each settlement re-reads BOTH boundary prices from real Coinbase
 // hourly candles — never a stored spot, never an intraday price —
-// stamps the row, and on a correct call pays exactly
-// DAILY_PICK_REWARD coins through the wallet ledger. A miss writes
-// no ledger row and debits nothing. settled_at is the claim: a row
-// with it set is skipped forever, so a pick can never pay twice.
-// When Coinbase is unreachable the pick simply stays unsettled and
-// a later read retries. Returns how many picks this call settled.
+// then CLAIMS the row first: one conditional update stamps the
+// result and settled_at only where settled_at IS still NULL, and
+// only the call whose claim actually landed (the update returned
+// the row) may pay. Concurrent loads (desktop + phone opening the
+// game together) therefore settle exactly once: the loser claims
+// nothing, pays nothing, writes no ledger row, and its caller
+// simply re-reads the settled state the winner stamped. On a
+// correct call the winner pays exactly DAILY_PICK_REWARD coins
+// through the wallet ledger (atomic balance increment + ledger
+// row in one batch). A miss writes no ledger row and debits
+// nothing. When Coinbase is unreachable the pick simply stays
+// unsettled and a later read retries. Returns how many picks this
+// call claimed and settled.
 async function settleDueDailyPicks(ctx: Ctx): Promise<number> {
   const db = ctx.db<typeof schema>();
   const rows = await db
@@ -689,22 +2292,12 @@ async function settleDueDailyPicks(ctx: Ctx): Promise<number> {
           : "flat";
     const correct = outcome === row.pick ? 1 : 0;
     const reward = correct === 1 ? DAILY_PICK_REWARD : 0;
-    if (reward > 0) {
-      const walletRows = await db.select().from(schema.wallet);
-      const w = walletRows[0];
-      if (w) {
-        await db
-          .update(schema.wallet)
-          .set({ balance: w.balance + reward })
-          .where(eq(schema.wallet.id, w.id));
-        await db.insert(schema.walletTxns).values({
-          type: "daily_pick",
-          amount: reward,
-          label: `Daily pick settled — you called ${row.pick.toUpperCase()} for ${row.dayKey} and BTC went ${outcome} ($${reference.toLocaleString("en-US", { maximumFractionDigits: 2 })} → $${settlementPrice.toLocaleString("en-US", { maximumFractionDigits: 2 })}) · +${reward} coins`,
-        });
-      }
-    }
-    await db
+    // Claim first, pay second. The conditional update is the
+    // exactly-once gate: it stamps the result only while
+    // settled_at is still NULL, so under concurrent loads exactly
+    // one call gets the row back and every other call gets
+    // nothing back and must not pay.
+    const claimed = await db
       .update(schema.dailyPicks)
       .set({
         referencePrice: reference,
@@ -714,8 +2307,34 @@ async function settleDueDailyPicks(ctx: Ctx): Promise<number> {
         reward,
         settledAt: new Date(),
       })
-      .where(eq(schema.dailyPicks.id, row.id));
+      .where(
+        and(
+          eq(schema.dailyPicks.id, row.id),
+          isNull(schema.dailyPicks.settledAt),
+        ),
+      )
+      .returning({ id: schema.dailyPicks.id });
+    if (claimed.length === 0) continue;
     settled++;
+    if (reward > 0) {
+      const walletRows = await db.select().from(schema.wallet);
+      const w = walletRows[0];
+      if (w) {
+        // Atomic increment (never a read-modify-write of a stale
+        // balance) and its ledger row land together or not at all.
+        await db.batch([
+          db
+            .update(schema.wallet)
+            .set({ balance: sql`${schema.wallet.balance} + ${reward}` })
+            .where(eq(schema.wallet.id, w.id)),
+          db.insert(schema.walletTxns).values({
+            type: "daily_pick",
+            amount: reward,
+            label: `Daily pick settled — you called ${row.pick.toUpperCase()} for ${row.dayKey} and BTC went ${outcome} ($${reference.toLocaleString("en-US", { maximumFractionDigits: 2 })} → $${settlementPrice.toLocaleString("en-US", { maximumFractionDigits: 2 })}) · +${reward} coins`,
+          }),
+        ]);
+      }
+    }
   }
   if (settled > 0) ctx.invalidateQueries();
   return settled;
@@ -1025,6 +2644,267 @@ const dailySetupResponse = z.object({
 
 type DailySetupResponse = z.infer<typeof dailySetupResponse>;
 
+// ---------- Trade Journal — realized P&L scorecard (Trade) ----------
+// Read-only derivation over the FULL record (getState only carries
+// the latest 100 trades / 50 ledger rows, so the scorecard cannot
+// be client-derived without silently dropping older closes). Every
+// BTC sell is FIFO-matched back to the buys it closed — the exact
+// walk the client's Coach's Review uses (buildCoachWalk in
+// App.tsx): buys open lots at their coin cost per BTC, sells close
+// the oldest lots first, a partially matched sell books only its
+// matched portion, and a sell with no buy on record is excluded
+// and counted, never guessed. The coin amount a trade moved comes
+// from the wallet ledger: each coin trade writes its trade_buy /
+// trade_sell ledger row in the same step, so a trade pairs with
+// the unmatched ledger row of the same side and amount stamped
+// within seconds of it. A trade with no ledger pair (a manual
+// record) falls back to the coin amount stamped in its note, then
+// to qty x price — the Coach's own fallback order. Open lots are
+// never marked or counted: closed trades only. The scorecard
+// aggregates stay null until 3 closed trades exist, so no surface
+// can render a fake 0% off one or two closes; the closed-trade
+// list itself is always returned so each close stays tappable
+// into its Coach's Review while the scorecard is still locked.
+
+const JOURNAL_UNLOCK_CLOSED = 3;
+
+const journalSliceSchema = z.object({
+  sell_id: z.number(),
+  pnl_coins: z.number(),
+  coins_in: z.number(),
+  coins_out: z.number(),
+  qty: z.number(),
+  entry_price: z.number(),
+  exit_price: z.number(),
+  entry_at: z.string(),
+  exit_at: z.string(),
+  day_key: z.string(),
+  partial: z.boolean(),
+});
+
+const tradeJournalResponse = z.object({
+  unlock_at: z.number(),
+  unlocked: z.boolean(),
+  closed_count: z.number(),
+  wins: z.number(),
+  losses: z.number(),
+  flats: z.number(),
+  unmatched_sells: z.number(),
+  has_open_btc: z.boolean(),
+  btc_trade_count: z.number(),
+  ledger_paired_trades: z.number(),
+  // Scorecard aggregates — null while locked (< unlock_at closed
+  // trades); profit_factor is also null when there are no losing
+  // closed trades to divide by (never an invented infinity).
+  total_pnl_coins: z.number().nullable(),
+  gross_won_coins: z.number().nullable(),
+  gross_lost_coins: z.number().nullable(),
+  win_rate_pct: z.number().nullable(),
+  profit_factor: z.number().nullable(),
+  avg_pnl_coins: z.number().nullable(),
+  best: journalSliceSchema.nullable(),
+  worst: journalSliceSchema.nullable(),
+  days: z.array(
+    z.object({
+      day_key: z.string(),
+      pnl_coins: z.number(),
+      trade_count: z.number(),
+      biggest_sell_id: z.number(),
+      biggest_pnl_coins: z.number(),
+    }),
+  ),
+  // Newest first, capped at the latest 100 closes; closed_count
+  // above is always the full-record count the aggregates use.
+  slices: z.array(journalSliceSchema),
+});
+
+type TradeJournalResponse = z.infer<typeof tradeJournalResponse>;
+type JournalSlice = z.infer<typeof journalSliceSchema>;
+
+function computeTradeJournal(
+  tradeRows: Array<typeof schema.trades.$inferSelect>,
+  txnRows: Array<typeof schema.walletTxns.$inferSelect>,
+  hasOpenBtc: boolean,
+): TradeJournalResponse {
+  const btc = tradeRows
+    .filter((t) => t.symbol.toUpperCase() === "BTC")
+    .slice()
+    .sort(
+      (a, b) =>
+        a.createdAt.getTime() - b.createdAt.getTime() || a.id - b.id,
+    );
+  const ledger = txnRows
+    .filter((t) => t.type === "trade_buy" || t.type === "trade_sell")
+    .map((t) => ({ ...t, used: false }));
+
+  // The exact coins a trade moved, ledger first (see header).
+  let ledgerPaired = 0;
+  const coinsOf = (t: (typeof btc)[number]): number => {
+    const m = /(\d+(?:\.\d+)?) coins (in|out)\b/.exec(t.note);
+    const noteCoins =
+      m && (t.side === "buy") === (m[2] === "in") ? Number(m[1]) : null;
+    if (noteCoins != null) {
+      let bestIdx = -1;
+      let bestDt = Infinity;
+      for (let i = 0; i < ledger.length; i++) {
+        const row = ledger[i];
+        if (!row || row.used) continue;
+        if (row.type !== (t.side === "buy" ? "trade_buy" : "trade_sell"))
+          continue;
+        if (Math.abs(row.amount) !== noteCoins) continue;
+        const dt = Math.abs(row.createdAt.getTime() - t.createdAt.getTime());
+        if (dt <= 10_000 && dt < bestDt) {
+          bestDt = dt;
+          bestIdx = i;
+        }
+      }
+      const paired = bestIdx >= 0 ? ledger[bestIdx] : undefined;
+      if (paired) {
+        paired.used = true;
+        ledgerPaired++;
+        return Math.abs(paired.amount);
+      }
+      return noteCoins;
+    }
+    return t.qty * t.price;
+  };
+
+  type Lot = { qty: number; price: number; atMs: number; coinsPerUnit: number };
+  const lots: Lot[] = [];
+  const slices: JournalSlice[] = [];
+  let unmatchedSells = 0;
+  for (const t of btc) {
+    const atMs = t.createdAt.getTime();
+    if (t.side === "buy") {
+      const total = coinsOf(t);
+      lots.push({
+        qty: t.qty,
+        price: t.price,
+        atMs,
+        coinsPerUnit: t.qty > 0 ? total / t.qty : t.price,
+      });
+    } else {
+      let remaining = t.qty;
+      let matchedQty = 0;
+      let coinsIn = 0;
+      let entryAtMs = atMs;
+      let firstLot = true;
+      while (remaining > 1e-9 && lots.length > 0) {
+        const lot = lots[0];
+        if (!lot) break;
+        const take = Math.min(lot.qty, remaining);
+        matchedQty += take;
+        coinsIn += take * lot.coinsPerUnit;
+        if (firstLot) {
+          entryAtMs = lot.atMs;
+          firstLot = false;
+        }
+        lot.qty -= take;
+        remaining -= take;
+        if (lot.qty <= 1e-9) lots.shift();
+      }
+      if (matchedQty <= 1e-9) {
+        unmatchedSells++;
+        continue;
+      }
+      const sellTotal = coinsOf(t);
+      const coinsOut =
+        t.qty > 0 ? sellTotal * (matchedQty / t.qty) : sellTotal;
+      slices.push({
+        sell_id: t.id,
+        pnl_coins: coinsOut - coinsIn,
+        coins_in: coinsIn,
+        coins_out: coinsOut,
+        qty: matchedQty,
+        entry_price: coinsIn / matchedQty,
+        exit_price: t.price,
+        entry_at: new Date(entryAtMs).toISOString(),
+        exit_at: t.createdAt.toISOString(),
+        day_key: detroitDayKey(t.createdAt),
+        partial: matchedQty < t.qty - 1e-9,
+      });
+    }
+  }
+
+  const closedCount = slices.length;
+  const wins = slices.filter((s) => s.pnl_coins > 0).length;
+  const losses = slices.filter((s) => s.pnl_coins < 0).length;
+  const flats = closedCount - wins - losses;
+  const unlocked = closedCount >= JOURNAL_UNLOCK_CLOSED;
+
+  let totalPnl: number | null = null;
+  let grossWon: number | null = null;
+  let grossLost: number | null = null;
+  let winRate: number | null = null;
+  let profitFactor: number | null = null;
+  let avgPnl: number | null = null;
+  let best: JournalSlice | null = null;
+  let worst: JournalSlice | null = null;
+  let days: TradeJournalResponse["days"] = [];
+  if (unlocked) {
+    totalPnl = slices.reduce((sum, s) => sum + s.pnl_coins, 0);
+    grossWon = slices
+      .filter((s) => s.pnl_coins > 0)
+      .reduce((sum, s) => sum + s.pnl_coins, 0);
+    grossLost = slices
+      .filter((s) => s.pnl_coins < 0)
+      .reduce((sum, s) => sum - s.pnl_coins, 0);
+    winRate = (wins / closedCount) * 100;
+    profitFactor = grossLost > 0 ? grossWon / grossLost : null;
+    avgPnl = totalPnl / closedCount;
+    for (const s of slices) {
+      if (!best || s.pnl_coins > best.pnl_coins) best = s;
+      if (!worst || s.pnl_coins < worst.pnl_coins) worst = s;
+    }
+    const byDay = new Map<string, TradeJournalResponse["days"][number]>();
+    for (const s of slices) {
+      const day = byDay.get(s.day_key);
+      if (!day) {
+        byDay.set(s.day_key, {
+          day_key: s.day_key,
+          pnl_coins: s.pnl_coins,
+          trade_count: 1,
+          biggest_sell_id: s.sell_id,
+          biggest_pnl_coins: s.pnl_coins,
+        });
+      } else {
+        day.pnl_coins += s.pnl_coins;
+        day.trade_count++;
+        if (Math.abs(s.pnl_coins) > Math.abs(day.biggest_pnl_coins)) {
+          day.biggest_sell_id = s.sell_id;
+          day.biggest_pnl_coins = s.pnl_coins;
+        }
+      }
+    }
+    days = [...byDay.values()].sort((a, b) =>
+      a.day_key.localeCompare(b.day_key),
+    );
+  }
+
+  return {
+    unlock_at: JOURNAL_UNLOCK_CLOSED,
+    unlocked,
+    closed_count: closedCount,
+    wins,
+    losses,
+    flats,
+    unmatched_sells: unmatchedSells,
+    has_open_btc: hasOpenBtc,
+    btc_trade_count: btc.length,
+    ledger_paired_trades: ledgerPaired,
+    total_pnl_coins: totalPnl,
+    gross_won_coins: grossWon,
+    gross_lost_coins: grossLost,
+    win_rate_pct: winRate,
+    profit_factor: profitFactor,
+    avg_pnl_coins: avgPnl,
+    best,
+    worst,
+    days,
+    slices: slices.slice(-100).reverse(),
+  };
+}
+
 // The quest pool. Three of these are on the board each day, picked
 // deterministically from the date (same day = same board, for every
 // load, with no stored state to drift). Progress for every key is
@@ -1107,6 +2987,17 @@ type StreakInfo = {
   buybackCost: number | null;
   freezeUsedThisWeek: boolean;
   milestone: number | null;
+  // The exact Detroit day keys the walk counted toward `days` —
+  // played days, recorded freeze-save days, and (when the week's
+  // free freeze covers the head gap but no save row exists yet)
+  // that one virtual frozen day. countedDays.length === days by
+  // construction, so the streak calendar can light precisely the
+  // days the flame number counts and the two can never disagree.
+  countedDays: string[];
+  // The head-gap day the week's free freeze covers when no save
+  // row has been recorded for it yet (a read with
+  // applyAutoFreeze=false leaves it unrecorded). Null otherwise.
+  virtualFreezeDay: string | null;
 };
 
 // The streak, computed from the ledger dates: a day counts when the
@@ -1146,6 +3037,8 @@ async function computeStreak(
   let atRiskDays = 0;
   let gapDay: string | null = null;
   let buybackCost: number | null = null;
+  const countedDays: string[] = [];
+  let virtualFreezeDay: string | null = null;
 
   if (activity.size > 0) {
     let cursor = todayKey;
@@ -1153,6 +3046,7 @@ async function computeStreak(
     for (let i = 0; i < 3660; i++) {
       if (activity.has(cursor) || savedDays.has(cursor)) {
         days++;
+        countedDays.push(cursor);
         cursor = addDaysKey(cursor, -1);
         continue;
       }
@@ -1181,8 +3075,13 @@ async function computeStreak(
           });
           saveList.push({ dayKey: cursor });
           savedDays.add(cursor);
+        } else {
+          // Read-only walk: the freeze covers this day in the
+          // count, but nothing is recorded or consumed here.
+          virtualFreezeDay = cursor;
         }
         days++; // the frozen day counts, like Duolingo's freeze day
+        countedDays.push(cursor);
         gapHandled = true;
         cursor = below;
         continue;
@@ -1192,6 +3091,7 @@ async function computeStreak(
       let c = below;
       while (activity.has(c) || savedDays.has(c)) {
         older++;
+        countedDays.push(c);
         c = addDaysKey(c, -1);
       }
       atRisk = true;
@@ -1220,6 +3120,8 @@ async function computeStreak(
     buybackCost,
     freezeUsedThisWeek,
     milestone,
+    countedDays,
+    virtualFreezeDay,
   };
 }
 
@@ -1249,6 +3151,390 @@ const questStateResponse = z.object({
 });
 
 type QuestStateResponse = z.infer<typeof questStateResponse>;
+
+// --- Streak calendar (Home flame) ---------------------------------
+// The Duolingo-style calendar behind the flame: the current Detroit
+// month as played / frozen / missed / today / future cells, current
+// vs best streak, and a 12-week activity heat strip. Everything is
+// derived read-only from the real record — trades, duels, streak
+// saves, the wallet ledger, quest claims, Pattern Hunter plays, and
+// Daily Picks, all bucketed by Detroit calendar day. The current
+// run's lit days are computeStreak's own countedDays (read with
+// applyAutoFreeze=false), so the calendar count and the flame
+// number are the same walk and cannot disagree; opening or tapping
+// the calendar writes nothing, moves no coins, and consumes no
+// freeze. A day counts toward the streak exactly as the flame
+// counts it: a trade or a duel entered that day, or a freeze-save
+// day. Quests, quiz rounds, and the Daily Pick appear in a day's
+// detail line and heat, but never make a day "played" on their own.
+
+const streakCalendarResponse = z.object({
+  ok: z.boolean(),
+  today: z.string(),
+  month_label: z.string(),
+  month_start: z.string(),
+  month_end: z.string(),
+  heat_start: z.string(),
+  heat_end: z.string(),
+  record_start: z.string().nullable(),
+  current_streak: z.number(),
+  counted_current: z.number(),
+  best_streak: z.number(),
+  best_end: z.string().nullable(),
+  best_is_current: z.boolean(),
+  played_today: z.boolean(),
+  at_risk: z.boolean(),
+  at_risk_gap_day: z.string().nullable(),
+  freeze_used_this_week: z.boolean(),
+  days: z.array(
+    z.object({
+      day_key: z.string(),
+      day_of_month: z.number(),
+      weekday_mon: z.number(), // 0 = Monday .. 6 = Sunday
+      in_month: z.boolean(),
+      in_heat: z.boolean(),
+      is_today: z.boolean(),
+      status: z.enum([
+        "played",
+        "frozen",
+        "missed",
+        "today",
+        "future",
+        "before",
+      ]),
+      in_current_streak: z.boolean(),
+      freeze_kind: z.enum(["auto_freeze", "bought"]).nullable(),
+      freeze_pending: z.boolean(),
+      activity_count: z.number(),
+      activity_level: z.number(), // 0..4 heat intensity
+      detail: z.string(),
+    }),
+  ),
+});
+
+type StreakCalendarResponse = z.infer<typeof streakCalendarResponse>;
+
+const MONTH_NAMES = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+
+function shortDayLabel(dayKey: string): string {
+  const [, m = 1, d = 1] = dayKey.split("-").map(Number);
+  return `${(MONTH_NAMES[m - 1] ?? "").slice(0, 3)} ${d}`;
+}
+
+type CalendarDayAgg = {
+  trades: number;
+  duelsEntered: number;
+  duelWins: number;
+  duelLosses: number;
+  questClaims: number;
+  quizAnswered: number;
+  quizCorrect: number;
+  pick: "up" | "down" | null;
+  pickCorrect: boolean | null;
+  pickReward: number;
+  ledgerMoves: number;
+  ledgerNet: number;
+  starterGrant: number;
+};
+
+async function buildStreakCalendar(
+  ctx: Ctx,
+): Promise<StreakCalendarResponse> {
+  const db = ctx.db<typeof schema>();
+  const [
+    tradeRows,
+    duelRows,
+    saveRows,
+    txnRows,
+    claimRows,
+    playRows,
+    pickRows,
+  ] = await Promise.all([
+    db.select().from(schema.trades),
+    db.select().from(schema.duels),
+    db.select().from(schema.streakSaves),
+    db.select().from(schema.walletTxns),
+    db.select().from(schema.questClaims),
+    db.select().from(schema.patternHunterPlays),
+    db.select().from(schema.dailyPicks),
+  ]);
+  // Read-only walk: a covered head gap counts in the number (and
+  // lights as frozen) without recording or consuming the freeze.
+  const streak = await computeStreak(ctx, false);
+  const todayKey = detroitDayKey(new Date());
+
+  const played = new Set<string>();
+  const agg = new Map<string, CalendarDayAgg>();
+  const ensure = (key: string): CalendarDayAgg => {
+    let a = agg.get(key);
+    if (!a) {
+      a = {
+        trades: 0,
+        duelsEntered: 0,
+        duelWins: 0,
+        duelLosses: 0,
+        questClaims: 0,
+        quizAnswered: 0,
+        quizCorrect: 0,
+        pick: null,
+        pickCorrect: null,
+        pickReward: 0,
+        ledgerMoves: 0,
+        ledgerNet: 0,
+        starterGrant: 0,
+      };
+      agg.set(key, a);
+    }
+    return a;
+  };
+  for (const t of tradeRows) {
+    const key = detroitDayKey(t.createdAt);
+    played.add(key);
+    ensure(key).trades++;
+  }
+  for (const d of duelRows) {
+    const key = detroitDayKey(d.createdAt);
+    played.add(key);
+    ensure(key).duelsEntered++;
+    if (d.status === "completed" && d.completedAt != null) {
+      const done = ensure(detroitDayKey(d.completedAt));
+      if (d.winner === "you") done.duelWins++;
+      else if (d.winner === "opponent") done.duelLosses++;
+    }
+  }
+  for (const c of claimRows) ensure(c.questDate).questClaims++;
+  for (const p of playRows) {
+    if (p.answeredAt == null) continue;
+    const a = ensure(detroitDayKey(p.answeredAt));
+    a.quizAnswered++;
+    if (p.correct === 1) a.quizCorrect++;
+  }
+  for (const p of pickRows) {
+    const a = ensure(p.dayKey);
+    a.pick = p.pick;
+    a.pickCorrect = p.correct == null ? null : p.correct === 1;
+    a.pickReward = p.reward;
+  }
+  for (const t of txnRows) {
+    const a = ensure(detroitDayKey(t.createdAt));
+    a.ledgerMoves++;
+    a.ledgerNet += t.amount;
+    if (t.type === "starter_grant") a.starterGrant += t.amount;
+  }
+  const saves = new Map(
+    saveRows.map((s) => [s.dayKey, { kind: s.kind, cost: s.cost }]),
+  );
+
+  const recordKeys = [...agg.keys(), ...saves.keys()];
+  const recordStart: string | null =
+    recordKeys.length > 0
+      ? recordKeys.reduce((min, key) => (key < min ? key : min))
+      : null;
+
+  // Best streak: the longest run of consecutive counted days
+  // (played or freeze-saved, plus the one covered head gap) in the
+  // whole record, never less than the current flame number (an
+  // at-risk current count spans its unsaved gap, so it can exceed
+  // any single contiguous run — the best is then this run).
+  const countedAll = new Set<string>([...played, ...saves.keys()]);
+  if (streak.virtualFreezeDay) countedAll.add(streak.virtualFreezeDay);
+  let bestRun = 0;
+  let bestEnd: string | null = null;
+  let run = 0;
+  let prev: string | null = null;
+  for (const key of [...countedAll].filter((k) => k <= todayKey).sort()) {
+    run = prev != null && addDaysKey(prev, 1) === key ? run + 1 : 1;
+    if (run >= bestRun) {
+      bestRun = run;
+      bestEnd = key;
+    }
+    prev = key;
+  }
+  const bestStreak = Math.max(bestRun, streak.days);
+  const bestIsCurrent = streak.days > 0 && bestStreak === streak.days;
+  const currentSet = new Set(streak.countedDays);
+
+  const monthStart = `${todayKey.slice(0, 7)}-01`;
+  const [ty = 1970, tm = 1] = todayKey.split("-").map(Number);
+  const nextMonth =
+    tm === 12
+      ? `${ty + 1}-01-01`
+      : `${ty}-${String(tm + 1).padStart(2, "0")}-01`;
+  const monthEnd = addDaysKey(nextMonth, -1);
+  const heatStart = addDaysKey(weekStartKey(todayKey), -77);
+  const heatEnd = addDaysKey(weekStartKey(todayKey), 6);
+  const rangeStart = monthStart < heatStart ? monthStart : heatStart;
+  const rangeEnd = monthEnd > heatEnd ? monthEnd : heatEnd;
+
+  const days: StreakCalendarResponse["days"] = [];
+  for (
+    let cursor = rangeStart;
+    cursor <= rangeEnd;
+    cursor = addDaysKey(cursor, 1)
+  ) {
+    const a = agg.get(cursor);
+    const save = saves.get(cursor);
+    const isVirtualFreeze = cursor === streak.virtualFreezeDay;
+    const isFuture = cursor > todayKey;
+    const status: StreakCalendarResponse["days"][number]["status"] =
+      isFuture
+        ? "future"
+        : played.has(cursor)
+          ? "played"
+          : save != null || isVirtualFreeze
+            ? "frozen"
+            : cursor === todayKey
+              ? "today"
+              : recordStart != null && cursor < recordStart
+                ? "before"
+                : "missed";
+
+    const parts: string[] = [];
+    if (status === "frozen") {
+      parts.push(
+        isVirtualFreeze
+          ? "the weekly freeze covers this missed day"
+          : save?.kind === "bought"
+            ? `streak freeze bought back for ${save.cost} coins — day saved`
+            : "weekly streak freeze saved this day",
+      );
+    }
+    if (a != null) {
+      if (a.trades > 0)
+        parts.push(`${a.trades} BTC ${a.trades === 1 ? "trade" : "trades"}`);
+      if (a.duelsEntered > 0)
+        parts.push(
+          `entered ${a.duelsEntered} ${a.duelsEntered === 1 ? "duel" : "duels"}`,
+        );
+      if (a.duelWins > 0)
+        parts.push(`won ${a.duelWins} ${a.duelWins === 1 ? "duel" : "duels"}`);
+      if (a.duelLosses > 0)
+        parts.push(
+          `lost ${a.duelLosses} ${a.duelLosses === 1 ? "duel" : "duels"}`,
+        );
+      if (a.questClaims > 0)
+        parts.push(
+          `${a.questClaims} ${a.questClaims === 1 ? "quest" : "quests"} claimed`,
+        );
+      if (a.quizAnswered > 0)
+        parts.push(
+          `Pattern Hunter ${a.quizCorrect}/${a.quizAnswered} correct`,
+        );
+      if (a.pick != null) {
+        const call = `Daily Pick ${a.pick === "up" ? "UP" : "DOWN"}`;
+        parts.push(
+          a.pickCorrect === true
+            ? a.pickReward > 0
+              ? `${call} correct (+${a.pickReward} coins)`
+              : `${call} correct`
+            : a.pickCorrect === false
+              ? `${call} missed`
+              : `${call} — settles at midnight`,
+        );
+      }
+      if (a.starterGrant > 0)
+        parts.push(`${a.starterGrant.toLocaleString()}-coin starter grant`);
+      const netAfterGrant = a.ledgerNet - a.starterGrant;
+      if (a.ledgerMoves > 0 && netAfterGrant !== 0)
+        parts.push(
+          `net ${netAfterGrant > 0 ? "+" : "−"}${Math.abs(netAfterGrant).toLocaleString()} coins`,
+        );
+    }
+    if (status === "missed" && parts.length > 0)
+      parts.push("no trade or duel, so it didn't count toward the streak");
+    if (status === "today" && parts.length > 0)
+      parts.push("no trade or duel yet today");
+    let detail: string;
+    if (parts.length > 0) {
+      const joined = parts.join(", ");
+      detail = joined.charAt(0).toUpperCase() + joined.slice(1);
+    } else if (status === "future") {
+      detail = "Still to come — nothing to play yet";
+    } else if (status === "today") {
+      detail =
+        streak.days > 0
+          ? "Nothing yet today — make a trade or enter a duel to keep the streak alive"
+          : "Nothing yet today — make a trade or enter a duel to start your streak";
+    } else if (status === "before") {
+      detail =
+        recordStart != null
+          ? `Before your record starts (${shortDayLabel(recordStart)})`
+          : "Before your record starts";
+    } else {
+      detail =
+        "Nothing on the record — no trade, duel, quest, quiz, or Daily Pick";
+    }
+
+    const activityCount =
+      a == null
+        ? 0
+        : a.trades +
+          a.duelsEntered +
+          a.questClaims +
+          a.quizAnswered +
+          (a.pick != null ? 1 : 0) +
+          a.ledgerMoves;
+    const dow = new Date(`${cursor}T00:00:00Z`).getUTCDay();
+    days.push({
+      day_key: cursor,
+      day_of_month: Number(cursor.slice(8, 10)),
+      weekday_mon: (dow + 6) % 7,
+      in_month: cursor >= monthStart && cursor <= monthEnd,
+      in_heat: cursor >= heatStart && cursor <= heatEnd,
+      is_today: cursor === todayKey,
+      status,
+      in_current_streak: currentSet.has(cursor),
+      freeze_kind: save?.kind ?? (isVirtualFreeze ? "auto_freeze" : null),
+      freeze_pending: isVirtualFreeze,
+      activity_count: activityCount,
+      activity_level:
+        activityCount === 0
+          ? 0
+          : activityCount === 1
+            ? 1
+            : activityCount <= 3
+              ? 2
+              : activityCount <= 6
+                ? 3
+                : 4,
+      detail,
+    });
+  }
+
+  return {
+    ok: true,
+    today: todayKey,
+    month_label: `${MONTH_NAMES[tm - 1] ?? ""} ${ty}`,
+    month_start: monthStart,
+    month_end: monthEnd,
+    heat_start: heatStart,
+    heat_end: heatEnd,
+    record_start: recordStart,
+    current_streak: streak.days,
+    counted_current: currentSet.size,
+    best_streak: bestStreak,
+    best_end: bestIsCurrent ? null : bestEnd,
+    best_is_current: bestIsCurrent,
+    played_today: streak.playedToday,
+    at_risk: streak.atRisk,
+    at_risk_gap_day: streak.gapDay,
+    freeze_used_this_week: streak.freezeUsedThisWeek,
+    days,
+  };
+}
 
 // --- Pattern Hunter — daily chart quiz ----------------------------
 // Three rounds a day, each built from REAL Coinbase hourly candles:
@@ -1659,6 +3945,361 @@ const patternAnswerResponse = z.object({
 
 type PatternAnswerResponse = z.infer<typeof patternAnswerResponse>;
 
+// --- Pattern Library — every Radar pattern, with receipts --------
+// The library covers EXACTLY the eleven patterns Pattern Radar
+// detects on the Trade chart (scanPatterns in the client), with
+// the same textbook definitions, mirrored here so the counts are
+// computed server-side from real Coinbase hourly candles:
+//   sample  — the last 720 CLOSED hourly candles. The scan runs
+//             over that window alone (the same way Radar scans the
+//             visible chart window), so every count can be
+//             hand-recomputed from the stated window.
+//   counted — an occurrence counts toward the forward-4h rate
+//             only when four hourly closes follow its final
+//             candle inside the sample. The move is the close
+//             four candles after the final pattern candle vs the
+//             final pattern candle's close (four hours after it
+//             closed): beyond +0.25% = up, beyond −0.25% = down,
+//             inside that band = sideways.
+//   example — the most recent counted occurrence in the sample;
+//             a pattern with none shows its most recent occurrence
+//             in the wider 3,600-closed-candle search window,
+//             labeled as older than the sample. No occurrence in
+//             either window = no example, said plainly.
+//   hunter  — the player's answered Pattern Hunter rounds, read
+//             back from their real stored cut points: a round
+//             counts toward a pattern when that pattern fired
+//             ending on the last candle of the 24-candle snippet
+//             the player actually saw (Radar scan of that
+//             snippet), and the hit is the round's stored correct
+//             flag. Rounds whose snippet can't be re-fetched are
+//             reported as unread, never guessed.
+// Nothing is stored and no coins move: this is a read-only
+// derivation over Coinbase candles + the stored Hunter record.
+
+const LIB_SAMPLE_HOURS = 720;
+const LIB_SEARCH_HOURS = 3600;
+const LIB_FORWARD_HOURS = 4;
+const LIB_THRESHOLD_PCT = 0.25;
+
+type LibraryPatternDef = {
+  kind: string;
+  name: string;
+  bias: "bullish" | "bearish" | "neutral";
+  tier: 1 | 2 | 3;
+  looksLike: string;
+  watchNext: string;
+  rule: string;
+};
+
+const LIBRARY_PATTERNS: LibraryPatternDef[] = [
+  {
+    kind: "morning_star",
+    name: "Morning Star",
+    bias: "bullish",
+    tier: 3,
+    looksLike:
+      "A long red candle, then a small hesitant candle held at or below its close, then a green candle closing back past the first candle's midpoint — after a slide.",
+    watchNext:
+      "Traders watch whether buyers can hold that recovery and push higher; the shape alone doesn't say they will.",
+    rule: "Radar rule: first body long (≥50% of its range) and red, star body ≤30% of it with its top at or below the first close, third candle green closing at or past the first body's midpoint, with the prior 5-candle trend down.",
+  },
+  {
+    kind: "evening_star",
+    name: "Evening Star",
+    bias: "bearish",
+    tier: 3,
+    looksLike:
+      "A long green candle, then a small hesitant candle held at or above its close, then a red candle closing back past the first candle's midpoint — after a climb.",
+    watchNext:
+      "Traders watch whether sellers keep control after that give-back; plenty of evening stars get bought straight back up.",
+    rule: "Radar rule: first body long (≥50% of its range) and green, star body ≤30% of it with its bottom at or above the first close, third candle red closing at or past the first body's midpoint, with the prior 5-candle trend up.",
+  },
+  {
+    kind: "three_white_soldiers",
+    name: "Three White Soldiers",
+    bias: "bullish",
+    tier: 3,
+    looksLike:
+      "Three strong green candles in a row, each opening inside the previous body and closing higher than the one before, with small upper wicks.",
+    watchNext:
+      "Traders watch whether the march continues or stalls after three pushes — three strong closes can also mean the move is getting crowded.",
+    rule: "Radar rule: three long green bodies (each ≥50% of its range), closes stepping up, each open inside the prior body, each upper wick ≤30% of its range.",
+  },
+  {
+    kind: "three_black_crows",
+    name: "Three Black Crows",
+    bias: "bearish",
+    tier: 3,
+    looksLike:
+      "Three strong red candles in a row, each opening inside the previous body and closing lower than the one before, with small lower wicks.",
+    watchNext:
+      "Traders watch whether selling keeps pressing or exhausts itself — three strong down closes can also mark a washout.",
+    rule: "Radar rule: three long red bodies (each ≥50% of its range), closes stepping down, each open inside the prior body, each lower wick ≤30% of its range.",
+  },
+  {
+    kind: "bullish_engulfing",
+    name: "Bullish Engulfing",
+    bias: "bullish",
+    tier: 2,
+    looksLike:
+      "A red candle followed by a green candle whose body fully covers the red body — buyers retraced the whole prior push down and then some.",
+    watchNext:
+      "Traders watch whether the next candles hold above the engulfing close; one strong green candle by itself settles nothing.",
+    rule: "Radar rule: red candle, then a green candle opening at or below its close and closing at or above its open, strictly past it on at least one side.",
+  },
+  {
+    kind: "bearish_engulfing",
+    name: "Bearish Engulfing",
+    bias: "bearish",
+    tier: 2,
+    looksLike:
+      "A green candle followed by a red candle whose body fully covers the green body — sellers retraced the whole prior push up and then some.",
+    watchNext:
+      "Traders watch whether the next candles stay under the engulfing close; one strong red candle by itself settles nothing.",
+    rule: "Radar rule: green candle, then a red candle opening at or above its close and closing at or below its open, strictly past it on at least one side.",
+  },
+  {
+    kind: "bullish_harami",
+    name: "Bullish Harami",
+    bias: "bullish",
+    tier: 2,
+    looksLike:
+      "A small green body held completely inside the previous long red body — the sell-off suddenly went quiet.",
+    watchNext:
+      "Traders watch which way price breaks out of that small inside body; a stall can resolve either direction.",
+    rule: "Radar rule: long red body (≥50% of its range), then a smaller green body opening at or above its close and closing at or below its open.",
+  },
+  {
+    kind: "bearish_harami",
+    name: "Bearish Harami",
+    bias: "bearish",
+    tier: 2,
+    looksLike:
+      "A small red body held completely inside the previous long green body — the rally suddenly went quiet.",
+    watchNext:
+      "Traders watch which way price breaks out of that small inside body; a stall can resolve either direction.",
+    rule: "Radar rule: long green body (≥50% of its range), then a smaller red body opening at or below its close and closing at or above its open.",
+  },
+  {
+    kind: "hammer",
+    name: "Hammer",
+    bias: "bullish",
+    tier: 1,
+    looksLike:
+      "After a slide, one candle with a long lower wick and a small body near the top — sellers pushed price down and buyers pushed it right back within the hour.",
+    watchNext:
+      "Traders watch whether the next candles build on that rejection or revisit the wick's low; the wick shows a fight, not a result.",
+    rule: "Radar rule: lower wick at least twice the body, upper wick ≤10% of the range, with the prior 5-candle trend down.",
+  },
+  {
+    kind: "shooting_star",
+    name: "Shooting Star",
+    bias: "bearish",
+    tier: 1,
+    looksLike:
+      "After a climb, one candle with a long upper wick and a small body near the bottom — buyers pushed price up and sellers pushed it right back within the hour.",
+    watchNext:
+      "Traders watch whether the next candles confirm the rejection or reclaim the wick's high; the wick shows a fight, not a result.",
+    rule: "Radar rule: upper wick at least twice the body, lower wick ≤10% of the range, with the prior 5-candle trend up.",
+  },
+  {
+    kind: "doji",
+    name: "Doji",
+    bias: "neutral",
+    tier: 1,
+    looksLike:
+      "Open and close nearly equal, whatever the wicks did in between — buyers and sellers fought the hour to a standstill.",
+    watchNext:
+      "Traders watch the next candle for a decision; a doji says indecision at this candle, not a direction.",
+    rule: "Radar rule: body no more than 10% of the candle's full high–low range.",
+  },
+];
+
+// The Radar definitions, mirrored exactly from the client's
+// scanPatterns so the library counts the same shapes the chart
+// flags. Returns every hit in the window (start/end indexes into
+// the scanned array); callers decide what counts.
+function scanRadarPatterns(
+  cs: PatternCandle[],
+): Array<{ kind: string; start: number; end: number }> {
+  const pBody = (c: PatternCandle) => c.close - c.open;
+  const pBodyAbs = (c: PatternCandle) => Math.abs(pBody(c));
+  const pRange = (c: PatternCandle) => c.high - c.low;
+  const pUpper = (c: PatternCandle) => c.high - Math.max(c.open, c.close);
+  const pLower = (c: PatternCandle) => Math.min(c.open, c.close) - c.low;
+  const pBull = (c: PatternCandle) => c.close > c.open;
+  const pBear = (c: PatternCandle) => c.close < c.open;
+  const pLong = (c: PatternCandle) =>
+    pRange(c) > 0 && pBodyAbs(c) >= 0.5 * pRange(c);
+  const trendBefore = (i: number, look = 5): number => {
+    if (i - look < 0 || i - 1 < 0) return 0;
+    return cs[i - 1]!.close - cs[i - look]!.close;
+  };
+  const hits: Array<{ kind: string; start: number; end: number }> = [];
+  const push = (kind: string, start: number, end: number) =>
+    hits.push({ kind, start, end });
+  for (let i = 0; i < cs.length; i++) {
+    const c = cs[i]!;
+    if (i >= 2) {
+      const a = cs[i - 2]!;
+      const b = cs[i - 1]!;
+      if (
+        pBear(a) && pLong(a) && pBodyAbs(b) <= 0.3 * pBodyAbs(a) &&
+        Math.max(b.open, b.close) <= a.close &&
+        pBull(c) && c.close >= (a.open + a.close) / 2 && trendBefore(i - 2) < 0
+      )
+        push("morning_star", i - 2, i);
+      if (
+        pBull(a) && pLong(a) && pBodyAbs(b) <= 0.3 * pBodyAbs(a) &&
+        Math.min(b.open, b.close) >= a.close &&
+        pBear(c) && c.close <= (a.open + a.close) / 2 && trendBefore(i - 2) > 0
+      )
+        push("evening_star", i - 2, i);
+      if (
+        pBull(a) && pBull(b) && pBull(c) && pLong(a) && pLong(b) && pLong(c) &&
+        b.close > a.close && c.close > b.close &&
+        b.open >= a.open && b.open <= a.close &&
+        c.open >= b.open && c.open <= b.close &&
+        pUpper(a) <= 0.3 * pRange(a) && pUpper(b) <= 0.3 * pRange(b) && pUpper(c) <= 0.3 * pRange(c)
+      )
+        push("three_white_soldiers", i - 2, i);
+      if (
+        pBear(a) && pBear(b) && pBear(c) && pLong(a) && pLong(b) && pLong(c) &&
+        b.close < a.close && c.close < b.close &&
+        b.open <= a.open && b.open >= a.close &&
+        c.open <= b.open && c.open >= b.close &&
+        pLower(a) <= 0.3 * pRange(a) && pLower(b) <= 0.3 * pRange(b) && pLower(c) <= 0.3 * pRange(c)
+      )
+        push("three_black_crows", i - 2, i);
+    }
+    if (i >= 1) {
+      const p = cs[i - 1]!;
+      if (
+        pBear(p) && pBull(c) && c.open <= p.close && c.close >= p.open &&
+        (c.open < p.close || c.close > p.open)
+      )
+        push("bullish_engulfing", i - 1, i);
+      if (
+        pBull(p) && pBear(c) && c.open >= p.close && c.close <= p.open &&
+        (c.open > p.close || c.close < p.open)
+      )
+        push("bearish_engulfing", i - 1, i);
+      if (
+        pBear(p) && pLong(p) && pBull(c) &&
+        c.open >= p.close && c.close <= p.open && pBodyAbs(c) < pBodyAbs(p)
+      )
+        push("bullish_harami", i - 1, i);
+      if (
+        pBull(p) && pLong(p) && pBear(c) &&
+        c.open <= p.close && c.close >= p.open && pBodyAbs(c) < pBodyAbs(p)
+      )
+        push("bearish_harami", i - 1, i);
+    }
+    if (
+      pRange(c) > 0 && pBodyAbs(c) > 0 &&
+      pLower(c) >= 2 * pBodyAbs(c) && pUpper(c) <= 0.1 * pRange(c) &&
+      trendBefore(i) < 0
+    )
+      push("hammer", i, i);
+    if (
+      pRange(c) > 0 && pBodyAbs(c) > 0 &&
+      pUpper(c) >= 2 * pBodyAbs(c) && pLower(c) <= 0.1 * pRange(c) &&
+      trendBefore(i) > 0
+    )
+      push("shooting_star", i, i);
+    if (pRange(c) > 0 && pBodyAbs(c) <= 0.1 * pRange(c))
+      push("doji", i, i);
+  }
+  return hits;
+}
+
+// Closed hourly candles ending at the current hour boundary,
+// paged backwards from Coinbase in 300-candle windows (its
+// per-request cap), four pages at a time. Returns the contiguous
+// suffix ending on the newest closed candle — a missing page
+// shortens the search window (reported to the player) instead of
+// silently splicing a gap into the counts. Null when even the
+// sample can't be covered contiguously.
+async function fetchClosedHourly(
+  wantHours: number,
+): Promise<PatternCandle[] | null> {
+  const endSec = Math.floor(Date.now() / 3600000) * 3600;
+  const pages = Math.ceil(wantHours / 300);
+  const windows = Array.from({ length: pages }, (_, i) => {
+    const pageEnd = endSec - i * 300 * 3600;
+    return { start: pageEnd - 300 * 3600, end: pageEnd };
+  });
+  const byT = new Map<number, PatternCandle>();
+  for (let i = 0; i < windows.length; i += 4) {
+    const batch = await Promise.all(
+      windows
+        .slice(i, i + 4)
+        .map((w) =>
+          fetchBtcCandlesWindow(
+            new Date(w.start * 1000).toISOString(),
+            new Date(w.end * 1000).toISOString(),
+          ),
+        ),
+    );
+    for (const page of batch) {
+      if (!page) continue;
+      for (const c of page) {
+        if (c.t < endSec && c.t >= endSec - wantHours * 3600) byT.set(c.t, c);
+      }
+    }
+  }
+  const sorted = [...byT.values()].sort((a, b) => a.t - b.t);
+  // Contiguous suffix ending on the newest closed candle.
+  let startIdx = sorted.length;
+  let expectT = endSec - 3600;
+  while (startIdx > 0 && sorted[startIdx - 1]!.t === expectT) {
+    startIdx--;
+    expectT -= 3600;
+  }
+  const contiguous = sorted.slice(startIdx);
+  return contiguous.length >= LIB_SAMPLE_HOURS ? contiguous : null;
+}
+
+const patternLibraryResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  sample_hours: z.number(),
+  sample_start_t: z.number().nullable(),
+  sample_end_t: z.number().nullable(), // start time of the newest closed candle in the sample
+  search_hours: z.number(),
+  forward_hours: z.number(),
+  threshold_pct: z.number(),
+  hunter_answered: z.number(),
+  hunter_checked: z.number(),
+  hunter_unread: z.number(),
+  patterns: z.array(
+    z.object({
+      kind: z.string(),
+      name: z.string(),
+      bias: z.enum(["bullish", "bearish", "neutral"]),
+      tier: z.number(),
+      looks_like: z.string(),
+      watch_next: z.string(),
+      rule: z.string(),
+      occurrences: z.number(),
+      up: z.number(),
+      down: z.number(),
+      sideways: z.number(),
+      example: z
+        .object({
+          candles: z.array(patternCandleSchema),
+          in_sample: z.boolean(),
+        })
+        .nullable(),
+      hunter_answered: z.number(),
+      hunter_correct: z.number(),
+    }),
+  ),
+});
+
+type PatternLibraryResponse = z.infer<typeof patternLibraryResponse>;
+
 // --- League activity feed (League tab) ---------------------------
 // The League tab's living surface: a feed of league events that is
 // DERIVED, never stored — every entry is recomputed from the real
@@ -1701,6 +4342,29 @@ function leagueRanks(youMmr: number): Map<string, number> {
     { key: "You", mmr: youMmr },
   ];
   seats.sort((a, b) => b.mmr - a.mmr);
+  return new Map(seats.map((s, i) => [s.key, i + 1]));
+}
+
+// Phase 3: the League standings table sorts by REAL coin stack, so
+// Power Rankings movement compares against stack rank (ties break
+// by MMR, matching the client's table). Callers that only need the
+// power rank itself (title shot, challenger order) may omit stacks
+// and fall back to MMR ranks — movement is only displayed from
+// getPowerRankings, which always passes real stacks.
+function stackRanks(
+  youMmr: number,
+  stacks?: { you: number; bots: Map<string, number> },
+): Map<string, number> {
+  if (!stacks) return leagueRanks(youMmr);
+  const seats = [
+    ...BOT_LEAGUE_CARDS.map((c) => ({
+      key: c.name,
+      stack: stacks.bots.get(c.name) ?? 0,
+      mmr: c.mmr,
+    })),
+    { key: "You", stack: stacks.you, mmr: youMmr },
+  ];
+  seats.sort((a, b) => b.stack - a.stack || b.mmr - a.mmr);
   return new Map(seats.map((s, i) => [s.key, i + 1]));
 }
 
@@ -1766,6 +4430,1071 @@ const leagueActivityResponse = z.object({
 type LeagueActivityResponse = z.infer<typeof leagueActivityResponse>;
 type LeagueEntry = LeagueActivityResponse["entries"][number];
 
+// --- League Power Rankings (League tab) --------------------------
+// "Who's actually hot": every league player (the player + the six
+// bot rivals) ranked by current strength from FINISHED duels only,
+// derived on every read from the same stored record the standings
+// and scouting read. Bots never play each other in this league, so
+// a bot's row is only its finished duels against the player and the
+// player's row is all of their finished duels — no bot-vs-bot
+// result exists, is counted, or is implied. Void and live/open
+// duels are excluded and reported as excluded counts, never as
+// results. A finished duel against a non-league opponent counts in
+// the player's row and is named as such; it creates no row.
+//
+// The formula is rank-based and printed in the sheet in plain
+// words: only players with POWER_MIN_GAMES+ finished duels are
+// ranked; everyone else is provisional with their real numbers
+// shown. Among the ranked, each of three categories — average duel
+// score (the final score stamped on each finished duel), win %,
+// and last-5 form (win % over the last five finished duels) —
+// awards points by league rank in that category: best gets N
+// points (N = ranked players), next N−1, and so on; ties share the
+// better rank's points; no stored score ranks last in the score
+// category. Power points are the sum; most points is #1; a total
+// tie breaks on average score, then win %, then name. Movement is
+// standings rank minus power rank (standings = the coin-stack table).
+// Net coins per duel is coins won from the other side minus coins
+// lost to them, per finished duel — pots, bounties, and Comeback
+// payouts count; a returned own escrow does not.
+
+const POWER_MIN_GAMES = 3;
+
+const powerRankingsResponse = z.object({
+  ok: z.boolean(),
+  min_games: z.number(),
+  ranked_count: z.number(),
+  finished_duels: z.number(),
+  void_duels: z.number(),
+  live_duels: z.number(),
+  non_league_finished: z.number(),
+  non_league_names: z.array(z.string()),
+  rows: z.array(
+    z.object({
+      name: z.string(),
+      you: z.boolean(),
+      bot: z.boolean(),
+      standings_rank: z.number(),
+      power_rank: z.number().nullable(),
+      movement: z.number().nullable(),
+      gp: z.number(),
+      wins: z.number(),
+      losses: z.number(),
+      win_pct: z.number().nullable(),
+      avg_score: z.number().nullable(),
+      scored_games: z.number(),
+      form: z.array(z.enum(["W", "L"])),
+      form_pct: z.number().nullable(),
+      net_coins: z.number(),
+      net_per_duel: z.number().nullable(),
+      power_points: z.number().nullable(),
+      category_points: z
+        .object({
+          avg_score: z.number(),
+          win_pct: z.number(),
+          form: z.number(),
+        })
+        .nullable(),
+    }),
+  ),
+});
+
+type PowerRankingsResponse = z.infer<typeof powerRankingsResponse>;
+type PowerRow = PowerRankingsResponse["rows"][number];
+
+// Net coins the PLAYER won from the other side in one finished
+// duel (negative when the other side won them). Settlement stamps
+// payout_coins = coins credited (pot + bounty collected + own
+// bounty escrow returned; Comeback 25 or 0 at the cap; loss 0), so
+// net = payout − wager escrowed − own bounty escrowed. Rows from
+// before that stamp fall back to the same arithmetic from the
+// duel's own terms: a standard win nets the bot's matched escrow
+// (plus a collected bounty), a loss costs the wager (plus a lost
+// own bounty), a Comeback win pays the flat 25, a Comeback loss
+// costs nothing. The bot's net is the exact opposite.
+function playerNetCoins(d: DuelRow): number {
+  const ownBountyEscrow = d.bountyHolder === "you" ? d.bountyCoins : 0;
+  if (d.payoutCoins != null) {
+    return d.payoutCoins - d.wager - ownBountyEscrow;
+  }
+  if (d.kind === "comeback") {
+    return d.winner === "you" ? COMEBACK_WIN_COINS : 0;
+  }
+  if (d.winner === "you") {
+    return (
+      d.opponentEscrow +
+      (d.bountyHolder === "opponent" ? d.bountyCoins : 0)
+    );
+  }
+  return -(d.wager + ownBountyEscrow);
+}
+
+function powerRankings(
+  allDuels: DuelRow[],
+  youMmr: number,
+  stacks?: { you: number; bots: Map<string, number> },
+): PowerRankingsResponse {
+  const finished = completedDuels(allDuels);
+  const ranks = stackRanks(youMmr, stacks);
+  const leagueNames = new Set(
+    BOT_LEAGUE_CARDS.map((c) => c.name.trim().toLowerCase()),
+  );
+  const nonLeague = finished.filter(
+    (d) => !leagueNames.has(d.opponent.trim().toLowerCase()),
+  );
+  const nonLeagueNames = [...new Set(nonLeague.map((d) => d.opponent))];
+
+  const buildRow = (name: string, you: boolean): PowerRow => {
+    const mine = you
+      ? finished
+      : finished.filter(
+          (d) => d.opponent.trim().toLowerCase() === name.trim().toLowerCase(),
+        );
+    const won = (d: DuelRow) =>
+      you ? d.winner === "you" : d.winner === "opponent";
+    const wins = mine.filter(won).length;
+    const scores = mine
+      .map((d) => (you ? d.yourScore : d.oppScore))
+      .filter((s): s is number => s != null);
+    const form = mine.slice(-5).map((d) => (won(d) ? "W" : "L") as "W" | "L");
+    const formWins = form.filter((r) => r === "W").length;
+    const netCoins = mine.reduce(
+      (s, d) => s + (you ? playerNetCoins(d) : -playerNetCoins(d)),
+      0,
+    );
+    return {
+      name,
+      you,
+      bot: !you,
+      standings_rank: ranks.get(name) ?? BOT_LEAGUE_CARDS.length + 1,
+      power_rank: null,
+      movement: null,
+      gp: mine.length,
+      wins,
+      losses: mine.length - wins,
+      win_pct: mine.length > 0 ? (wins / mine.length) * 100 : null,
+      avg_score:
+        scores.length > 0
+          ? scores.reduce((a, b) => a + b, 0) / scores.length
+          : null,
+      scored_games: scores.length,
+      form,
+      form_pct: form.length > 0 ? (formWins / form.length) * 100 : null,
+      net_coins: netCoins,
+      net_per_duel: mine.length > 0 ? netCoins / mine.length : null,
+      power_points: null,
+      category_points: null,
+    };
+  };
+
+  const rows = [
+    ...BOT_LEAGUE_CARDS.map((c) => buildRow(c.name, false)),
+    buildRow("You", true),
+  ];
+  const ranked = rows.filter((r) => r.gp >= POWER_MIN_GAMES);
+  const provisional = rows.filter((r) => r.gp < POWER_MIN_GAMES);
+  const n = ranked.length;
+
+  // Category points by league rank among the ranked only. A null
+  // value (no stored score) ranks below every real value; equal
+  // values share the better rank's points.
+  const categoryPoints = (
+    valueOf: (r: PowerRow) => number | null,
+  ): Map<string, number> => {
+    const pts = new Map<string, number>();
+    for (const r of ranked) {
+      const v = valueOf(r);
+      const better = ranked.filter((o) => {
+        const ov = valueOf(o);
+        if (ov == null) return false;
+        return v == null || ov > v;
+      }).length;
+      pts.set(r.name, n - better);
+    }
+    return pts;
+  };
+  const byScore = categoryPoints((r) => r.avg_score);
+  const byWin = categoryPoints((r) => r.win_pct);
+  const byForm = categoryPoints((r) => r.form_pct);
+  for (const r of ranked) {
+    const cat = {
+      avg_score: byScore.get(r.name) ?? 0,
+      win_pct: byWin.get(r.name) ?? 0,
+      form: byForm.get(r.name) ?? 0,
+    };
+    r.category_points = cat;
+    r.power_points = cat.avg_score + cat.win_pct + cat.form;
+  }
+  const descNullLast = (a: number | null, b: number | null) =>
+    (b ?? -Infinity) - (a ?? -Infinity);
+  ranked.sort(
+    (a, b) =>
+      (b.power_points ?? 0) - (a.power_points ?? 0) ||
+      descNullLast(a.avg_score, b.avg_score) ||
+      descNullLast(a.win_pct, b.win_pct) ||
+      descNullLast(a.form_pct, b.form_pct) ||
+      a.name.localeCompare(b.name),
+  );
+  ranked.forEach((r, i) => {
+    r.power_rank = i + 1;
+    r.movement = r.standings_rank - (i + 1);
+  });
+  // Provisional: closest to qualifying first (most finished
+  // duels), then standings order. They hold no power rank.
+  provisional.sort(
+    (a, b) => b.gp - a.gp || a.standings_rank - b.standings_rank,
+  );
+
+  return {
+    ok: true,
+    min_games: POWER_MIN_GAMES,
+    ranked_count: n,
+    finished_duels: finished.length,
+    void_duels: allDuels.filter((d) => d.status === "void").length,
+    live_duels: allDuels.filter(
+      (d) => d.status === "open" || d.status === "active",
+    ).length,
+    non_league_finished: nonLeague.length,
+    non_league_names: nonLeagueNames,
+    rows: [...ranked, ...provisional],
+  };
+}
+
+// ---------- Weekly Division Ladder (League tab) ----------
+// Mon 12:00 AM – Sun 11:59 PM Detroit league weeks on the Bronze ->
+// Diamond ladder (pure rules in divisionLogic.ts). The weekly table
+// derives from the finished-duel record on every read: you plus the
+// six labeled BOT house rivals, weekly points = best-5 finished-duel
+// scores, bot points only from real finished duels against you —
+// no bot-vs-bot duel or score exists. Green promotion zone = top 2,
+// red demotion zone = bottom 2, drawn on the table; bots never take
+// a promotion/demotion slot. Only your division moves, at most one
+// step per judged week, and only with 3+ finished duels that week —
+// a quiet week holds, no punishment for absence.
+//
+// Judging is lazy and exactly-once, like Daily Pick settlement:
+// reading the ladder first judges every elapsed week since the
+// anchor week that has no history row yet, oldest first. Each
+// week's history insert (unique week_key) and the division update
+// land in one batch, so concurrent loads can apply a week-end move
+// at most once — the loser’s batch rolls back on the unique index
+// and it re-reads the winner’s state. Weeks before the anchor (the
+// first week the ladder ever read) are never judged: you start in
+// Bronze in the current week. No coins move anywhere here.
+
+const divisionRowSchema = z.object({
+  rank: z.number(),
+  name: z.string(),
+  you: z.boolean(),
+  bot: z.boolean(),
+  points: z.number(),
+  finished: z.number(),
+  wins: z.number(),
+  losses: z.number(),
+  counted_scores: z.array(z.number()),
+  uncounted_scores: z.array(z.number().nullable()),
+  zone: z.enum(["promotion", "demotion", "none"]),
+});
+
+const divisionStateResponse = z.object({
+  ok: z.boolean(),
+  server_now: z.string(),
+  division: z.string(),
+  division_index: z.number(),
+  next_division: z.string().nullable(),
+  prev_division: z.string().nullable(),
+  ladder: z.array(z.string()),
+  week_key: z.string(), // Monday Detroit day key of the running week
+  week_label: z.string(),
+  closes_at: z.string(), // next Monday 12:00 AM Detroit (judgement)
+  best_n: z.number(),
+  min_duels: z.number(),
+  rows: z.array(divisionRowSchema),
+  your_rank: z.number(),
+  your_points: z.number(),
+  your_finished: z.number(),
+  projected: z.object({
+    outcome: z.enum(["promoted", "demoted", "held"]),
+    to_division: z.string(),
+    reason: z.string(),
+  }),
+  non_league_finished: z.number(),
+  non_league_names: z.array(z.string()),
+  live_duels: z.number(),
+  void_duels: z.number(),
+  history: z.array(
+    z.object({
+      week_key: z.string(),
+      week_label: z.string(),
+      from_division: z.string(),
+      to_division: z.string(),
+      outcome: z.enum(["promoted", "demoted", "held"]),
+      rank: z.number(),
+      points: z.number(),
+      finished_duels: z.number(),
+      detail: z.string(),
+      judged_at: z.string(),
+    }),
+  ),
+});
+
+type DivisionStateResponse = z.infer<typeof divisionStateResponse>;
+
+const DIVISION_MONTHS = [
+  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+function divisionDayLabel(key: string): string {
+  const [, m = 1, d = 1] = key.split("-").map(Number);
+  return `${DIVISION_MONTHS[m - 1] ?? ""} ${d}`;
+}
+function divisionWeekLabel(weekKey: string): string {
+  return `Mon ${divisionDayLabel(weekKey)} – Sun ${divisionDayLabel(addDaysKey(weekKey, 6))}`;
+}
+
+function divisionDuels(allDuels: DuelRow[]): DivisionDuel[] {
+  return allDuels.map((d) => ({
+    opponent: d.opponent,
+    status: d.status,
+    winner: d.winner,
+    yourScore: d.yourScore,
+    oppScore: d.oppScore,
+    completedDayKey: d.completedAt ? detroitDayKey(d.completedAt) : null,
+  }));
+}
+
+// Judge every elapsed league week since the anchor that has no
+// history row yet, oldest first, applying each week-end move
+// exactly once. Returns the settled division + full history.
+async function settleDivisionWeeks(
+  ctx: Ctx,
+  allDuels: DuelRow[],
+  handle: string,
+  currentWeekKey: string,
+): Promise<{
+  division: string;
+  history: Array<typeof schema.divisionHistory.$inferSelect>;
+}> {
+  const db = ctx.db<typeof schema>();
+  let stateRows = await db.select().from(schema.divisionState);
+  if (stateRows.length === 0) {
+    // First read ever: start in Bronze, anchored to the running
+    // week. A concurrent first read may win the insert — either
+    // way the stored row is the anchor both callers judge from.
+    try {
+      await db.insert(schema.divisionState).values({
+        id: 1,
+        division: "Bronze",
+        anchorWeekKey: currentWeekKey,
+      });
+    } catch {
+      // Another load anchored the ladder first; re-read below.
+    }
+    stateRows = await db.select().from(schema.divisionState);
+  }
+  const state = stateRows[0];
+  if (!state) return { division: "Bronze", history: [] };
+
+  const duels = divisionDuels(allDuels);
+  const botNames = BOT_LEAGUE_CARDS.map((c) => c.name);
+  let division: string = state.division;
+
+  // Elapsed weeks run from the anchor up to (not including) the
+  // running week. Cap the walk so a long absence still settles in
+  // one read without an unbounded loop.
+  for (
+    let weekKey = state.anchorWeekKey, guard = 0;
+    weekKey < currentWeekKey && guard < 260;
+    weekKey = addDaysKey(weekKey, 7), guard++
+  ) {
+    const judged = await db
+      .select()
+      .from(schema.divisionHistory)
+      .where(eq(schema.divisionHistory.weekKey, weekKey));
+    if (judged.length > 0) {
+      // Already judged (by an earlier read): the stored division
+      // already carries this week's move — but if this call raced
+      // the winner, re-read the division so later weeks judge from
+      // the settled value, never a stale one.
+      const fresh = await db.select().from(schema.divisionState);
+      if (fresh[0]) division = fresh[0].division;
+      continue;
+    }
+    const table = divisionTable(duels, botNames, handle, weekKey);
+    const decision = divisionDecision(table, division);
+    try {
+      // Claim first, move second — together: the unique week_key
+      // makes this batch the one and only application of the
+      // week-end move. A racing read's batch rolls back whole.
+      await db.batch([
+        db.insert(schema.divisionHistory).values({
+          weekKey,
+          fromDivision: decision.fromDivision,
+          toDivision: decision.toDivision,
+          outcome: decision.outcome,
+          rank: decision.rank,
+          points: decision.points,
+          finishedDuels: decision.finished,
+          detail: decision.reason,
+        }),
+        db
+          .update(schema.divisionState)
+          .set({ division: decision.toDivision, updatedAt: new Date() })
+          .where(eq(schema.divisionState.id, 1)),
+      ]);
+      division = decision.toDivision;
+    } catch {
+      // Lost the race for this week: the winner's move stands.
+      // Re-read the settled division and keep judging later weeks
+      // from it.
+      const fresh = await db.select().from(schema.divisionState);
+      if (fresh[0]) division = fresh[0].division;
+    }
+  }
+
+  const history = await db
+    .select()
+    .from(schema.divisionHistory)
+    .orderBy(desc(schema.divisionHistory.weekKey))
+    .limit(26);
+  const fresh = await db.select().from(schema.divisionState);
+  return { division: fresh[0]?.division ?? division, history };
+}
+
+async function loadDivisionState(ctx: Ctx): Promise<DivisionStateResponse> {
+  const db = ctx.db<typeof schema>();
+  const now = new Date();
+  const currentWeekKey = leagueWeekKey(detroitDayKey(now));
+  const [profileRows, allDuels] = await Promise.all([
+    db.select().from(schema.playerProfile),
+    db.select().from(schema.duels).orderBy(asc(schema.duels.id)),
+  ]);
+  const handle = profileRows[0]?.handle?.trim() || "You";
+  const { division, history } = await settleDivisionWeeks(
+    ctx,
+    allDuels,
+    handle,
+    currentWeekKey,
+  );
+  const table = divisionTable(
+    divisionDuels(allDuels),
+    BOT_LEAGUE_CARDS.map((c) => c.name),
+    handle,
+    currentWeekKey,
+  );
+  const projected = divisionDecision(table, division);
+  const idx = divisionIndex(division);
+  const weekEndKey = addDaysKey(currentWeekKey, 6);
+  return {
+    ok: true,
+    server_now: now.toISOString(),
+    division,
+    division_index: idx,
+    next_division: DIVISIONS[idx + 1] ?? null,
+    prev_division: DIVISIONS[idx - 1] ?? null,
+    ladder: [...DIVISIONS],
+    week_key: currentWeekKey,
+    week_label: divisionWeekLabel(currentWeekKey),
+    closes_at: new Date(
+      detroitWallToUtcMs(addDaysKey(currentWeekKey, 7), 0, 0),
+    ).toISOString(),
+    best_n: DIVISION_BEST_N,
+    min_duels: DIVISION_MIN_DUELS,
+    rows: table.rows.map((r) => ({
+      rank: r.rank,
+      name: r.name,
+      you: r.you,
+      bot: r.bot,
+      points: r.points,
+      finished: r.finished,
+      wins: r.wins,
+      losses: r.losses,
+      counted_scores: r.countedScores,
+      uncounted_scores: r.uncountedScores,
+      zone: r.zone,
+    })),
+    your_rank: table.yourRank,
+    your_points: table.yourPoints,
+    your_finished: table.yourFinished,
+    projected: {
+      outcome: projected.outcome,
+      to_division: projected.toDivision,
+      reason: projected.reason,
+    },
+    non_league_finished: table.nonLeagueFinished,
+    non_league_names: table.nonLeagueNames,
+    live_duels: allDuels.filter(
+      (d) => d.status === "open" || d.status === "active",
+    ).length,
+    void_duels: allDuels.filter(
+      (d) =>
+        d.status === "void" &&
+        d.completedAt != null &&
+        detroitDayKey(d.completedAt) >= currentWeekKey &&
+        detroitDayKey(d.completedAt) <= weekEndKey,
+    ).length,
+    history: history.map((h) => ({
+      week_key: h.weekKey,
+      week_label: divisionWeekLabel(h.weekKey),
+      from_division: h.fromDivision,
+      to_division: h.toDivision,
+      outcome: h.outcome,
+      rank: h.rank,
+      points: h.points,
+      finished_duels: h.finishedDuels,
+      detail: h.detail,
+      judged_at: h.createdAt.toISOString(),
+    })),
+  };
+}
+
+// ---------- Weekend Tournament Gauntlet (Battle tab) ----------
+// Fri 12:00 AM – Sun 11:59 PM Detroit, one entry per weekend. The
+// 8-slot bracket is you + the six bot rivals seeded from the Power
+// Rankings (ranked players in power order, provisional players after
+// them in the rankings' own provisional order) + one open slot. ONLY
+// the player's path is real: quarterfinal vs the weakest bot seed,
+// semifinal vs the middle bot seed, final vs the top bot seed —
+// escalating Sprint duels at a fixed 25-coin stake (quarter rule
+// applies; win takes the 50 pot as normal, from the bot's real
+// stack). The other seeded rivals are shown awaiting; no bot-vs-bot
+// score or result exists or is invented. Winning the final pays a
+// one-time +50 house champion bonus through the ledger (exactly
+// once — gauntlet_bonus_claims' unique weekend_key) and the champion
+// entry row is the Gauntlet Champion trophy with its weekend date.
+// Lose and the run ends where it ended; a void round (dead tie /
+// feed stall / neither tapped) refunds and replays inside the same
+// weekend. An unfinished run expires at Sunday midnight Detroit: a
+// duel still live then settles normally for its pot, but the run
+// cannot advance and no bonus pays — the final's bell must beat
+// midnight for the title. Seeds snapshot at entry and never re-seed
+// mid-weekend; before Friday the sheet shows projected seeds, a real
+// countdown, and last weekend's result. Entry itself moves no
+// coins: the 25 escrows when each round's duel starts, exactly once
+// per attempt. Gauntlet duels carry no bounty (the stake is exactly
+// 25) and no rematch (the bracket is the series).
+
+const GAUNTLET_STAKE = 25;
+const GAUNTLET_POT = GAUNTLET_STAKE * 2;
+const GAUNTLET_CHAMPION_BONUS = 50;
+const GAUNTLET_ROUND_LABELS = ["Quarterfinal", "Semifinal", "Final"] as const;
+
+type GauntletEntryRow = typeof schema.gauntletEntries.$inferSelect;
+type GauntletSeed = {
+  seed: number;
+  name: string;
+  you: boolean;
+  bot: boolean;
+  basis: string;
+  power_rank: number | null;
+  gp: number;
+};
+
+// The gauntlet's clock — real time, always. Every gauntlet window,
+// entry, round, and expiry decision reads now through here so the
+// Fri–Sun Detroit rules have exactly one time source.
+function gauntletNow(): Date {
+  return new Date();
+}
+
+// The gauntlet window for an instant: during Fri–Sun Detroit the
+// current weekend (keyed by its Friday); Mon–Thu the upcoming
+// Friday, with last weekend's Friday alongside for its result.
+function gauntletWindow(now: Date): {
+  todayKey: string;
+  isWeekend: boolean;
+  fridayKey: string;
+  lastFridayKey: string;
+  opensAtMs: number;
+  closesAtMs: number;
+} {
+  const todayKey = detroitDayKey(now);
+  const dow = new Date(`${todayKey}T00:00:00Z`).getUTCDay(); // Detroit calendar: 0 Sun .. 6 Sat
+  const isWeekend = dow === 5 || dow === 6 || dow === 0;
+  const fridayKey = isWeekend
+    ? addDaysKey(todayKey, dow === 0 ? -2 : 5 - dow)
+    : addDaysKey(todayKey, 5 - dow);
+  return {
+    todayKey,
+    isWeekend,
+    fridayKey,
+    lastFridayKey: addDaysKey(fridayKey, -7),
+    opensAtMs: detroitWallToUtcMs(fridayKey, 0, 0),
+    closesAtMs: detroitWallToUtcMs(addDaysKey(fridayKey, 3), 0, 0),
+  };
+}
+
+const GAUNTLET_MONTHS = [
+  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+function gauntletDayLabel(key: string): string {
+  const [, m = 1, d = 1] = key.split("-").map(Number);
+  return `${GAUNTLET_MONTHS[m - 1] ?? ""} ${d}`;
+}
+function gauntletWeekendLabel(fridayKey: string): string {
+  return `Fri ${gauntletDayLabel(fridayKey)} – Sun ${gauntletDayLabel(addDaysKey(fridayKey, 2))}`;
+}
+
+// Seeds from the Power Rankings' published order (ranked first by
+// power, then provisional closest-to-qualifying first) — the same
+// rows the League sheet prints, so a seed can always be checked
+// against the rankings. Basis says plainly whether the seed is a
+// real power rank or a provisional place.
+function gauntletSeeds(
+  allDuels: DuelRow[],
+  youMmr: number,
+  handle: string,
+  stacks?: { you: number; bots: Map<string, number> },
+): GauntletSeed[] {
+  const rankings = powerRankings(allDuels, youMmr, stacks);
+  return rankings.rows.map((r, i) => ({
+    seed: i + 1,
+    name: r.you ? handle : r.name,
+    you: r.you,
+    bot: r.bot,
+    basis:
+      r.power_rank != null
+        ? `Power #${r.power_rank} · ${r.gp} finished duels`
+        : `Provisional · ${r.gp} finished duel${r.gp === 1 ? "" : "s"} (ranked at ${POWER_MIN_GAMES})`,
+    power_rank: r.power_rank,
+    gp: r.gp,
+  }));
+}
+
+function parseGauntletSeeds(json: string): GauntletSeed[] {
+  try {
+    const parsed = JSON.parse(json) as GauntletSeed[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+// The player's path through the bracket: weakest bot seed first,
+// middle bot seed in the semifinal, top bot seed in the final. The
+// remaining three bot seeds are the awaiting slots.
+function gauntletPath(seeds: GauntletSeed[]): {
+  opponents: GauntletSeed[];
+  awaiting: GauntletSeed[];
+} {
+  const bots = seeds.filter((s) => s.bot).sort((a, b) => a.seed - b.seed);
+  const pick = (i: number): GauntletSeed =>
+    bots[i] ?? bots[bots.length - 1] ?? seeds[0] ?? {
+      seed: 0, name: "Nova", you: false, bot: true,
+      basis: "", power_rank: null, gp: 0,
+    };
+  return {
+    opponents: [pick(5), pick(2), pick(0)],
+    awaiting: [pick(1), pick(3), pick(4)],
+  };
+}
+
+function gauntletDuelIds(entry: GauntletEntryRow): Array<number | null> {
+  return [entry.qfDuelId, entry.sfDuelId, entry.finalDuelId];
+}
+
+// Pay the one-time +50 house champion bonus. The claim insert, the
+// wallet credit, the ledger row, and the entry stamp land in one
+// batch: a second attempt (reopen, reload, double settle) hits the
+// unique weekend_key and the whole batch rolls back, so the bonus
+// can never pay twice. Returns true only when this call paid it.
+async function payGauntletBonus(
+  ctx: Ctx,
+  entry: GauntletEntryRow,
+): Promise<boolean> {
+  if (entry.bonusCoins > 0) return false;
+  const db = ctx.db<typeof schema>();
+  const walletRows = await db.select().from(schema.wallet);
+  const w = walletRows[0];
+  if (!w) return false;
+  try {
+    await db.batch([
+      db.insert(schema.gauntletBonusClaims).values({
+        weekendKey: entry.weekendKey,
+        coins: GAUNTLET_CHAMPION_BONUS,
+      }),
+      db
+        .update(schema.wallet)
+        .set({ balance: w.balance + GAUNTLET_CHAMPION_BONUS })
+        .where(eq(schema.wallet.id, w.id)),
+      db.insert(schema.walletTxns).values({
+        type: "gauntlet_bonus",
+        amount: GAUNTLET_CHAMPION_BONUS,
+        label: `Weekend Gauntlet Champion bonus — ${gauntletWeekendLabel(entry.weekendKey)} (house-paid, once)`,
+      }),
+      db
+        .update(schema.gauntletEntries)
+        .set({
+          bonusCoins: GAUNTLET_CHAMPION_BONUS,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.gauntletEntries.id, entry.id)),
+    ]);
+  } catch {
+    // Already claimed — the bonus paid exactly once, earlier.
+    if (entry.bonusCoins === 0) {
+      await db
+        .update(schema.gauntletEntries)
+        .set({ bonusCoins: GAUNTLET_CHAMPION_BONUS, updatedAt: new Date() })
+        .where(eq(schema.gauntletEntries.id, entry.id));
+      entry.bonusCoins = GAUNTLET_CHAMPION_BONUS;
+    }
+    return false;
+  }
+  entry.bonusCoins = GAUNTLET_CHAMPION_BONUS;
+  ctx.invalidateQueries();
+  return true;
+}
+
+// Bring a stored entry up to date with its linked duels and the
+// clock: wins advance, a loss eliminates, a void round waits to
+// replay, the final's bell beating Sunday midnight crowns the
+// champion (and pays the bonus once), and an unfinished run with no
+// live duel expires once the weekend has closed. A duel still live
+// past midnight keeps the entry active until it settles — it pays
+// its pot normally, but the run cannot advance past it.
+async function reconcileGauntletEntry(
+  ctx: Ctx,
+  entry: GauntletEntryRow,
+  nowMs: number,
+): Promise<GauntletEntryRow> {
+  const db = ctx.db<typeof schema>();
+  if (entry.status === "champion") {
+    await payGauntletBonus(ctx, entry);
+    return entry;
+  }
+  if (entry.status === "eliminated" || entry.status === "expired") {
+    return entry;
+  }
+  const closesAtMs = detroitWallToUtcMs(addDaysKey(entry.weekendKey, 3), 0, 0);
+  const ids = gauntletDuelIds(entry);
+  let status: GauntletEntryRow["status"] = "active";
+  let currentRound = entry.currentRound;
+  let eliminatedRound: number | null = entry.eliminatedRound;
+  let championAt: Date | null = entry.championAt;
+  let liveDuel = false;
+  for (let round = 0; round < 3; round++) {
+    const duelId = ids[round];
+    if (duelId == null) {
+      currentRound = round;
+      break;
+    }
+    const duel = await loadDuel(ctx, duelId);
+    if (!duel) {
+      currentRound = round;
+      break;
+    }
+    if (duel.status === "open" || duel.status === "active") {
+      liveDuel = true;
+      currentRound = round;
+      break;
+    }
+    if (duel.status === "void") {
+      currentRound = round; // refunded — the round replays
+      break;
+    }
+    if (duel.winner !== "you") {
+      status = "eliminated";
+      eliminatedRound = round;
+      currentRound = round;
+      break;
+    }
+    if (round === 2) {
+      const bellMs =
+        duel.sprintEndsAt?.getTime() ?? duel.completedAt?.getTime() ?? nowMs;
+      if (bellMs < closesAtMs) {
+        status = "champion";
+        championAt = duel.completedAt ?? new Date(nowMs);
+      } else {
+        // The final settled after Sunday midnight: pot paid as
+        // normal, but the run expired — no title, no bonus.
+        status = "expired";
+        eliminatedRound = 2;
+      }
+      currentRound = 3;
+      break;
+    }
+    currentRound = round + 1;
+  }
+  if (status === "active" && !liveDuel && nowMs >= closesAtMs) {
+    status = "expired";
+    eliminatedRound = Math.min(currentRound, 2);
+  }
+  if (
+    status !== entry.status ||
+    currentRound !== entry.currentRound ||
+    eliminatedRound !== entry.eliminatedRound ||
+    (championAt?.getTime() ?? null) !== (entry.championAt?.getTime() ?? null)
+  ) {
+    await db
+      .update(schema.gauntletEntries)
+      .set({
+        status,
+        currentRound,
+        eliminatedRound,
+        championAt,
+        updatedAt: new Date(nowMs),
+      })
+      .where(eq(schema.gauntletEntries.id, entry.id));
+    entry = { ...entry, status, currentRound, eliminatedRound, championAt };
+    ctx.invalidateQueries();
+  }
+  if (entry.status === "champion") await payGauntletBonus(ctx, entry);
+  return entry;
+}
+
+// Settlement hook (called from autoCompleteDuel's settleMoney for
+// kind "gauntlet" only): reconcile the bracket and return the
+// plain-words gauntlet note for the settlement message.
+async function gauntletAfterDuelSettled(
+  ctx: Ctx,
+  d: DuelRow,
+  status: "completed" | "void",
+  winner: string | null,
+): Promise<string | null> {
+  const db = ctx.db<typeof schema>();
+  const entries = await db.select().from(schema.gauntletEntries);
+  const entry = entries.find((e) => gauntletDuelIds(e).includes(d.id));
+  if (!entry) return null;
+  const round = gauntletDuelIds(entry).indexOf(d.id);
+  const label = GAUNTLET_ROUND_LABELS[round] ?? "Gauntlet";
+  const seeds = parseGauntletSeeds(entry.seeds);
+  const { opponents } = gauntletPath(seeds);
+  const nowMs = gauntletNow().getTime();
+  const reconciled = await reconcileGauntletEntry(ctx, entry, nowMs);
+  const win = gauntletWindow(new Date(nowMs));
+  if (status === "void") {
+    return win.isWeekend && win.fridayKey === entry.weekendKey
+      ? `Weekend Gauntlet ${label.toLowerCase()} voided — stake refunded, replay the round before Sunday midnight Detroit. Your entry stands.`
+      : `Weekend Gauntlet ${label.toLowerCase()} voided — stake refunded. The weekend has closed, so the run expires with no bonus.`;
+  }
+  if (winner !== "you") {
+    return `Weekend Gauntlet run ended in the ${label.toLowerCase()} vs ${d.opponent} (BOT) — the bracket shows where it ended. One entry per weekend; the next gauntlet opens Friday.`;
+  }
+  if (round < 2) {
+    const next = opponents[round + 1];
+    return win.isWeekend && win.fridayKey === entry.weekendKey
+      ? `Weekend Gauntlet ${label.toLowerCase()} won — the ${(GAUNTLET_ROUND_LABELS[round + 1] ?? "next round").toLowerCase()} vs ${next?.name ?? "the next seed"} (BOT) is next, same ${GAUNTLET_STAKE}-coin stake, any time before Sunday midnight Detroit.`
+      : `Weekend Gauntlet ${label.toLowerCase()} won after the weekend closed — the pot is yours, but the run expires here with no bonus.`;
+  }
+  if (reconciled.status === "champion") {
+    return `GAUNTLET CHAMPION — you beat the top seed ${d.opponent} (BOT) in the final. The ${GAUNTLET_POT}-coin pot plus the one-time +${GAUNTLET_CHAMPION_BONUS} house champion bonus are in your wallet, and the Gauntlet Champion trophy (${gauntletWeekendLabel(entry.weekendKey)}) is on your shelf.`;
+  }
+  return `Weekend Gauntlet final won after Sunday midnight — the ${GAUNTLET_POT}-coin pot is yours, but the run expired at midnight, so no champion bonus. The bell has to beat midnight for the title.`;
+}
+
+const gauntletSeedSchema = z.object({
+  seed: z.number(),
+  name: z.string(),
+  you: z.boolean(),
+  bot: z.boolean(),
+  basis: z.string(),
+  power_rank: z.number().nullable(),
+  gp: z.number(),
+});
+
+const gauntletStateResponse = z.object({
+  ok: z.boolean(),
+  server_now: z.string(),
+  phase: z.enum(["countdown", "open"]),
+  weekend_key: z.string(),
+  weekend_label: z.string(),
+  opens_at: z.string(),
+  closes_at: z.string(),
+  stake: z.number(),
+  pot: z.number(),
+  champion_bonus: z.number(),
+  balance: z.number(),
+  quarter_required: z.number(),
+  eligible: z.boolean(),
+  eligibility_note: z.string().nullable(),
+  seeds_projected: z.boolean(),
+  seeds: z.array(gauntletSeedSchema),
+  path: z.array(
+    z.object({
+      round: z.number(),
+      label: z.string(),
+      opponent: z.string(),
+      opponent_seed: z.number(),
+      opponent_basis: z.string(),
+      state: z.enum(["won", "lost", "live", "ready", "locked", "void", "expired"]),
+      duel_id: z.number().nullable(),
+      your_points: z.number().nullable(),
+      opp_points: z.number().nullable(),
+    }),
+  ),
+  awaiting: z.array(gauntletSeedSchema),
+  entry: z
+    .object({
+      weekend_key: z.string(),
+      status: z.string(),
+      current_round: z.number(),
+      entered_at: z.string(),
+      champion_at: z.string().nullable(),
+      bonus_coins: z.number(),
+    })
+    .nullable(),
+  last_weekend: z
+    .object({
+      weekend_key: z.string(),
+      weekend_label: z.string(),
+      status: z.string(),
+      detail: z.string(),
+      bonus_coins: z.number(),
+    })
+    .nullable(),
+  trophies: z.array(
+    z.object({
+      weekend_key: z.string(),
+      weekend_label: z.string(),
+      champion_at: z.string().nullable(),
+      bonus_coins: z.number(),
+    }),
+  ),
+});
+
+type GauntletStateResponse = z.infer<typeof gauntletStateResponse>;
+
+async function loadGauntletState(ctx: Ctx): Promise<GauntletStateResponse> {
+  const db = ctx.db<typeof schema>();
+  const now = gauntletNow();
+  const nowMs = now.getTime();
+  const win = gauntletWindow(now);
+  const { wallets } = await ensureTitleFoundation(ctx);
+  const [walletRows, profileRows, allDuels, player] = await Promise.all([
+    db.select().from(schema.wallet),
+    db.select().from(schema.playerProfile),
+    db.select().from(schema.duels).orderBy(asc(schema.duels.id)),
+    playerCrownStack(ctx),
+  ]);
+  const balance = walletRows[0]?.balance ?? 0;
+  const youMmr = walletRows[0]?.mmr ?? 1000;
+  const handle = profileRows[0]?.handle?.trim() || "You";
+  let entries = await db
+    .select()
+    .from(schema.gauntletEntries)
+    .orderBy(asc(schema.gauntletEntries.id));
+  // Reconcile the current and last weekends (expiry, advancement,
+  // and the exactly-once bonus safety net) before reading them.
+  for (const key of [win.fridayKey, win.lastFridayKey]) {
+    const found = entries.find((e) => e.weekendKey === key);
+    if (found) {
+      const reconciled = await reconcileGauntletEntry(ctx, found, nowMs);
+      entries = entries.map((e) => (e.id === found.id ? reconciled : e));
+    }
+  }
+  const entry = win.isWeekend
+    ? (entries.find((e) => e.weekendKey === win.fridayKey) ?? null)
+    : null;
+  const lastEntry =
+    entries.find((e) => e.weekendKey === win.lastFridayKey) ?? null;
+  const storedSeeds = entry ? parseGauntletSeeds(entry.seeds) : [];
+  const seedsProjected = storedSeeds.length === 0;
+  const seeds = seedsProjected
+    ? gauntletSeeds(allDuels, youMmr, handle, {
+        you: player.stack,
+        bots: new Map(wallets.map((w) => [w.name, w.stack])),
+      })
+    : storedSeeds;
+  const { opponents, awaiting } = gauntletPath(seeds);
+  const duelById = new Map(allDuels.map((d) => [d.id, d]));
+  const path = opponents.map((opp, round) => {
+    const duelId = entry ? (gauntletDuelIds(entry)[round] ?? null) : null;
+    const duel = duelId != null ? duelById.get(duelId) : undefined;
+    let state: GauntletStateResponse["path"][number]["state"] = "locked";
+    if (duel) {
+      if (duel.status === "open" || duel.status === "active") state = "live";
+      else if (duel.status === "void") state = "void";
+      else if (duel.winner === "you") state = "won";
+      else state = "lost";
+    } else if (entry?.status === "active" && entry.currentRound === round) {
+      state = "ready";
+    } else if (
+      entry?.status === "expired" &&
+      entry.eliminatedRound === round
+    ) {
+      state = "expired";
+    }
+    return {
+      round,
+      label: GAUNTLET_ROUND_LABELS[round] ?? `Round ${round + 1}`,
+      opponent: opp.name,
+      opponent_seed: opp.seed,
+      opponent_basis: opp.basis,
+      state,
+      duel_id: duelId,
+      your_points: duel?.yourPoints ?? null,
+      opp_points: duel?.oppPoints ?? null,
+    };
+  });
+  const quarterRequired = quarterRequirement(GAUNTLET_STAKE);
+  const eligible = balance >= GAUNTLET_STAKE && quarterRuleOk(balance, GAUNTLET_STAKE);
+  const eligibilityNote =
+    balance < GAUNTLET_STAKE
+      ? `The ${GAUNTLET_STAKE}-coin stake needs ${GAUNTLET_STAKE} free coins — you have ${balance.toLocaleString()} free. Win a duel or sell BTC to refill; no entry is taken until you can stake.`
+      : !quarterRuleOk(balance, GAUNTLET_STAKE)
+        ? `Quarter rule: a ${GAUNTLET_STAKE}-coin stake needs ${quarterRequired.toLocaleString()} coins in your wallet (stake at most 25% of your wallet) — you have ${balance.toLocaleString()} free. No entry is taken until you clear it.`
+        : null;
+  const lastDetail = (e: GauntletEntryRow): string => {
+    if (e.status === "champion")
+      return `Gauntlet Champion — final won, +${e.bonusCoins || GAUNTLET_CHAMPION_BONUS} house bonus paid once. Trophy on your shelf.`;
+    if (e.status === "eliminated")
+      return `Run ended in the ${(GAUNTLET_ROUND_LABELS[e.eliminatedRound ?? 0] ?? "quarterfinal").toLowerCase()} — stake lost as in any duel, no bonus.`;
+    if (e.status === "expired")
+      return "Expired unfinished at Sunday midnight Detroit — no bonus.";
+    return "A duel from last weekend is still settling — its pot pays normally, no bonus.";
+  };
+  return {
+    ok: true,
+    server_now: now.toISOString(),
+    phase: win.isWeekend ? "open" : "countdown",
+    weekend_key: win.fridayKey,
+    weekend_label: gauntletWeekendLabel(win.fridayKey),
+    opens_at: new Date(win.opensAtMs).toISOString(),
+    closes_at: new Date(win.closesAtMs).toISOString(),
+    stake: GAUNTLET_STAKE,
+    pot: GAUNTLET_POT,
+    champion_bonus: GAUNTLET_CHAMPION_BONUS,
+    balance,
+    quarter_required: quarterRequired,
+    eligible,
+    eligibility_note: eligibilityNote,
+    seeds_projected: seedsProjected,
+    seeds,
+    path,
+    awaiting,
+    entry: entry
+      ? {
+          weekend_key: entry.weekendKey,
+          status: entry.status,
+          current_round: entry.currentRound,
+          entered_at: entry.createdAt.toISOString(),
+          champion_at: entry.championAt ? entry.championAt.toISOString() : null,
+          bonus_coins: entry.bonusCoins,
+        }
+      : null,
+    last_weekend: lastEntry
+      ? {
+          weekend_key: lastEntry.weekendKey,
+          weekend_label: gauntletWeekendLabel(lastEntry.weekendKey),
+          status: lastEntry.status,
+          detail: lastDetail(lastEntry),
+          bonus_coins: lastEntry.bonusCoins,
+        }
+      : null,
+    trophies: entries
+      .filter((e) => e.status === "champion")
+      .sort((a, b) => b.weekendKey.localeCompare(a.weekendKey))
+      .map((e) => ({
+        weekend_key: e.weekendKey,
+        weekend_label: gauntletWeekendLabel(e.weekendKey),
+        champion_at: e.championAt ? e.championAt.toISOString() : null,
+        bonus_coins: e.bonusCoins,
+      })),
+  };
+}
+
 // ---------- Trader Levels + XP (Profile) --------------------------
 // A player level (Rookie → … → Legend) earned from real actions
 // only. XP is DERIVED on every read from the stored record — the
@@ -1788,6 +5517,7 @@ const XP_PER_DUEL_WIN = 25;
 const XP_PER_QUEST = 15;
 const XP_PER_QUIZ_CORRECT = 10;
 const XP_PER_STREAK_DAY = 2;
+const XP_PER_REPLAY_DAY = 10; // Bar Replay Trainer scored day (once per Detroit day)
 
 const LEVEL_LADDER = [
   { level: 1, name: "Rookie", threshold: 0, unlockItemId: null },
@@ -1878,25 +5608,33 @@ type TraderLevelInfo = {
 // Pattern Hunter plays the server marked correct.
 async function computeTraderLevel(ctx: Ctx): Promise<TraderLevelInfo> {
   const db = ctx.db<typeof schema>();
-  const [tradeRows, duelRows, claimRows, playRows, streakDays] =
+  const [tradeRows, duelRows, claimRows, playRows, replayCreditRows, streakDays] =
     await Promise.all([
       db.select().from(schema.trades),
       db.select().from(schema.duels),
       db.select().from(schema.questClaims),
       db.select().from(schema.patternHunterPlays),
+      db.select().from(schema.replayCredits),
       countedStreakDays(ctx),
     ]);
   const tradeCount = tradeRows.length;
   const duelWins = duelRows.filter(
     (d) => d.status === "completed" && d.winner === "you",
   ).length;
+  // Nemesis double XP: the bonus stamped once at settlement.
+  const nemesisBonusXp = duelRows.reduce((sum, d) => sum + (d.xpBonus ?? 0), 0);
+  const nemesisWins = duelRows.filter((d) => (d.xpBonus ?? 0) > 0).length;
   const questCount = claimRows.length;
   const quizCorrect = playRows.filter((p) => p.correct === 1).length;
   const sources: XpSource[] = [
     { key: "trades", label: "Trades made", each: XP_PER_TRADE, count: tradeCount, xp: tradeCount * XP_PER_TRADE },
     { key: "duel_wins", label: "Duels won", each: XP_PER_DUEL_WIN, count: duelWins, xp: duelWins * XP_PER_DUEL_WIN },
+    ...(nemesisBonusXp > 0
+      ? [{ key: "nemesis_bonus", label: "Nemesis wins (double XP bonus)", each: NEMESIS_XP_BONUS, count: nemesisWins, xp: nemesisBonusXp }]
+      : []),
     { key: "quests", label: "Quests completed", each: XP_PER_QUEST, count: questCount, xp: questCount * XP_PER_QUEST },
     { key: "quiz", label: "Quiz rounds aced", each: XP_PER_QUIZ_CORRECT, count: quizCorrect, xp: quizCorrect * XP_PER_QUIZ_CORRECT },
+    { key: "replay_days", label: "Bar Replay scored days", each: XP_PER_REPLAY_DAY, count: replayCreditRows.length, xp: replayCreditRows.length * XP_PER_REPLAY_DAY },
     { key: "streak_days", label: "Streak days kept", each: XP_PER_STREAK_DAY, count: streakDays, xp: streakDays * XP_PER_STREAK_DAY },
   ];
   const xp = sources.reduce((s, x) => s + x.xp, 0);
@@ -2002,6 +5740,1675 @@ const traderLevelResponse = z.object({
 });
 
 type TraderLevelResponse = z.infer<typeof traderLevelResponse>;
+
+
+// ---------- Free Season Track (Home row → sheet; Profile flair) ----------
+// A 14-Detroit-day season with a FREE-ONLY reward track: no premium
+// tier ever, points cannot be bought, and nothing auto-pays — every
+// milestone is claimed by the player's own tap, exactly once
+// (season_claims unique (season_id, milestone_id)), coin prizes
+// house-paid through the wallet ledger (type "season_reward").
+// Season 1 anchors on the first Detroit day the track is live in
+// the player's game (first getSeasonState read); the sheet states
+// that start date plainly. Points derive ONLY from real actions
+// inside the season window — pre-season record never counts:
+//   finished duel (completed, win or lose) .... 10
+//   Daily quest claimed .......................  5
+//   Daily Direction Pick settled .............. 10
+//   Pattern Hunter round answered .............  5
+//   BTC sale (closing a trade or a slice) .....  5
+// Day attribution uses each record's own Detroit day (quest_date /
+// pick day_key / quiz day_key), never a lazy settlement timestamp,
+// so a pre-season pick settled after the season starts earns
+// nothing. At close (first read past the end day) the final points
+// + a standings snapshot stamp onto the season row, the next season
+// starts clean that day, and past seasons stay viewable with their
+// earned milestones still claimable.
+const SEASON_LENGTH_DAYS = 14;
+const SEASON_POINTS_TABLE = [
+  { key: "duel", label: "Finished duel (win or lose)", points: 10 },
+  { key: "quest", label: "Daily quest claimed", points: 5 },
+  { key: "pick", label: "Daily Direction Pick settled", points: 10 },
+  { key: "pattern", label: "Pattern Hunter round answered", points: 5 },
+  { key: "sale", label: "BTC sale (closing a trade or a slice)", points: 5 },
+] as const;
+type SeasonPointKey = (typeof SEASON_POINTS_TABLE)[number]["key"];
+
+const SEASON_MILESTONES = [
+  { id: "m1", threshold: 25, coins: 10, name: "First steps" },
+  { id: "m2", threshold: 50, coins: 15, name: "Finding rhythm" },
+  { id: "m3", threshold: 100, coins: 25, name: "League regular" },
+  { id: "m4", threshold: 150, coins: 30, name: "On the board" },
+  { id: "m5", threshold: 200, coins: 0, name: "Season flair" },
+  { id: "m6", threshold: 275, coins: 40, name: "Momentum" },
+  { id: "m7", threshold: 350, coins: 50, name: "Contender's pace" },
+  { id: "m8", threshold: 450, coins: 75, name: "Deep run" },
+  { id: "m9", threshold: 550, coins: 100, name: "Final stretch" },
+  { id: "m10", threshold: 700, coins: 150, name: "Season complete" },
+] as const;
+const SEASON_FLAIR_MILESTONE = "m5";
+const SEASON_FINAL_MILESTONE = "m10";
+
+function seasonFlairLabel(season: number): string {
+  return `Season ${season} Veteran`;
+}
+
+function dayKeyDiff(fromKey: string, toKey: string): number {
+  return Math.round(
+    (Date.parse(`${toKey}T00:00:00Z`) - Date.parse(`${fromKey}T00:00:00Z`)) /
+      86400000,
+  );
+}
+
+type SeasonRow = typeof schema.seasons.$inferSelect;
+type SeasonClaimRow = typeof schema.seasonClaims.$inferSelect;
+
+type SeasonPoints = {
+  total: number;
+  breakdown: Array<{
+    key: SeasonPointKey;
+    label: string;
+    per: number;
+    count: number;
+    points: number;
+  }>;
+  events: Array<{ day_key: string; label: string; points: number }>;
+};
+
+async function computeSeasonPoints(
+  ctx: Ctx,
+  startDayKey: string,
+  endDayKey: string,
+): Promise<SeasonPoints> {
+  const db = ctx.db<typeof schema>();
+  const inWindow = (k: string) => k >= startDayKey && k <= endDayKey;
+  const per = (key: SeasonPointKey) =>
+    SEASON_POINTS_TABLE.find((r) => r.key === key)?.points ?? 0;
+  const [duelRows, questRows, pickRows, patternRows, tradeRows] =
+    await Promise.all([
+      db.select().from(schema.duels),
+      db.select().from(schema.questClaims),
+      db.select().from(schema.dailyPicks),
+      db.select().from(schema.patternHunterPlays),
+      db.select().from(schema.trades),
+    ]);
+  const counts: Record<SeasonPointKey, number> = {
+    duel: 0,
+    quest: 0,
+    pick: 0,
+    pattern: 0,
+    sale: 0,
+  };
+  const rawEvents: Array<{
+    at: number;
+    day_key: string;
+    label: string;
+    points: number;
+  }> = [];
+  for (const d of duelRows) {
+    if (d.status !== "completed" || !d.completedAt) continue;
+    const k = detroitDayKey(d.completedAt);
+    if (!inWindow(k)) continue;
+    counts.duel += 1;
+    rawEvents.push({
+      at: d.completedAt.getTime(),
+      day_key: k,
+      label: `Finished duel vs ${d.opponent} — ${d.winner === "you" ? "won" : "lost"}`,
+      points: per("duel"),
+    });
+  }
+  for (const q of questRows) {
+    if (!inWindow(q.questDate)) continue;
+    counts.quest += 1;
+    const title =
+      QUEST_POOL.find((p) => p.key === q.questKey)?.title ?? q.questKey;
+    rawEvents.push({
+      at: q.createdAt.getTime(),
+      day_key: q.questDate,
+      label: `Quest claimed — ${title}`,
+      points: per("quest"),
+    });
+  }
+  for (const p of pickRows) {
+    if (!p.settledAt || !inWindow(p.dayKey)) continue;
+    counts.pick += 1;
+    rawEvents.push({
+      at: p.settledAt.getTime(),
+      day_key: p.dayKey,
+      label: `Daily Pick settled — called ${p.pick.toUpperCase()}${p.correct === 1 ? ", right" : ", missed"}`,
+      points: per("pick"),
+    });
+  }
+  for (const r of patternRows) {
+    if (!r.answeredAt || !inWindow(r.dayKey)) continue;
+    counts.pattern += 1;
+    rawEvents.push({
+      at: r.answeredAt.getTime(),
+      day_key: r.dayKey,
+      label: `Pattern Hunter round ${r.roundIndex + 1} answered${r.correct === 1 ? " — correct" : ""}`,
+      points: per("pattern"),
+    });
+  }
+  for (const t of tradeRows) {
+    if (t.side !== "sell") continue;
+    const k = detroitDayKey(t.createdAt);
+    if (!inWindow(k)) continue;
+    counts.sale += 1;
+    rawEvents.push({
+      at: t.createdAt.getTime(),
+      day_key: k,
+      label: `BTC sale at $${t.price.toLocaleString("en-US", { maximumFractionDigits: 2 })}`,
+      points: per("sale"),
+    });
+  }
+  const breakdown = SEASON_POINTS_TABLE.map((r) => ({
+    key: r.key,
+    label: r.label,
+    per: r.points,
+    count: counts[r.key],
+    points: counts[r.key] * r.points,
+  }));
+  return {
+    total: breakdown.reduce((s, b) => s + b.points, 0),
+    breakdown,
+    events: rawEvents
+      .sort((a, b) => b.at - a.at)
+      .slice(0, 30)
+      .map(({ day_key, label, points }) => ({ day_key, label, points })),
+  };
+}
+
+// Create Season 1 on first read; close a finished season (stamping
+// final points + standings snapshot once) and start the next clean
+// on the first read past its end day. Returns every season row.
+async function ensureSeasons(ctx: Ctx): Promise<SeasonRow[]> {
+  const db = ctx.db<typeof schema>();
+  const todayKey = detroitDayKey(new Date());
+  let rows = await db
+    .select()
+    .from(schema.seasons)
+    .orderBy(asc(schema.seasons.id));
+  if (rows.length === 0) {
+    await db.insert(schema.seasons).values({
+      id: 1,
+      startDayKey: todayKey,
+      endDayKey: addDaysKey(todayKey, SEASON_LENGTH_DAYS - 1),
+    });
+    rows = await db
+      .select()
+      .from(schema.seasons)
+      .orderBy(asc(schema.seasons.id));
+  }
+  const latest = rows[rows.length - 1];
+  if (latest && todayKey > latest.endDayKey) {
+    if (!latest.closedAt) {
+      const pts = await computeSeasonPoints(
+        ctx,
+        latest.startDayKey,
+        latest.endDayKey,
+      );
+      const claims = (await db.select().from(schema.seasonClaims)).filter(
+        (c) => c.seasonId === latest.id,
+      );
+      const { wallets } = await ensureTitleFoundation(ctx);
+      const player = await playerCrownStack(ctx);
+      const standings = [
+        { name: player.handle, is_you: true, stack: player.stack },
+        ...wallets.map((w) => ({
+          name: `${w.name} (BOT)`,
+          is_you: false,
+          stack: w.stack,
+        })),
+      ].sort((a, b) => b.stack - a.stack);
+      await db
+        .update(schema.seasons)
+        .set({
+          finalPoints: pts.total,
+          finalStandings: JSON.stringify({
+            points: pts.total,
+            milestones_claimed: claims.length,
+            coins_claimed: claims.reduce((s, c) => s + c.rewardCoins, 0),
+            standings,
+          }),
+          closedAt: new Date(),
+        })
+        .where(eq(schema.seasons.id, latest.id));
+    }
+    await db.insert(schema.seasons).values({
+      id: latest.id + 1,
+      startDayKey: todayKey,
+      endDayKey: addDaysKey(todayKey, SEASON_LENGTH_DAYS - 1),
+    });
+    rows = await db
+      .select()
+      .from(schema.seasons)
+      .orderBy(asc(schema.seasons.id));
+  }
+  return rows;
+}
+
+const seasonFinalSchema = z.object({
+  points: z.number(),
+  milestones_claimed: z.number(),
+  coins_claimed: z.number(),
+  standings: z.array(
+    z.object({ name: z.string(), is_you: z.boolean(), stack: z.number() }),
+  ),
+});
+
+const seasonViewSchema = z.object({
+  season: z.number(),
+  start_day: z.string(),
+  end_day: z.string(),
+  is_current: z.boolean(),
+  day_number: z.number(),
+  days_left: z.number(),
+  points: z.number(),
+  breakdown: z.array(
+    z.object({
+      key: z.string(),
+      label: z.string(),
+      per: z.number(),
+      count: z.number(),
+      points: z.number(),
+    }),
+  ),
+  events: z.array(
+    z.object({
+      day_key: z.string(),
+      label: z.string(),
+      points: z.number(),
+    }),
+  ),
+  milestones: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      threshold: z.number(),
+      coins: z.number(),
+      flair_label: z.string().nullable(),
+      state: z.enum(["claimed", "claimable", "locked"]),
+      points_to_go: z.number(),
+      claimed_at: z.string().nullable(),
+    }),
+  ),
+  final: seasonFinalSchema.nullable(),
+});
+
+const seasonStateResponse = z.object({
+  ok: z.boolean(),
+  today_key: z.string(),
+  points_table: z.array(
+    z.object({ label: z.string(), points: z.number() }),
+  ),
+  current: seasonViewSchema,
+  past: z.array(seasonViewSchema),
+  flair: z.array(
+    z.object({
+      season: z.number(),
+      label: z.string(),
+      claimed_at: z.string(),
+    }),
+  ),
+});
+type SeasonStateResponse = z.infer<typeof seasonStateResponse>;
+type SeasonView = z.infer<typeof seasonViewSchema>;
+
+async function seasonView(
+  ctx: Ctx,
+  row: SeasonRow,
+  claims: SeasonClaimRow[],
+  todayKey: string,
+  isCurrent: boolean,
+): Promise<SeasonView> {
+  const pts = await computeSeasonPoints(ctx, row.startDayKey, row.endDayKey);
+  const points = row.finalPoints ?? pts.total;
+  const mine = claims.filter((c) => c.seasonId === row.id);
+  let final: SeasonView["final"] = null;
+  if (row.finalStandings) {
+    try {
+      const parsed = seasonFinalSchema.safeParse(
+        JSON.parse(row.finalStandings),
+      );
+      if (parsed.success) final = parsed.data;
+    } catch {
+      final = null;
+    }
+  }
+  return {
+    season: row.id,
+    start_day: row.startDayKey,
+    end_day: row.endDayKey,
+    is_current: isCurrent,
+    day_number: isCurrent
+      ? Math.min(
+          SEASON_LENGTH_DAYS,
+          Math.max(1, dayKeyDiff(row.startDayKey, todayKey) + 1),
+        )
+      : SEASON_LENGTH_DAYS,
+    days_left: isCurrent
+      ? Math.max(0, dayKeyDiff(todayKey, row.endDayKey) + 1)
+      : 0,
+    points,
+    breakdown: pts.breakdown,
+    events: pts.events,
+    milestones: SEASON_MILESTONES.map((m) => {
+      const claim = mine.find((c) => c.milestoneId === m.id);
+      return {
+        id: m.id,
+        name: m.name,
+        threshold: m.threshold,
+        coins: m.coins,
+        flair_label:
+          m.id === SEASON_FLAIR_MILESTONE ? seasonFlairLabel(row.id) : null,
+        state: claim
+          ? ("claimed" as const)
+          : points >= m.threshold
+            ? ("claimable" as const)
+            : ("locked" as const),
+        points_to_go: Math.max(0, m.threshold - points),
+        claimed_at: claim ? claim.claimedAt.toISOString() : null,
+      };
+    }),
+    final,
+  };
+}
+
+async function loadSeasonState(ctx: Ctx): Promise<SeasonStateResponse> {
+  const db = ctx.db<typeof schema>();
+  const todayKey = detroitDayKey(new Date());
+  const rows = await ensureSeasons(ctx);
+  const claims = await db
+    .select()
+    .from(schema.seasonClaims)
+    .orderBy(asc(schema.seasonClaims.id));
+  const currentRow = rows[rows.length - 1];
+  if (!currentRow) throw new Error("Season failed to start.");
+  const pastRows = rows.slice(0, -1).reverse();
+  return {
+    ok: true,
+    today_key: todayKey,
+    points_table: SEASON_POINTS_TABLE.map((r) => ({
+      label: r.label,
+      points: r.points,
+    })),
+    current: await seasonView(ctx, currentRow, claims, todayKey, true),
+    past: await Promise.all(
+      pastRows.map((r) => seasonView(ctx, r, claims, todayKey, false)),
+    ),
+    flair: claims
+      .filter((c) => c.milestoneId === SEASON_FLAIR_MILESTONE)
+      .map((c) => ({
+        season: c.seasonId,
+        label: seasonFlairLabel(c.seasonId),
+        claimed_at: c.claimedAt.toISOString(),
+      })),
+  };
+}
+
+// ---------- Chart Bar Replay Trainer (Trade tab) ----------
+// TradingView-style bar replay on REAL historical Coinbase hourly
+// candles. The server picks a random past window — 24 history
+// candles shown, then 12 replay steps — stores the full window in
+// replay_sessions, and sends the player ONLY the candles revealed
+// so far, with timestamps stripped: the date is hidden until the
+// end-screen reveal, not merely unrendered. Each step the player
+// calls Buy (all-in), Sell (all-out), or Hold at the last shown
+// candle's real close; the next real candle then reveals and the
+// practice stack marks at its real close. The 1,000-coin PRACTICE
+// stack lives only in the session row — no replay path reads or
+// writes the wallet, ledger, positions, or trades, so no wallet
+// coin can be won, lost, or spent here. The first completed replay
+// of a Detroit day earns XP_PER_REPLAY_DAY Trader Level XP (the
+// replay_credits unique day_key makes a second credit impossible);
+// replays after that are practice-only. No coin prize, ever. The
+// buy-and-hold comparison is the same 1,000 practice coins bought
+// at the cut close (last history candle) and held to the final
+// close — the identical window the player traded.
+
+const REPLAY_HISTORY = 24;
+const REPLAY_STEPS = 12;
+const REPLAY_PRACTICE_STACK = 1000;
+const REPLAY_FIRST_HOUR = Math.floor(Date.UTC(2020, 0, 1) / 3600000);
+
+type ReplayCall = {
+  step: number;
+  call: "buy" | "sell" | "hold";
+  exec_price: number;
+  revealed_close: number;
+  cash: number;
+  btc_qty: number;
+  equity: number;
+  note: string;
+};
+
+type ReplaySessionRow = typeof schema.replaySessions.$inferSelect;
+
+function parseReplayCandles(raw: string): PatternCandle[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (c): c is PatternCandle =>
+        typeof c === "object" &&
+        c !== null &&
+        ["t", "open", "high", "low", "close", "volume"].every(
+          (k) =>
+            typeof (c as Record<string, unknown>)[k] === "number" &&
+            Number.isFinite((c as Record<string, unknown>)[k] as number),
+        ),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function parseReplayCalls(raw: string): ReplayCall[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as ReplayCall[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+// A random contiguous 36-candle historical window from Coinbase.
+// The whole window must end at least 48 hours before now so every
+// candle is final, and the 36 hourly timestamps must be exactly
+// consecutive — a gappy window is refused and re-rolled, never
+// patched. Returns null when Coinbase can't be reached.
+async function fetchReplayWindow(): Promise<PatternCandle[] | null> {
+  const total = REPLAY_HISTORY + REPLAY_STEPS;
+  const lastStartHour =
+    Math.floor(Date.now() / 3600000) - 48 - total;
+  if (lastStartHour <= REPLAY_FIRST_HOUR) return null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const startHour =
+      REPLAY_FIRST_HOUR +
+      Math.floor(Math.random() * (lastStartHour - REPLAY_FIRST_HOUR));
+    const startSec = startHour * 3600;
+    const candles = await fetchBtcCandlesWindow(
+      new Date(startSec * 1000).toISOString(),
+      new Date((startSec + (total + 1) * 3600) * 1000).toISOString(),
+    );
+    if (!candles) continue;
+    const window = candles.filter(
+      (c) => c.t >= startSec && c.t < startSec + total * 3600,
+    );
+    if (window.length !== total) continue;
+    const contiguous = window.every(
+      (c, i) => c.t === startSec + i * 3600 && c.close > 0,
+    );
+    if (contiguous) return window;
+  }
+  return null;
+}
+
+const replayCandleSchema = z.object({
+  open: z.number(),
+  high: z.number(),
+  low: z.number(),
+  close: z.number(),
+  volume: z.number(),
+});
+
+const replayCallSchema = z.object({
+  step: z.number(),
+  call: z.enum(["buy", "sell", "hold"]),
+  exec_price: z.number(),
+  revealed_close: z.number(),
+  cash: z.number(),
+  btc_qty: z.number(),
+  equity: z.number(),
+  note: z.string(),
+});
+
+const replaySessionResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  session_id: z.number().nullable(),
+  scored_eligible: z.boolean(),
+  credit_awarded: z.boolean(),
+  xp_credit: z.number(),
+  step: z.number(),
+  total_steps: z.number(),
+  history_count: z.number(),
+  practice_stack: z.number(),
+  cash: z.number(),
+  btc_qty: z.number(),
+  mark_price: z.number(),
+  equity: z.number(),
+  candles: z.array(replayCandleSchema),
+  calls: z.array(replayCallSchema),
+  completed: z.boolean(),
+  reveal: z
+    .object({
+      start_t: z.number(),
+      cut_t: z.number(),
+      end_t: z.number(),
+      cut_price: z.number(),
+      final_price: z.number(),
+      final_equity: z.number(),
+      buy_hold_equity: z.number(),
+      practice_pct: z.number(),
+      buy_hold_pct: z.number(),
+      candles: z.array(patternCandleSchema),
+    })
+    .nullable(),
+});
+
+type ReplaySessionResponse = z.infer<typeof replaySessionResponse>;
+
+function replayEmptyView(message: string): ReplaySessionResponse {
+  return {
+    ok: false,
+    message,
+    session_id: null,
+    scored_eligible: false,
+    credit_awarded: false,
+    xp_credit: 0,
+    step: 0,
+    total_steps: REPLAY_STEPS,
+    history_count: REPLAY_HISTORY,
+    practice_stack: REPLAY_PRACTICE_STACK,
+    cash: REPLAY_PRACTICE_STACK,
+    btc_qty: 0,
+    mark_price: 0,
+    equity: REPLAY_PRACTICE_STACK,
+    candles: [],
+    calls: [],
+    completed: false,
+    reveal: null,
+  };
+}
+
+// The player's view of a session: revealed candles only, no
+// timestamps — until completion, when the reveal carries the real
+// dates and prices for the whole window.
+function replayView(
+  row: ReplaySessionRow,
+  message: string,
+): ReplaySessionResponse {
+  const candles = parseReplayCandles(row.candles);
+  const calls = parseReplayCalls(row.calls);
+  const completed = row.status === "completed";
+  const visibleCount = completed
+    ? candles.length
+    : Math.min(candles.length, REPLAY_HISTORY + row.stepIndex);
+  const visible = candles.slice(0, visibleCount);
+  const mark = visible[visible.length - 1]?.close ?? 0;
+  const equity = row.cash + row.btcQty * mark;
+  const cut = candles[REPLAY_HISTORY - 1];
+  const last = candles[candles.length - 1];
+  return {
+    ok: true,
+    message,
+    session_id: row.id,
+    scored_eligible: row.scoredEligible === 1,
+    credit_awarded: row.creditAwarded === 1,
+    xp_credit: row.creditAwarded === 1 ? XP_PER_REPLAY_DAY : 0,
+    step: row.stepIndex,
+    total_steps: REPLAY_STEPS,
+    history_count: REPLAY_HISTORY,
+    practice_stack: REPLAY_PRACTICE_STACK,
+    cash: row.cash,
+    btc_qty: row.btcQty,
+    mark_price: mark,
+    equity,
+    candles: visible.map((c) => ({
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+      volume: c.volume,
+    })),
+    calls,
+    completed,
+    reveal:
+      completed && cut && last && candles[0]
+        ? {
+            start_t: candles[0].t,
+            cut_t: cut.t,
+            end_t: last.t,
+            cut_price: cut.close,
+            final_price: last.close,
+            final_equity: row.finalEquity ?? equity,
+            buy_hold_equity:
+              row.buyHoldEquity ??
+              (REPLAY_PRACTICE_STACK * last.close) / cut.close,
+            practice_pct:
+              (((row.finalEquity ?? equity) - REPLAY_PRACTICE_STACK) /
+                REPLAY_PRACTICE_STACK) *
+              100,
+            buy_hold_pct: ((last.close - cut.close) / cut.close) * 100,
+            candles,
+          }
+        : null,
+  };
+}
+
+const replayStatusResponse = z.object({
+  ok: z.boolean(),
+  today_key: z.string(),
+  scored_done_today: z.boolean(),
+  xp_per_scored: z.number(),
+  practice_stack: z.number(),
+  total_steps: z.number(),
+  history_count: z.number(),
+  completed_today: z.number(),
+  last_result: z
+    .object({
+      final_equity: z.number(),
+      buy_hold_equity: z.number(),
+      credit_awarded: z.boolean(),
+      completed_at: z.string(),
+    })
+    .nullable(),
+});
+
+type ReplayStatusResponse = z.infer<typeof replayStatusResponse>;
+
+async function loadReplayStatus(ctx: Ctx): Promise<ReplayStatusResponse> {
+  const db = ctx.db<typeof schema>();
+  const todayKey = detroitDayKey(new Date());
+  const [credits, sessions] = await Promise.all([
+    db.select().from(schema.replayCredits),
+    db
+      .select()
+      .from(schema.replaySessions)
+      .orderBy(desc(schema.replaySessions.id)),
+  ]);
+  const completed = sessions.filter((s) => s.status === "completed");
+  const last = completed[0];
+  return {
+    ok: true,
+    today_key: todayKey,
+    scored_done_today: credits.some((c) => c.dayKey === todayKey),
+    xp_per_scored: XP_PER_REPLAY_DAY,
+    practice_stack: REPLAY_PRACTICE_STACK,
+    total_steps: REPLAY_STEPS,
+    history_count: REPLAY_HISTORY,
+    completed_today: completed.filter(
+      (s) => s.completedAt && detroitDayKey(s.completedAt) === todayKey,
+    ).length,
+    last_result:
+      last && last.finalEquity != null && last.buyHoldEquity != null
+        ? {
+            final_equity: last.finalEquity,
+            buy_hold_equity: last.buyHoldEquity,
+            credit_awarded: last.creditAwarded === 1,
+            completed_at: (last.completedAt ?? last.createdAt).toISOString(),
+          }
+        : null,
+  };
+}
+
+// ---------- Receipts Wall (Profile row → sheet) ----------
+// Read-only derivation for the three receipt categories the client
+// cannot see whole (the biggest duel win, best closed trade, and
+// title moments derive client-side from getState). Nothing here
+// writes: Daily Pick rows are read already-settled only — this
+// path never calls settleDueDailyPicks, so opening Receipts can
+// never settle a pick or pay its coins — and season rows are read
+// as stored, never through ensureSeasons, so no season is created,
+// closed, or stamped by looking at the wall. A category with no
+// real event behind it returns null and simply does not appear.
+const receiptsResponse = z.object({
+  ok: z.boolean(),
+  pick_streak: z
+    .object({
+      length: z.number(),
+      start_day_key: z.string(),
+      end_day_key: z.string(),
+      coins_earned: z.number(),
+      final_pick: dailyPickRowSchema,
+    })
+    .nullable(),
+  pattern_best_day: z
+    .object({
+      day_key: z.string(),
+      correct_count: z.number(),
+      answered_count: z.number(),
+      coins_earned: z.number(),
+    })
+    .nullable(),
+  season_milestone: z
+    .object({
+      season: z.number(),
+      milestone_id: z.string(),
+      name: z.string(),
+      threshold: z.number(),
+      coins: z.number(),
+      flair_label: z.string().nullable(),
+      points: z.number(),
+      claimed: z.boolean(),
+      claimed_at: z.string().nullable(),
+      start_day: z.string(),
+      end_day: z.string(),
+    })
+    .nullable(),
+});
+type ReceiptsResponse = z.infer<typeof receiptsResponse>;
+
+async function loadReceipts(ctx: Ctx): Promise<ReceiptsResponse> {
+  const db = ctx.db<typeof schema>();
+  const [pickRows, patternRows, seasonRows, claimRows] = await Promise.all([
+    db.select().from(schema.dailyPicks).orderBy(asc(schema.dailyPicks.dayKey)),
+    db.select().from(schema.patternHunterPlays),
+    db.select().from(schema.seasons).orderBy(asc(schema.seasons.id)),
+    db.select().from(schema.seasonClaims),
+  ]);
+
+  // Longest run of correct settled picks on consecutive Detroit
+  // days. Unsettled rows never count (and are never settled here);
+  // a missed or skipped day breaks the run. Ties go to the most
+  // recent run.
+  let pickStreak: ReceiptsResponse["pick_streak"] = null;
+  let run: DailyPickRow[] = [];
+  const settledPicks = pickRows.filter(
+    (r) => r.settledAt != null && r.correct != null,
+  );
+  for (const row of settledPicks) {
+    const prev = run[run.length - 1];
+    if (
+      row.correct === 1 &&
+      prev != null &&
+      dayKeyDiff(prev.dayKey, row.dayKey) === 1
+    ) {
+      run.push(row);
+    } else {
+      run = row.correct === 1 ? [row] : [];
+    }
+    if (run.length > 0 && (pickStreak == null || run.length >= pickStreak.length)) {
+      const first = run[0]!;
+      const last = run[run.length - 1]!;
+      pickStreak = {
+        length: run.length,
+        start_day_key: first.dayKey,
+        end_day_key: last.dayKey,
+        coins_earned: run.reduce((s, r) => s + r.reward, 0),
+        final_pick: dailyPickToApi(last),
+      };
+    }
+  }
+
+  // Best Pattern Hunter day: most correct rounds, then most coins
+  // earned, then the newest day. A day with no correct round is
+  // not a receipt.
+  const byDay = new Map<
+    string,
+    { correct: number; answered: number; coins: number }
+  >();
+  for (const r of patternRows) {
+    if (r.answeredAt == null) continue;
+    const day = byDay.get(r.dayKey) ?? { correct: 0, answered: 0, coins: 0 };
+    day.answered += 1;
+    if (r.correct === 1) day.correct += 1;
+    day.coins += r.reward;
+    byDay.set(r.dayKey, day);
+  }
+  let patternBest: ReceiptsResponse["pattern_best_day"] = null;
+  for (const [dayKey, day] of byDay) {
+    if (day.correct < 1) continue;
+    if (
+      patternBest == null ||
+      day.correct > patternBest.correct_count ||
+      (day.correct === patternBest.correct_count &&
+        (day.coins > patternBest.coins_earned ||
+          (day.coins === patternBest.coins_earned &&
+            dayKey > patternBest.day_key)))
+    ) {
+      patternBest = {
+        day_key: dayKey,
+        correct_count: day.correct,
+        answered_count: day.answered,
+        coins_earned: day.coins,
+      };
+    }
+  }
+
+  // Highest season milestone actually reached (points at or past
+  // its threshold, claimed or still claimable) across every stored
+  // season. Points derive exactly as the season sheet derives
+  // them; a closed season reads its stamped final points.
+  let seasonMilestone: ReceiptsResponse["season_milestone"] = null;
+  for (const row of seasonRows) {
+    const points =
+      row.finalPoints ??
+      (await computeSeasonPoints(ctx, row.startDayKey, row.endDayKey)).total;
+    for (const m of SEASON_MILESTONES) {
+      if (points < m.threshold) continue;
+      if (
+        seasonMilestone != null &&
+        (m.threshold < seasonMilestone.threshold ||
+          (m.threshold === seasonMilestone.threshold &&
+            row.id <= seasonMilestone.season))
+      ) {
+        continue;
+      }
+      const claim = claimRows.find(
+        (c) => c.seasonId === row.id && c.milestoneId === m.id,
+      );
+      seasonMilestone = {
+        season: row.id,
+        milestone_id: m.id,
+        name: m.name,
+        threshold: m.threshold,
+        coins: m.coins,
+        flair_label:
+          m.id === SEASON_FLAIR_MILESTONE ? seasonFlairLabel(row.id) : null,
+        points,
+        claimed: claim != null,
+        claimed_at: claim ? claim.claimedAt.toISOString() : null,
+        start_day: row.startDayKey,
+        end_day: row.endDayKey,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    pick_streak: pickStreak,
+    pattern_best_day: patternBest,
+    season_milestone: seasonMilestone,
+  };
+}
+
+// ---------- Personal Records + Tiered Medals (Profile row → sheet) ----------
+// Eight personal records, each derived read-only from the real
+// record with the same rules the rest of the game already uses, so
+// a figure here can never disagree with its home surface:
+// - duel score / pot / win streak read finished duels in record
+//   (id) order — the order bestWinStreak and the bounty read, so
+//   the streak here is the fighter card's best streak;
+// - best closed trade is the Trade Journal's FIFO walk (ledger
+//   coin amounts), best slice by booked coins;
+// - Daily Pick streak reads already-settled picks only — this
+//   path never settles a pick, exactly like Receipts;
+// - Pattern Hunter best day groups answered rounds by quiz day;
+// - Season Points read stored season rows (final points when
+//   stamped, else the season sheet's own derivation) — no season
+//   is created, closed, or stamped by looking;
+// - play streak is the streak calendar's best: consecutive
+//   Detroit days with a trade or duel entered, freeze-saved days
+//   counting, read with applyAutoFreeze=false so looking records
+//   no freeze.
+// A record with no underlying event returns value null and reads
+// as none yet — never zero-filled. A real best below bronze (a
+// 1-pick streak, a −0.13-coin best close) shows its real value
+// with the exact gap to bronze. No coins are paid for records:
+// merit, not farming. Tier thresholds are printed on every card
+// and anchored to the game's own scale (room pots 100/200/500,
+// the 3-win bounty line, a perfect 3/3 Pattern Hunter day, the
+// season track's milestone ladder).
+const PERSONAL_RECORD_DEFS = [
+  { key: "best_duel_score", label: "Best duel score", bronze: 55, silver: 70, gold: 85 },
+  { key: "biggest_pot", label: "Biggest pot won", bronze: 100, silver: 200, gold: 500 },
+  { key: "duel_win_streak", label: "Longest duel win streak", bronze: 3, silver: 5, gold: 8 },
+  { key: "best_closed_trade", label: "Best closed trade", bronze: 5, silver: 25, gold: 100 },
+  { key: "daily_pick_streak", label: "Longest Daily Pick streak", bronze: 2, silver: 4, gold: 7 },
+  { key: "pattern_best_day", label: "Best Pattern Hunter day", bronze: 1, silver: 2, gold: 3 },
+  { key: "season_points", label: "Most Season Points in a season", bronze: 100, silver: 275, gold: 550 },
+  { key: "play_streak", label: "Longest play streak", bronze: 3, silver: 7, gold: 14 },
+] as const;
+type PersonalRecordDef = (typeof PERSONAL_RECORD_DEFS)[number];
+type RecordTier = "none" | "bronze" | "silver" | "gold";
+const RECORD_TIER_RANK: Record<RecordTier, number> = {
+  none: 0,
+  bronze: 1,
+  silver: 2,
+  gold: 3,
+};
+
+const recordSourceSchema = z.object({
+  label: z.string().nullable(),
+  detail: z.string().nullable(),
+  duel_id: z.number().nullable(),
+  sell_id: z.number().nullable(),
+  pick_streak: z
+    .object({
+      length: z.number(),
+      start_day_key: z.string(),
+      end_day_key: z.string(),
+      coins_earned: z.number(),
+      final_pick: dailyPickRowSchema,
+    })
+    .nullable(),
+  pattern_day: z
+    .object({
+      day_key: z.string(),
+      correct_count: z.number(),
+      answered_count: z.number(),
+      coins_earned: z.number(),
+    })
+    .nullable(),
+  season: z
+    .object({
+      season: z.number(),
+      start_day: z.string(),
+      end_day: z.string(),
+      running: z.boolean(),
+    })
+    .nullable(),
+  play_span: z
+    .object({ start_day: z.string(), end_day: z.string() })
+    .nullable(),
+});
+type RecordSource = z.infer<typeof recordSourceSchema>;
+
+const personalRecordSchema = z.object({
+  key: z.string(),
+  label: z.string(),
+  value: z.number().nullable(),
+  tier: z.enum(["none", "bronze", "silver", "gold"]),
+  thresholds: z.object({
+    bronze: z.number(),
+    silver: z.number(),
+    gold: z.number(),
+  }),
+  next_tier: z.enum(["bronze", "silver", "gold"]).nullable(),
+  gap: z.number().nullable(),
+  source: recordSourceSchema,
+});
+type PersonalRecord = z.infer<typeof personalRecordSchema>;
+
+const recordMomentSchema = z.object({
+  key: z.string(),
+  label: z.string(),
+  value: z.number(),
+  tier: z.enum(["bronze", "silver", "gold"]),
+  kind: z.enum(["board", "tier_up", "new_pr"]),
+  previous_value: z.number().nullable(),
+  previous_tier: z.enum(["none", "bronze", "silver", "gold"]),
+});
+type RecordMoment = z.infer<typeof recordMomentSchema>;
+
+const personalRecordsResponse = z.object({
+  ok: z.boolean(),
+  records: z.array(personalRecordSchema),
+  pending_moments: z.array(recordMomentSchema),
+  has_baseline: z.boolean(),
+  medal_count: z.number(),
+});
+type PersonalRecordsResponse = z.infer<typeof personalRecordsResponse>;
+
+const claimRecordMomentsResponse = z.object({
+  ok: z.boolean(),
+  moments: z.array(recordMomentSchema),
+  records: z.array(personalRecordSchema),
+});
+type ClaimRecordMomentsResponse = z.infer<typeof claimRecordMomentsResponse>;
+
+function emptyRecordSource(): RecordSource {
+  return {
+    label: null,
+    detail: null,
+    duel_id: null,
+    sell_id: null,
+    pick_streak: null,
+    pattern_day: null,
+    season: null,
+    play_span: null,
+  };
+}
+
+// Detroit date label for an instant ("Nov 17, 2026") — the same
+// reading the share cards use, so a record's date matches its card.
+function detroitDateLabel(d: Date): string {
+  return d.toLocaleDateString("en-US", {
+    timeZone: "America/Detroit",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+}
+
+// Compact Detroit day-key range ("Nov 16–17, 2026",
+// "Nov 17 – Dec 12, 2026", full years when they differ).
+function dayKeyRangeLabel(startKey: string, endKey: string): string {
+  if (startKey === endKey) return shortDayLabel(startKey) + `, ${startKey.slice(0, 4)}`;
+  const sameYear = startKey.slice(0, 4) === endKey.slice(0, 4);
+  const sameMonth = sameYear && startKey.slice(5, 7) === endKey.slice(5, 7);
+  if (sameMonth) {
+    return `${shortDayLabel(startKey)}–${Number(endKey.slice(8, 10))}, ${startKey.slice(0, 4)}`;
+  }
+  if (sameYear) {
+    return `${shortDayLabel(startKey)} – ${shortDayLabel(endKey)}, ${startKey.slice(0, 4)}`;
+  }
+  return `${shortDayLabel(startKey)}, ${startKey.slice(0, 4)} – ${shortDayLabel(endKey)}, ${endKey.slice(0, 4)}`;
+}
+
+function recordTierOf(def: PersonalRecordDef, value: number | null): RecordTier {
+  if (value == null) return "none";
+  if (value >= def.gold) return "gold";
+  if (value >= def.silver) return "silver";
+  if (value >= def.bronze) return "bronze";
+  return "none";
+}
+
+function buildPersonalRecord(
+  def: PersonalRecordDef,
+  value: number | null,
+  source: RecordSource,
+): PersonalRecord {
+  const tier = recordTierOf(def, value);
+  const nextTier: "bronze" | "silver" | "gold" | null =
+    tier === "gold"
+      ? null
+      : tier === "silver"
+        ? "gold"
+        : tier === "bronze"
+          ? "silver"
+          : "bronze";
+  return {
+    key: def.key,
+    label: def.label,
+    value,
+    tier,
+    thresholds: { bronze: def.bronze, silver: def.silver, gold: def.gold },
+    next_tier: nextTier,
+    // No gap from nothing: a none-yet record states the bronze
+    // threshold itself, never a gap measured from an invented 0.
+    gap:
+      value != null && nextTier != null ? def[nextTier] - value : null,
+    source,
+  };
+}
+
+function recordDef(key: string): PersonalRecordDef {
+  const def = PERSONAL_RECORD_DEFS.find((d) => d.key === key);
+  if (!def) throw new Error(`Unknown personal record ${key}`);
+  return def;
+}
+
+// Coins actually credited for a duel win — the server twin of the
+// client's duelPayoutCoins fallback for pre-payout-column rows.
+function duelWinPayout(d: DuelRow): number {
+  if (d.payoutCoins != null) return d.payoutCoins;
+  if (d.winner !== "you") return 0;
+  return d.kind === "comeback" ? COMEBACK_WIN_COINS : d.wager + d.opponentEscrow;
+}
+
+async function derivePersonalRecords(ctx: Ctx): Promise<PersonalRecord[]> {
+  const db = ctx.db<typeof schema>();
+  const [
+    duelRows,
+    tradeRows,
+    txnRows,
+    positionRows,
+    pickRows,
+    patternRows,
+    seasonRows,
+    saveRows,
+  ] = await Promise.all([
+    db.select().from(schema.duels).orderBy(asc(schema.duels.id)),
+    db.select().from(schema.trades).orderBy(asc(schema.trades.id)),
+    db.select().from(schema.walletTxns).orderBy(asc(schema.walletTxns.id)),
+    db.select().from(schema.positions),
+    db.select().from(schema.dailyPicks).orderBy(asc(schema.dailyPicks.dayKey)),
+    db.select().from(schema.patternHunterPlays),
+    db.select().from(schema.seasons).orderBy(asc(schema.seasons.id)),
+    db.select().from(schema.streakSaves),
+  ]);
+  const todayKey = detroitDayKey(new Date());
+  const completed = duelRows.filter(
+    (d) => d.status === "completed" && d.winner != null,
+  );
+  const records: PersonalRecord[] = [];
+
+  // Best duel score: the 5-part badge score total stamped at
+  // settlement (0–100 scale; points settle sprint duels, the score
+  // is the performance number). Ties go to the most recent duel.
+  {
+    const def = recordDef("best_duel_score");
+    let best: DuelRow | null = null;
+    for (const d of completed) {
+      if (d.yourScore == null) continue;
+      if (best == null || d.yourScore >= (best.yourScore ?? -Infinity)) {
+        best = d;
+      }
+    }
+    if (best && best.yourScore != null) {
+      const pot = best.wager + best.opponentEscrow;
+      const source = emptyRecordSource();
+      source.label = `vs ${best.opponent} (BOT) · ${detroitDateLabel(best.completedAt ?? best.createdAt)}`;
+      source.detail =
+        `Final score ${best.yourScore.toFixed(1)}` +
+        (best.oppScore != null ? `–${best.oppScore.toFixed(1)}` : "") +
+        ` · ${best.winner === "you" ? "won" : "lost"}` +
+        (pot > 0 ? ` · ${pot}-coin pot` : " · free room");
+      source.duel_id = best.id;
+      records.push(buildPersonalRecord(def, best.yourScore, source));
+    } else {
+      const source = emptyRecordSource();
+      source.detail =
+        completed.length > 0
+          ? "No finished duel has a stamped score yet"
+          : "No finished duel yet";
+      records.push(buildPersonalRecord(def, null, source));
+    }
+  }
+
+  // Biggest pot won: wager + matched escrow on a duel you won.
+  // Ties break on coins actually taken (a bounty breaks a pot
+  // tie), then most recent — the Receipts biggest-win order.
+  {
+    const def = recordDef("biggest_pot");
+    let best: DuelRow | null = null;
+    let bestPot = -1;
+    let bestPayout = -1;
+    for (const d of completed) {
+      if (d.winner !== "you") continue;
+      const pot = d.wager + d.opponentEscrow;
+      const payout = duelWinPayout(d);
+      if (pot > bestPot || (pot === bestPot && payout >= bestPayout)) {
+        best = d;
+        bestPot = pot;
+        bestPayout = payout;
+      }
+    }
+    if (best) {
+      const source = emptyRecordSource();
+      source.label = `vs ${best.opponent} (BOT) · ${detroitDateLabel(best.completedAt ?? best.createdAt)}`;
+      source.detail =
+        bestPot > 0
+          ? `${best.wager} from you · ${best.opponentEscrow} from ${best.opponent} (BOT) · you took ${bestPayout} coins`
+          : best.kind === "title"
+            ? "Free title fight — the belt was the prize, no pot"
+            : `Comeback room — free entry, win paid ${bestPayout} coins, no pot`;
+      source.duel_id = best.id;
+      records.push(buildPersonalRecord(def, bestPot, source));
+    } else {
+      const source = emptyRecordSource();
+      source.detail =
+        completed.length > 0 ? "No duel win yet" : "No finished duel yet";
+      records.push(buildPersonalRecord(def, null, source));
+    }
+  }
+
+  // Longest duel win streak: longest run of wins among finished
+  // duels in record order — the same walk as bestWinStreak, so
+  // this is the fighter card's number with its run named. Ties go
+  // to the most recent run.
+  {
+    const def = recordDef("duel_win_streak");
+    let run: DuelRow[] = [];
+    let bestRun: DuelRow[] = [];
+    for (const d of completed) {
+      run = d.winner === "you" ? [...run, d] : [];
+      if (run.length > 0 && run.length >= bestRun.length) {
+        bestRun = run;
+      }
+    }
+    if (bestRun.length > 0) {
+      const first = bestRun[0]!;
+      const last = bestRun[bestRun.length - 1]!;
+      const source = emptyRecordSource();
+      source.label = dayKeyRangeLabel(
+        detroitDayKey(first.completedAt ?? first.createdAt),
+        detroitDayKey(last.completedAt ?? last.createdAt),
+      );
+      source.detail = `${bestRun.length} straight: ${bestRun
+        .map((d) => `${d.opponent} (BOT)`)
+        .join(", ")}`;
+      source.duel_id = last.id;
+      records.push(buildPersonalRecord(def, bestRun.length, source));
+    } else if (completed.length > 0) {
+      const source = emptyRecordSource();
+      source.detail = "No duel win yet — the streak starts with the first win";
+      records.push(buildPersonalRecord(def, 0, source));
+    } else {
+      const source = emptyRecordSource();
+      source.detail = "No finished duel yet";
+      records.push(buildPersonalRecord(def, null, source));
+    }
+  }
+
+  // Best closed trade: the journal's FIFO walk, best slice by
+  // booked coins. The journal gates its best behind the 3-close
+  // scorecard unlock; below that its slice list is complete
+  // (under 3 closes), so the best slice is read from there —
+  // either way the figure is the journal's own.
+  {
+    const def = recordDef("best_closed_trade");
+    const hasOpenBtc = positionRows.some(
+      (p) => p.symbol.toUpperCase() === "BTC" && p.qty > 0,
+    );
+    const journal = computeTradeJournal(tradeRows, txnRows, hasOpenBtc);
+    const best =
+      journal.best ??
+      journal.slices.reduce<JournalSlice | null>(
+        (acc, s) => (acc == null || s.pnl_coins > acc.pnl_coins ? s : acc),
+        null,
+      );
+    if (best) {
+      const fmt2 = (n: number) =>
+        n.toLocaleString("en-US", {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        });
+      const fmtUsd = (n: number) =>
+        `$${n.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+      const source = emptyRecordSource();
+      source.label = `BTC/USD · sold ${detroitDateLabel(new Date(best.exit_at))}`;
+      source.detail = `${fmt2(best.coins_out)} coins out · ${fmt2(best.coins_in)} coins in · entry ${fmtUsd(best.entry_price)} → exit ${fmtUsd(best.exit_price)}`;
+      source.sell_id = best.sell_id;
+      records.push(buildPersonalRecord(def, best.pnl_coins, source));
+    } else {
+      const source = emptyRecordSource();
+      source.detail = "No closed BTC trade yet — open BTC doesn't count until it closes";
+      records.push(buildPersonalRecord(def, null, source));
+    }
+  }
+
+  // Longest Daily Pick streak: correct settled picks on
+  // consecutive Detroit days (the Receipts walk). Unsettled picks
+  // never count and are never settled here.
+  {
+    const def = recordDef("daily_pick_streak");
+    const settled = pickRows.filter(
+      (r) => r.settledAt != null && r.correct != null,
+    );
+    let run: DailyPickRow[] = [];
+    let bestRun: DailyPickRow[] = [];
+    for (const row of settled) {
+      const prev = run[run.length - 1];
+      if (
+        row.correct === 1 &&
+        prev != null &&
+        dayKeyDiff(prev.dayKey, row.dayKey) === 1
+      ) {
+        run = [...run, row];
+      } else {
+        run = row.correct === 1 ? [row] : [];
+      }
+      if (run.length > 0 && run.length >= bestRun.length) {
+        bestRun = run;
+      }
+    }
+    if (bestRun.length > 0) {
+      const first = bestRun[0]!;
+      const last = bestRun[bestRun.length - 1]!;
+      const coins = bestRun.reduce((s, r) => s + r.reward, 0);
+      const source = emptyRecordSource();
+      source.label = dayKeyRangeLabel(first.dayKey, last.dayKey);
+      source.detail = `${bestRun.length} correct in a row · +${coins} coins · final call ${last.pick.toUpperCase()}`;
+      source.pick_streak = {
+        length: bestRun.length,
+        start_day_key: first.dayKey,
+        end_day_key: last.dayKey,
+        coins_earned: coins,
+        final_pick: dailyPickToApi(last),
+      };
+      records.push(buildPersonalRecord(def, bestRun.length, source));
+    } else if (settled.length > 0) {
+      const source = emptyRecordSource();
+      source.detail = `${settled.length} settled pick${settled.length === 1 ? "" : "s"} · none correct yet`;
+      records.push(buildPersonalRecord(def, 0, source));
+    } else {
+      const source = emptyRecordSource();
+      source.detail = "No settled Daily Pick yet";
+      records.push(buildPersonalRecord(def, null, source));
+    }
+  }
+
+  // Best Pattern Hunter day: most correct rounds in one quiz day,
+  // then most coins, then the newest day (the Receipts order).
+  {
+    const def = recordDef("pattern_best_day");
+    const byDay = new Map<
+      string,
+      { correct: number; answered: number; coins: number }
+    >();
+    for (const r of patternRows) {
+      if (r.answeredAt == null) continue;
+      const day = byDay.get(r.dayKey) ?? { correct: 0, answered: 0, coins: 0 };
+      day.answered += 1;
+      if (r.correct === 1) day.correct += 1;
+      day.coins += r.reward;
+      byDay.set(r.dayKey, day);
+    }
+    let bestDay: {
+      dayKey: string;
+      correct: number;
+      answered: number;
+      coins: number;
+    } | null = null;
+    for (const [dayKey, day] of byDay) {
+      if (
+        bestDay == null ||
+        day.correct > bestDay.correct ||
+        (day.correct === bestDay.correct &&
+          (day.coins > bestDay.coins ||
+            (day.coins === bestDay.coins && dayKey > bestDay.dayKey)))
+      ) {
+        bestDay = { dayKey, ...day };
+      }
+    }
+    if (bestDay) {
+      const source = emptyRecordSource();
+      source.label = dayKeyRangeLabel(bestDay.dayKey, bestDay.dayKey);
+      source.detail = `${bestDay.correct} of ${bestDay.answered} correct · +${bestDay.coins} coins`;
+      source.pattern_day = {
+        day_key: bestDay.dayKey,
+        correct_count: bestDay.correct,
+        answered_count: bestDay.answered,
+        coins_earned: bestDay.coins,
+      };
+      records.push(buildPersonalRecord(def, bestDay.correct, source));
+    } else {
+      const source = emptyRecordSource();
+      source.detail = "No Pattern Hunter round answered yet";
+      records.push(buildPersonalRecord(def, null, source));
+    }
+  }
+
+  // Most Season Points in a season: stored season rows only,
+  // final points when stamped, else the season sheet's own
+  // derivation over the window. A running season is labeled as
+  // still growing — its total is a best-so-far, not a final.
+  {
+    const def = recordDef("season_points");
+    let best: {
+      row: SeasonRow;
+      points: number;
+      breakdown: SeasonPoints["breakdown"];
+    } | null = null;
+    for (const row of seasonRows) {
+      const pts = await computeSeasonPoints(ctx, row.startDayKey, row.endDayKey);
+      const points = row.finalPoints ?? pts.total;
+      if (best == null || points >= best.points) {
+        best = { row, points, breakdown: pts.breakdown };
+      }
+    }
+    if (best) {
+      const running = best.row.closedAt == null && todayKey <= best.row.endDayKey;
+      const partNames: Record<string, string> = {
+        duel: "finished duels",
+        quest: "quests",
+        pick: "Daily Picks",
+        pattern: "Pattern Hunter",
+        sale: "BTC sales",
+      };
+      const parts = best.breakdown
+        .filter((b) => b.points > 0)
+        .map((b) => `${b.points} from ${partNames[b.key] ?? b.key}`);
+      const source = emptyRecordSource();
+      source.label = `Season ${best.row.id} · ${dayKeyRangeLabel(best.row.startDayKey, best.row.endDayKey)}`;
+      source.detail =
+        (running
+          ? "Season still running — this total can still grow"
+          : "Final total for the season") +
+        (parts.length > 0 && best.row.finalPoints == null
+          ? ` · ${parts.join(" · ")}`
+          : "");
+      source.season = {
+        season: best.row.id,
+        start_day: best.row.startDayKey,
+        end_day: best.row.endDayKey,
+        running,
+      };
+      records.push(buildPersonalRecord(def, best.points, source));
+    } else {
+      const source = emptyRecordSource();
+      source.detail = "No season on the record yet";
+      records.push(buildPersonalRecord(def, null, source));
+    }
+  }
+
+  // Longest play streak: the streak calendar's best — longest
+  // run of consecutive counted days (trade/duel days plus
+  // freeze-saved days and the one covered head gap), never less
+  // than the current flame number. Read-only: the freeze walk
+  // records nothing here.
+  {
+    const def = recordDef("play_streak");
+    const streak = await computeStreak(ctx, false);
+    const played = new Set<string>();
+    for (const t of tradeRows) played.add(detroitDayKey(t.createdAt));
+    for (const d of duelRows) played.add(detroitDayKey(d.createdAt));
+    const savedDays = new Set(saveRows.map((s) => s.dayKey));
+    const countedAll = new Set<string>([...played, ...savedDays]);
+    if (streak.virtualFreezeDay) countedAll.add(streak.virtualFreezeDay);
+    let bestRun = 0;
+    let bestStart: string | null = null;
+    let bestEnd: string | null = null;
+    let run = 0;
+    let runStart: string | null = null;
+    let prev: string | null = null;
+    for (const key of [...countedAll].filter((k) => k <= todayKey).sort()) {
+      if (prev != null && addDaysKey(prev, 1) === key) {
+        run += 1;
+      } else {
+        run = 1;
+        runStart = key;
+      }
+      if (run >= bestRun) {
+        bestRun = run;
+        bestStart = runStart;
+        bestEnd = key;
+      }
+      prev = key;
+    }
+    const best = Math.max(bestRun, streak.days);
+    if (best > 0 && bestStart != null && bestEnd != null) {
+      const source = emptyRecordSource();
+      if (streak.days > bestRun && streak.countedDays.length > 0) {
+        // At-risk current run spanning its unsaved gap: the flame
+        // number is the best, and the span says so plainly.
+        const sorted = [...streak.countedDays].sort();
+        const start = sorted[0]!;
+        const end = sorted[sorted.length - 1]!;
+        source.label = dayKeyRangeLabel(start, end);
+        source.detail =
+          `Current run · a trade or duel entered each counted day` +
+          (streak.gapDay
+            ? ` · ${dayKeyRangeLabel(streak.gapDay, streak.gapDay)} missed and not saved yet`
+            : "");
+        source.play_span = { start_day: start, end_day: end };
+      } else {
+        let freezeDays = 0;
+        for (
+          let k = bestStart;
+          k <= bestEnd;
+          k = addDaysKey(k, 1)
+        ) {
+          if (savedDays.has(k) || k === streak.virtualFreezeDay) {
+            freezeDays += 1;
+          }
+        }
+        source.label = dayKeyRangeLabel(bestStart, bestEnd);
+        source.detail =
+          freezeDays > 0
+            ? `A trade or duel entered each day · ${freezeDays} freeze-saved day${freezeDays === 1 ? "" : "s"} inside the run`
+            : "A trade or duel entered every day of the run";
+        source.play_span = { start_day: bestStart, end_day: bestEnd };
+      }
+      records.push(buildPersonalRecord(def, best, source));
+    } else {
+      const source = emptyRecordSource();
+      source.detail = "No trade or duel day on the record yet";
+      records.push(buildPersonalRecord(def, null, source));
+    }
+  }
+
+  return records;
+}
+
+// The one-time moment bookkeeping. The snapshot row holds the
+// record values/tiers the player has already had a moment for.
+// A moment is pending when:
+// - there is no snapshot yet and a record already holds a medal
+//   (the board posting: earned medals get their moment once,
+//   below-bronze bests baseline silently), or
+// - a record's tier rose past the snapshot, or
+// - a medal record's value beat its snapshot best (a new PR
+//   inside the same tier). Season Points celebrate at tier-ups
+//   only: while a season runs its total grows by playing, and a
+//   moment per points gain would be spam, not a record moment.
+// Below-bronze improvements never fire and never advance the
+// snapshot on their own, so the eventual bronze tier-up still
+// compares against the last celebrated best.
+type RecordSnapshot = Record<string, { value: number | null; tier: number }>;
+
+function parseRecordSnapshot(raw: string): RecordSnapshot | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed == null || typeof parsed !== "object") return null;
+    const out: RecordSnapshot = {};
+    for (const [key, entry] of Object.entries(
+      parsed as Record<string, unknown>,
+    )) {
+      if (entry == null || typeof entry !== "object") continue;
+      const e = entry as { value?: unknown; tier?: unknown };
+      out[key] = {
+        value: typeof e.value === "number" ? e.value : null,
+        tier: typeof e.tier === "number" ? e.tier : 0,
+      };
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function tierNameOfRank(rank: number): RecordTier {
+  return rank >= 3 ? "gold" : rank === 2 ? "silver" : rank === 1 ? "bronze" : "none";
+}
+
+function pendingRecordMoments(
+  records: PersonalRecord[],
+  snapshot: RecordSnapshot | null,
+): RecordMoment[] {
+  const moments: RecordMoment[] = [];
+  for (const record of records) {
+    if (record.value == null || record.tier === "none") continue;
+    const seen = snapshot?.[record.key];
+    if (snapshot == null || seen == null) {
+      moments.push({
+        key: record.key,
+        label: record.label,
+        value: record.value,
+        tier: record.tier,
+        kind: "board",
+        previous_value: null,
+        previous_tier: "none",
+      });
+      continue;
+    }
+    const rank = RECORD_TIER_RANK[record.tier];
+    if (rank > seen.tier) {
+      moments.push({
+        key: record.key,
+        label: record.label,
+        value: record.value,
+        tier: record.tier,
+        kind: "tier_up",
+        previous_value: seen.value,
+        previous_tier: tierNameOfRank(seen.tier),
+      });
+    } else if (
+      record.key !== "season_points" &&
+      seen.tier >= 1 &&
+      seen.value != null &&
+      record.value > seen.value + 1e-9
+    ) {
+      moments.push({
+        key: record.key,
+        label: record.label,
+        value: record.value,
+        tier: record.tier,
+        kind: "new_pr",
+        previous_value: seen.value,
+        previous_tier: tierNameOfRank(seen.tier),
+      });
+    }
+  }
+  return moments;
+}
+
+async function loadPersonalRecords(
+  ctx: Ctx,
+): Promise<PersonalRecordsResponse> {
+  const db = ctx.db<typeof schema>();
+  const records = await derivePersonalRecords(ctx);
+  const rows = await db.select().from(schema.personalRecordMoments);
+  const row = rows[0];
+  const snapshot = row ? parseRecordSnapshot(row.snapshot) : null;
+  return {
+    ok: true,
+    records,
+    pending_moments: pendingRecordMoments(records, snapshot),
+    has_baseline: row != null && snapshot != null,
+    medal_count: records.filter((r) => r.tier !== "none").length,
+  };
+}
+
+// Claim the pending moments exactly once: recompute against the
+// snapshot, then advance the snapshot with a conditional write
+// (first insert, or update where the version still matches the
+// read). Only the claim whose write lands returns the moments;
+// a racing Profile open claims nothing and shows nothing. The
+// snapshot row is the only write — no coins or record rows move.
+async function claimPersonalRecordMoments(
+  ctx: Ctx,
+): Promise<ClaimRecordMomentsResponse> {
+  const db = ctx.db<typeof schema>();
+  const records = await derivePersonalRecords(ctx);
+  const rows = await db.select().from(schema.personalRecordMoments);
+  const row = rows[0];
+  const snapshot = row ? parseRecordSnapshot(row.snapshot) : null;
+  const moments = pendingRecordMoments(records, snapshot);
+  if (moments.length === 0) {
+    return { ok: true, moments: [], records };
+  }
+  const nextSnapshot: RecordSnapshot = {};
+  for (const record of records) {
+    nextSnapshot[record.key] = {
+      value: record.value,
+      tier: RECORD_TIER_RANK[record.tier],
+    };
+  }
+  const snapshotJson = JSON.stringify(nextSnapshot);
+  if (!row || snapshot == null) {
+    // First claim ever (or a snapshot that no longer parses —
+    // self-heal by replacing it under the version guard below
+    // when a row exists).
+    if (!row) {
+      try {
+        await db.insert(schema.personalRecordMoments).values({
+          id: 1,
+          snapshot: snapshotJson,
+          version: 1,
+          updatedAt: new Date(),
+        });
+      } catch {
+        const now = await db.select().from(schema.personalRecordMoments);
+        if (now.length > 0) return { ok: true, moments: [], records };
+        throw new Error("Personal Records moment could not be recorded.");
+      }
+      return { ok: true, moments, records };
+    }
+  }
+  const updated = await db
+    .update(schema.personalRecordMoments)
+    .set({
+      snapshot: snapshotJson,
+      version: row.version + 1,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(schema.personalRecordMoments.id, 1),
+        eq(schema.personalRecordMoments.version, row.version),
+      ),
+    )
+    .returning({ id: schema.personalRecordMoments.id });
+  if (updated.length === 0) {
+    return { ok: true, moments: [], records };
+  }
+  return { ok: true, moments, records };
+}
 
 export const Actions = {
   getState: defineAction({
@@ -2272,13 +7679,89 @@ export const Actions = {
     },
   }),
 
+  // Collection-set bonus claim (Profile → Customize sheet): pays a
+  // completed set's fixed bonus exactly once, through the wallet
+  // ledger (type "cosmetic_set_bonus"). Server-enforced end to end:
+  // an unknown set, a set with any piece still missing (partial sets
+  // pay nothing), or a set already claimed all refuse and change
+  // nothing. The claim row, wallet credit, and ledger row land in
+  // one batch, and cosmetic_set_claims' unique set_id is the final
+  // guard — even two simultaneous claims can only pay once; the
+  // loser of that race gets the already-claimed refusal. Nothing
+  // auto-pays: completing a set (by buying or by a level grant) only
+  // makes the bonus claimable by the player's own tap here.
+  claimCosmeticSet: defineAction({
+    description: "Claim a completed cosmetic collection set's one-time coin bonus (all three pieces owned) through the wallet ledger; partial or already-claimed sets pay nothing.",
+    request: z.object({ setId: z.string().min(1).max(40) }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const set = cosmeticSetById(args.setId);
+      if (!set) {
+        return { ok: false, message: "That set isn't in the collection. Nothing was paid." };
+      }
+      const db = ctx.db<typeof schema>();
+      const [owned, claims, walletRows] = await Promise.all([
+        db.select().from(schema.cosmeticPurchases),
+        db.select().from(schema.cosmeticSetClaims),
+        db.select().from(schema.wallet),
+      ]);
+      if (claims.some((c) => c.setId === set.id)) {
+        return {
+          ok: false,
+          message: `The ${set.name} set bonus was already claimed — it pays once, ever. Nothing was paid again.`,
+        };
+      }
+      const ownedIds = new Set(owned.map((c) => c.itemId));
+      const missing = set.itemIds
+        .map((id) => cosmeticById(id))
+        .filter((item) => item != null && !ownedIds.has(item.id));
+      if (missing.length > 0) {
+        return {
+          ok: false,
+          message: `The ${set.name} set isn't complete yet — still to find: ${missing.map((i) => i!.name).join(", ")}. Partial sets pay nothing.`,
+        };
+      }
+      const w = walletRows[0];
+      if (!w) return { ok: false, message: "Wallet not initialized." };
+      try {
+        await db.batch([
+          db.insert(schema.cosmeticSetClaims).values({
+            setId: set.id,
+            bonus: set.bonus,
+          }),
+          db
+            .update(schema.wallet)
+            .set({ balance: w.balance + set.bonus })
+            .where(eq(schema.wallet.id, w.id)),
+          db.insert(schema.walletTxns).values({
+            type: "cosmetic_set_bonus",
+            amount: set.bonus,
+            label: `Collection set complete — ${set.name}`,
+          }),
+        ]);
+      } catch {
+        // Unique set_id refused a second claim (a simultaneous tap
+        // won the race): the whole batch rolled back, nothing paid.
+        return {
+          ok: false,
+          message: `The ${set.name} set bonus was already claimed — it pays once, ever. Nothing was paid again.`,
+        };
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `${set.name} set complete — +${set.bonus} coins bonus paid once, through your ledger. Wallet: ${w.balance + set.bonus} coins.`,
+      };
+    },
+  }),
+
   // Indicator settings save (Trade chart sheet): stores the player's
   // chart setup — EMA / RSI / MACD / Bollinger / Stochastic periods,
   // the overlay toggles, and which oscillator pane is showing — on
   // the player card so it survives reloads. Touches nothing else:
   // handle, market, avatar, wallet, and history are left as they were.
   updateIndicatorSettings: defineAction({
-    description: "Save the player's Trade-chart indicator settings (periods, overlay toggles, active oscillator pane) to the player card.",
+    description: "Save the player's Trade-chart indicator settings (periods, overlay toggles including anchored VWAP and Auto Fibonacci levels with its hourly lookback, active oscillator pane, ATR Risk Planner period/multiplier/risk budget) to the player card.",
     request: indicatorSettingsSchema,
     response: okResponse,
     async handler(ctx, args) {
@@ -2296,6 +7779,14 @@ export const Actions = {
         stochKPeriod: args.stochKPeriod,
         stochDPeriod: args.stochDPeriod,
         oscillator: args.oscillator,
+        vwapOn: args.vwapOn,
+        vwapAnchor: args.vwapAnchor,
+        vwapBands: args.vwapBands,
+        atrPeriod: args.atrPeriod,
+        atrMultiplier: args.atrMultiplier,
+        atrRiskCoins: args.atrRiskCoins,
+        fibOn: args.fibOn,
+        fibLookback: args.fibLookback,
       };
       const existing = await db.select().from(schema.playerProfile);
       if (existing.length === 0) {
@@ -2314,6 +7805,138 @@ export const Actions = {
       }
       ctx.invalidateQueries();
       return { ok: true, message: "Indicator settings saved — your chart setup sticks." };
+    },
+  }),
+
+  // Saved Chart Templates + candle theme (Trade -> Templates pill).
+  // Read-only list: the saved templates (full settings each) and the
+  // player card's candle theme, so the sheet and the chart restore
+  // exactly after a reload.
+  getChartTemplates: defineAction({
+    description: "Load the player's saved chart templates (name + full indicator settings each, max 5) and their Trade-chart candle theme (classic, blue/orange, or hollow/solid). Read-only — nothing stored, no coins move.",
+    request: z.object({}),
+    response: chartTemplatesResponse,
+    async handler(ctx): Promise<ChartTemplatesResponse> {
+      return loadChartTemplates(ctx);
+    },
+  }),
+
+  // Save the current chart setup as a named template. The name is
+  // required and trimmed; a name that already exists (any casing)
+  // overwrites that template with the new setup instead of taking a
+  // second slot — the sheet prints that rule. A sixth distinct name
+  // is refused with the reason and nothing is stored, so the player
+  // deletes one first and is never stuck at the cap.
+  saveChartTemplate: defineAction({
+    description: "Save the current Trade-chart setup as a named template (full indicator settings: overlays on/off, oscillator pane, periods, VWAP anchor, Fib lookback). Max 5 saved; reusing a name overwrites that template. Chart state only — no order is placed and no coins move.",
+    request: z.object({
+      name: z.string().trim().min(1, "Name your template first — a blank name can't be saved.").max(32),
+      settings: indicatorSettingsSchema,
+    }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const name = args.name.trim();
+      const rows = await db.select().from(schema.chartTemplates);
+      const existing = rows.find(
+        (r) => r.name.trim().toLowerCase() === name.toLowerCase(),
+      );
+      if (existing) {
+        await db
+          .update(schema.chartTemplates)
+          .set({
+            name,
+            settings: JSON.stringify(args.settings),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.chartTemplates.id, existing.id));
+        ctx.invalidateQueries();
+        return {
+          ok: true,
+          message: `“${name}” updated — it now holds your current chart setup exactly.`,
+        };
+      }
+      if (rows.length >= MAX_CHART_TEMPLATES) {
+        return {
+          ok: false,
+          message: `You already have ${MAX_CHART_TEMPLATES} saved templates — that's the max. Delete one above before saving “${name}”. Nothing was saved.`,
+        };
+      }
+      await db.insert(schema.chartTemplates).values({
+        name,
+        settings: JSON.stringify(args.settings),
+      });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Template “${name}” saved — ${rows.length + 1} of ${MAX_CHART_TEMPLATES} slots used. One tap on it restores this exact setup.`,
+      };
+    },
+  }),
+
+  // Delete a saved template, freeing its slot. The chart itself is
+  // untouched — deleting the template you are currently looking at
+  // does not change what's drawn.
+  deleteChartTemplate: defineAction({
+    description: "Delete one saved chart template by id, freeing its slot. The current chart setup is unchanged; no coins move.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.chartTemplates)
+        .where(eq(schema.chartTemplates.id, args.id));
+      const row = rows[0];
+      if (!row) {
+        return {
+          ok: false,
+          message: "That template is already gone — nothing was deleted.",
+        };
+      }
+      await db
+        .delete(schema.chartTemplates)
+        .where(eq(schema.chartTemplates.id, args.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Template “${row.name}” deleted — its slot is free. Your chart is unchanged.`,
+      };
+    },
+  }),
+
+  // Candle theme (same sheet): classic lime/red, blue/orange, or
+  // hollow-up/solid-down. Stored on the player card so it survives
+  // reloads; read only by the Trade chart's candle drawing.
+  setCandleTheme: defineAction({
+    description: "Set the Trade chart's candle theme — classic (lime/red), blue_orange (color-blind set), or hollow (hollow up, solid down) — persisted on the player card. Candles only; buttons, tabs, and cards are unchanged and no coins move.",
+    request: z.object({ theme: candleThemeSchema }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.playerProfile);
+      if (existing.length === 0) {
+        await db.insert(schema.playerProfile).values({
+          id: 1,
+          candleTheme: args.theme,
+        });
+      } else {
+        await db
+          .update(schema.playerProfile)
+          .set({ candleTheme: args.theme, updatedAt: new Date() })
+          .where(eq(schema.playerProfile.id, 1));
+      }
+      ctx.invalidateQueries();
+      const label =
+        args.theme === "classic"
+          ? "Classic lime/red"
+          : args.theme === "blue_orange"
+            ? "Blue/Orange"
+            : "Hollow/Solid";
+      return {
+        ok: true,
+        message: `Candle theme: ${label} — Trade chart candles only, and it sticks across reloads.`,
+      };
     },
   }),
 
@@ -2409,8 +8032,8 @@ export const Actions = {
         { week: 2, label: "Trading Core", detail: "Buy/sell with mock prices · positions + live P/L", status: "ready", statusNote: "Paper trading core live: weighted-average cost, positions, live P/L." },
         { week: 3, label: "Duel Flow", detail: "Create duel · accept via deep link · coins escrowed correctly", status: "app-scope", statusNote: "Create, then the bot rival accepts and matches escrow (recorded in the ledger), then live battle. Limit: bot accept, not a human deep-link — rivals here are bots and are labeled as bots; human invite / deep-link accept belongs to the shipped app." },
         { week: 4, label: "Realtime", detail: "Socket.io rooms · both players see each other's trades live", status: "app-scope", statusNote: "The board refreshes itself every 15 seconds. Limit: polling, not Socket.io — Socket.io rooms belong to the shipped app." },
-        { week: 5, label: "Scoring + End", detail: "Duels auto-end · score calc runs · winner paid", status: "ready", statusNote: "Server-side auto-score and auto-end from your real record (blueprint §6: R·K·C·A·B), pot paid or refunded." },
-        { week: 6, label: "Anti-Abuse + Polish", detail: "Cooldowns · device check · min-trades rule", status: "app-scope", statusNote: "Under-3-trades auto-void, 5 duels/hour and 60 trades/hour caps, 24h rematch cooldown — all enforced server-side. Limit: the shared-device check belongs to the shipped app." },
+        { week: 5, label: "Scoring + End", detail: "Duels auto-end · score calc runs · winner paid", status: "ready", statusNote: "Server-side settlement on points at the bell (the 5-part R·K·C·A·B score is result badges only), pot paid or refunded." },
+        { week: 6, label: "Anti-Abuse + Polish", detail: "Cooldowns · device check · fair rules", status: "app-scope", statusNote: "Fair rules enforced server-side: points settle, forfeit only for never tapping, void only if neither side tapped; 5 duels/hour, 3 games per opponent per 24h, 60 trades/hour. Limit: the shared-device check belongs to the shipped app." },
         { week: 7, label: "TestFlight Beta", detail: "EAS submit · 20 friends testing duels", status: "deploy-step", statusNote: "TestFlight beta happens when you say deploy — not built, not faked." },
         { week: 8, label: "Store Submit", detail: "Screenshots + listing · Polygon.io for real prices", status: "mixed", statusNote: "Live BTC/USD price via the free Coinbase public API is ready — no key, no account, no cost (BTC/USD is the only market in this edition). Store submission is a deploy step, when you say deploy; Polygon.io is no longer required." },
       ];
@@ -2449,10 +8072,15 @@ export const Actions = {
       if (!symbol) return { ok: false, message: BTC_ONLY_MESSAGE };
 
       // Anti-abuse (blueprint §7): 60 trades per hour rate cap.
-      const recentTrades = await db.select().from(schema.trades);
-      const tradesLastHour = recentTrades.filter(
-        (t) => Date.now() - t.createdAt.getTime() < 3600_000,
-      ).length;
+      const [recentTrades, recentDuelTrades] = await Promise.all([
+        db.select().from(schema.trades),
+        db.select().from(schema.duelTrades),
+      ]);
+      const tradesLastHour =
+        recentTrades.filter((t) => Date.now() - t.createdAt.getTime() < 3600_000).length +
+        recentDuelTrades.filter(
+          (t) => t.side === "you" && Date.now() - t.createdAt.getTime() < 3600_000,
+        ).length;
       if (tradesLastHour >= 60) {
         return {
           ok: false,
@@ -2525,8 +8153,9 @@ export const Actions = {
         price: args.price,
         note: args.note,
       });
+      const crownNote = args.side === "sell" ? await runCrownCheck(ctx, "sale_close") : null;
       ctx.invalidateQueries();
-      return { ok: true, message: "Trade recorded." };
+      return { ok: true, message: crownNote ? `Trade recorded. ${crownNote}` : "Trade recorded." };
     },
   }),
 
@@ -2547,10 +8176,15 @@ export const Actions = {
     response: okResponse,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const recentTrades = await db.select().from(schema.trades);
-      const tradesLastHour = recentTrades.filter(
-        (t) => Date.now() - t.createdAt.getTime() < 3600_000,
-      ).length;
+      const [recentTrades, recentDuelTrades] = await Promise.all([
+        db.select().from(schema.trades),
+        db.select().from(schema.duelTrades),
+      ]);
+      const tradesLastHour =
+        recentTrades.filter((t) => Date.now() - t.createdAt.getTime() < 3600_000).length +
+        recentDuelTrades.filter(
+          (t) => t.side === "you" && Date.now() - t.createdAt.getTime() < 3600_000,
+        ).length;
       if (tradesLastHour >= 60) {
         return {
           ok: false,
@@ -2637,10 +8271,15 @@ export const Actions = {
     response: okResponse,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const recentTrades = await db.select().from(schema.trades);
-      const tradesLastHour = recentTrades.filter(
-        (t) => Date.now() - t.createdAt.getTime() < 3600_000,
-      ).length;
+      const [recentTrades, recentDuelTrades] = await Promise.all([
+        db.select().from(schema.trades),
+        db.select().from(schema.duelTrades),
+      ]);
+      const tradesLastHour =
+        recentTrades.filter((t) => Date.now() - t.createdAt.getTime() < 3600_000).length +
+        recentDuelTrades.filter(
+          (t) => t.side === "you" && Date.now() - t.createdAt.getTime() < 3600_000,
+        ).length;
       if (tradesLastHour >= 60) {
         return {
           ok: false,
@@ -2715,10 +8354,12 @@ export const Actions = {
         note: `${credit} coins out`,
       });
       const bracketCleared = await clearBracket(ctx);
+      // Crown check: a sale closing is one of its two triggers.
+      const crownNote = await runCrownCheck(ctx, "sale_close");
       ctx.invalidateQueries();
       return {
         ok: true,
-        message: `Sold ${qtyToSell} BTC for ${credit} coins @ $${price.toLocaleString("en-US", { maximumFractionDigits: 2 })}. ${w.balance + credit} free coins now.${bracketCleared ? BRACKET_CLEARED_NOTE : ""}`,
+        message: `Sold ${qtyToSell} BTC for ${credit} coins @ $${price.toLocaleString("en-US", { maximumFractionDigits: 2 })}. ${w.balance + credit} free coins now.${bracketCleared ? BRACKET_CLEARED_NOTE : ""}${crownNote ? ` ${crownNote}` : ""}`,
       };
     },
   }),
@@ -2821,10 +8462,16 @@ export const Actions = {
     description: "Fetch real BTC/USD candles from the free Coinbase public API for the market chart (24H, 7D, or 1M range).",
     request: z.object({
       range: z.enum(["24H", "7D", "1M"]),
-      // Optional deeper history (up to Coinbase's 300-candle cap) so
-      // long-period indicators — RSI(100), EMA(200) — have real
-      // candles to warm up on. Omitted = the display window only.
-      limit: z.number().int().min(24).max(300).optional(),
+      // Optional deeper history so long-period indicators —
+      // RSI(100), EMA(200) — have real candles to warm up on, and
+      // anchored VWAP can accumulate from a month-old anchor
+      // (800 hourly candles ≈ 33 days). Timeframe Check asks for
+      // 3,600 hourly candles (150 days) so its Detroit-day buckets
+      // give EMA50 and RSI(100) real daily history to warm up on.
+      // Coinbase caps one request at ~300 candles, so deeper
+      // limits page backwards with start/end windows. Omitted =
+      // the display window only.
+      limit: z.number().int().min(24).max(3600).optional(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -2843,41 +8490,87 @@ export const Actions = {
     async handler(_ctx, args) {
       const granularity =
         args.range === "24H" ? 3600 : args.range === "7D" ? 21600 : 86400;
-      const url = `https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=${granularity}`;
-      try {
-        const res = await fetch(url, {
-          headers: { accept: "application/json", "user-agent": "paper-trading-league" },
-        });
-        if (!res.ok) {
-          return {
-            ok: false,
-            message: `Coinbase candle source returned ${res.status} — chart shows your stored price instead.`,
-            candles: [],
-          };
+      const want =
+        args.limit ?? (args.range === "24H" ? 24 : args.range === "7D" ? 28 : 30);
+      type CandleRow = {
+        t: number;
+        low: number;
+        high: number;
+        open: number;
+        close: number;
+        volume: number;
+      };
+      // One Coinbase page. Returns null on any failure; the caller
+      // decides whether a partial history is still usable (it is
+      // for display, and anchored VWAP checks its own anchor
+      // coverage before drawing — never a silently truncated line).
+      const fetchPage = async (
+        window: { startSec: number; endSec: number } | null,
+      ): Promise<CandleRow[] | null> => {
+        const base = `https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=${granularity}`;
+        const url = window
+          ? `${base}&start=${new Date(window.startSec * 1000).toISOString()}&end=${new Date(window.endSec * 1000).toISOString()}`
+          : base;
+        try {
+          const res = await fetch(url, {
+            headers: { accept: "application/json", "user-agent": "paper-trading-league" },
+          });
+          if (!res.ok) return null;
+          const raw = (await res.json()) as unknown;
+          if (!Array.isArray(raw)) return null;
+          return raw
+            .filter((r): r is number[] => Array.isArray(r) && r.length >= 6 && r.every((n) => typeof n === "number" && Number.isFinite(n)))
+            .map((r) => ({ t: r[0]!, low: r[1]!, high: r[2]!, open: r[3]!, close: r[4]!, volume: r[5]! }));
+        } catch {
+          return null;
         }
-        const raw = (await res.json()) as unknown;
-        if (!Array.isArray(raw)) {
-          return { ok: false, message: "Coinbase sent no usable candles — chart shows your stored price instead.", candles: [] };
-        }
-        const candles = raw
-          .filter((r): r is number[] => Array.isArray(r) && r.length >= 6 && r.every((n) => typeof n === "number" && Number.isFinite(n)))
-          .map((r) => ({ t: r[0]!, low: r[1]!, high: r[2]!, open: r[3]!, close: r[4]!, volume: r[5]! }))
-          .sort((a, b) => a.t - b.t)
-          .slice(
-            -(args.limit ??
-              (args.range === "24H" ? 24 : args.range === "7D" ? 28 : 30)),
-          );
-        if (candles.length === 0) {
-          return { ok: false, message: "Coinbase sent no usable candles — chart shows your stored price instead.", candles: [] };
-        }
-        return { ok: true, message: "Coinbase candles loaded.", candles };
-      } catch {
+      };
+      const first = await fetchPage(null);
+      if (!first || first.length === 0) {
         return {
           ok: false,
           message: "Couldn't reach Coinbase for candles — chart shows your stored price instead.",
           candles: [],
         };
       }
+      const byT = new Map<number, CandleRow>();
+      for (const c of first) byT.set(c.t, c);
+      // Page backwards until the requested depth is covered. The
+      // extra pages are 300-candle windows tiling backwards from
+      // just before the oldest candle held — the same windows a
+      // one-at-a-time walk would request — fetched four at a time
+      // so a 150-day Timeframe Check history (12 pages) lands in
+      // about three round trips instead of twelve. A failed page
+      // just leaves its window out; the real history already
+      // fetched is returned either way, and callers that need a
+      // specific anchor check their own coverage.
+      if (byT.size < want) {
+        const oldest = Math.min(...byT.keys());
+        const pagesNeeded = Math.ceil((want - byT.size) / 300);
+        const windows = Array.from({ length: pagesNeeded }, (_, i) => {
+          const endSec = oldest - 1 - i * 300 * granularity;
+          return { startSec: endSec - 300 * granularity, endSec };
+        });
+        for (let i = 0; i < windows.length; i += 4) {
+          if (byT.size >= want) break;
+          const batch = await Promise.all(
+            windows.slice(i, i + 4).map((w) => fetchPage(w)),
+          );
+          const before = byT.size;
+          for (const page of batch) {
+            if (!page) continue;
+            for (const c of page) byT.set(c.t, c);
+          }
+          if (byT.size === before) break;
+        }
+      }
+      const candles = [...byT.values()]
+        .sort((a, b) => a.t - b.t)
+        .slice(-want);
+      if (candles.length === 0) {
+        return { ok: false, message: "Coinbase sent no usable candles — chart shows your stored price instead.", candles: [] };
+      }
+      return { ok: true, message: "Coinbase candles loaded.", candles };
     },
   }),
 
@@ -2965,7 +8658,7 @@ export const Actions = {
   }),
 
   createDuel: defineAction({
-    description: "Create a duel against a bot rival, escrowing the wager from the wallet.",
+    description: "Create a 3-minute sprint duel against a bot rival (game 1 of a best-of-3 series), escrowing the wager from the wallet.",
     request: z.object({
       opponent: z.string().min(1).max(40),
       wager: z.number().int().positive(),
@@ -2978,40 +8671,26 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      // Anti-abuse (blueprint §7): max 5 duels created per hour, and a
-      // 24h rematch cooldown against the same opponent after a completed
-      // duel. Bot-rival names compare case-insensitively.
+      // Anti-abuse: max 5 duels/hour and max 3 games per opponent per
+      // 24h (series games count) — the old 24h rematch cooldown is
+      // gone, so a full best-of-3 against one rival fits in a day.
       const now = Date.now();
+      const opponent = canonicalRivalName(args.opponent);
+      if (!isLeagueRival(opponent)) {
+        return {
+          ok: false,
+          message: `${args.opponent.trim()} isn't a league rival — rooms are hosted by Nova, BearTrap, KasKing, SteadyEddie, PixelPete, and HodlQueen (all BOT). No coins moved.`,
+          duelId: null,
+        };
+      }
       const allDuels = await db.select().from(schema.duels);
-      const createdLastHour = allDuels.filter(
-        (d) => now - d.createdAt.getTime() < 3600_000,
-      ).length;
-      if (createdLastHour >= 5) {
-        return {
-          ok: false,
-          message:
-            "Rate limit: 5 duels per hour max (blueprint anti-abuse). Your existing duels are untouched — try again in a bit.",
-          duelId: null,
-        };
-      }
-      const oppKey = args.opponent.trim().toLowerCase();
-      const recentRematch = allDuels.find(
-        (d) =>
-          d.status === "completed" &&
-          d.completedAt != null &&
-          d.opponent.trim().toLowerCase() === oppKey &&
-          now - d.completedAt.getTime() < 24 * 3600_000,
-      );
-      if (recentRematch) {
-        return {
-          ok: false,
-          message: `Rematch cooldown: you finished a duel vs ${recentRematch.opponent} less than 24h ago (blueprint anti-abuse). Pick another rival, or wait out the cooldown.`,
-          duelId: null,
-        };
-      }
+      const refusal = duelCreationRefusal(allDuels, opponent, now);
+      if (refusal) return { ok: false, message: refusal, duelId: null };
       const rows = await db.select().from(schema.wallet);
       const w = rows[0];
       if (!w) return { ok: false, message: "Wallet not initialized.", duelId: null };
+      const check = standardCreationCheck(allDuels, opponent, args.wager, w.balance, await botStackOf(ctx, opponent));
+      if ("refusal" in check) return { ok: false, message: check.refusal, duelId: null };
       if (args.wager > w.balance) {
         return {
           ok: false,
@@ -3019,66 +8698,439 @@ export const Actions = {
           duelId: null,
         };
       }
+      const bounty = check.bounty;
+      // A bounty YOU carry escrows with the wager (refunded if you
+      // win or it voids, paid out if the bot beats you).
+      const escrowTotal = args.wager + (bounty?.holder === "you" ? bounty.coins : 0);
       await db
         .update(schema.wallet)
-        .set({ balance: w.balance - args.wager })
+        .set({ balance: w.balance - escrowTotal })
         .where(eq(schema.wallet.id, w.id));
       await db.insert(schema.walletTxns).values({
         type: "duel_entry",
-        amount: -args.wager,
-        label: `Duel entry vs ${args.opponent} (${args.durationLabel})`,
+        amount: -escrowTotal,
+        label: `Duel entry vs ${opponent} (3 min sprint · series game 1)${bounty?.holder === "you" ? ` · includes your ${bounty.coins}-coin streak bounty escrow` : ""}`,
       });
       const inserted = await db
         .insert(schema.duels)
         .values({
-          opponent: args.opponent.trim(),
+          opponent,
           wager: args.wager,
-          durationLabel: args.durationLabel,
+          // Every duel is a 3-minute sprint now, whatever label the
+          // client sent — the format is server-enforced.
+          durationLabel: "3 min sprint",
           status: "open",
+          phase: "open",
+          gameNumber: 1,
+          buyingPower: DUEL_BUYING_POWER,
+          yourCash: DUEL_BUYING_POWER,
+          oppCash: DUEL_BUYING_POWER,
+          kind: "standard",
+          bountyCoins: bounty?.coins ?? 0,
+          bountyHolder: bounty?.holder ?? null,
+          acceptDeadlineAt: new Date(now + 30_000),
         })
         .returning({ id: schema.duels.id });
+      const duelId = inserted[0]?.id ?? null;
+      if (duelId != null) {
+        await db
+          .update(schema.duels)
+          .set({ seriesId: `series-${duelId}` })
+          .where(eq(schema.duels.id, duelId));
+      }
       ctx.invalidateQueries();
       return {
         ok: true,
-        message: "Duel created — wager escrowed.",
-        duelId: inserted[0]?.id ?? null,
+        message: `Duel created — wager escrowed. Game 1 of a best-of-3 series.${bounty ? bounty.holder === "opponent" ? ` ${opponent} carries a ${bounty.coins}-coin bounty (${bounty.streak}-win streak) — beat them and it pays on top of the pot.` : ` You carry a ${bounty.coins}-coin bounty (${bounty.streak}-win streak) — escrowed with your wager, back if you win.` : ""}`,
+        duelId,
       };
     },
   }),
 
   startDuel: defineAction({
-    description: "Accept a duel: the bot rival's matched escrow is recorded and the battle goes live.",
+    description: "Accept a duel: the bot rival matches escrow instantly and the 10-second secret pick begins.",
     request: z.object({ id: z.number().int().positive() }),
     response: okResponse,
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.duels)
-        .where(eq(schema.duels.id, args.id));
-      const d = rows[0];
+      const d = await loadDuel(ctx, args.id);
       if (!d) return { ok: false, message: "Duel not found." };
       if (d.status !== "open") {
         return { ok: false, message: `Duel is already ${d.status}.` };
       }
-      // The accept step in this single-user edition: the named bot
-      // rival accepts and matches your escrow (recorded on the duel +
-      // in the ledger). There is no human invite link here.
-      await recordBotEscrow(ctx, d);
+      const begun = await beginSealedOpening(ctx, d);
+      if (!begun) {
+        const stack = await botStackOf(ctx, d.opponent);
+        return {
+          ok: false,
+          message: `${d.opponent} (BOT) has ${(stack ?? 0).toLocaleString()} coins in its stack — it cannot cover the ${d.wager}-coin stake, so the room can't start. Cancel it for a full refund, or stake less.`,
+        };
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: d.kind === "title"
+          ? `Title fight vs ${d.opponent} (BOT) — free best-of-3 for the Champion Belt, no wager. Secret pick: how much rides on BTC?`
+          : d.kind === "comeback"
+            ? `Comeback room vs ${d.opponent} (bot rival) — free entry, win pays ${COMEBACK_WIN_COINS} coins, no MMR at stake. Secret pick: how much rides on BTC?`
+            : d.kind === "gauntlet"
+              ? `Weekend Gauntlet round vs ${d.opponent} (BOT) — ${d.wager} coins each, pot ${d.wager * 2}. Secret pick: how much rides on BTC?`
+              : `${d.opponent} (bot rival) accepted and matched escrow from its own stack — ${d.wager} + ${d.wager} coins, pot ${d.wager * 2}${d.bountyCoins > 0 ? `, plus a ${d.bountyCoins}-coin bounty on ${d.bountyHolder === "you" ? "you" : d.opponent}` : ""}. Secret pick: how much rides on BTC?`,
+      };
+    },
+  }),
+
+
+  // Comeback room: under 200 free coins, a free duel vs a bot.
+  // Win pays 25 coins, max 4 paid wins per Detroit day, counts for
+  // XP/quests, never moves MMR. Server-enforced on every leg.
+  createComebackDuel: defineAction({
+    description: "Open a free Comeback room duel vs a bot rival (wallet under 200 coins): win pays 25 coins, max 4 paid wins per Detroit day, counts for XP and quests, never for MMR. Starts the secret pick immediately.",
+    request: z.object({ opponent: z.string().min(1).max(40) }),
+    response: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      duelId: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const opponent = canonicalRivalName(args.opponent);
+      if (!isLeagueRival(opponent)) {
+        return { ok: false, message: `${args.opponent.trim()} isn't a league rival — pick Nova, BearTrap, KasKing, SteadyEddie, PixelPete, or HodlQueen (all BOT). No coins moved.`, duelId: null };
+      }
+      const now = Date.now();
+      const allDuels = await db.select().from(schema.duels);
+      const refusal = duelCreationRefusal(allDuels, opponent, now, { skipOpponentCap: true });
+      if (refusal) return { ok: false, message: refusal, duelId: null };
+      const rows = await db.select().from(schema.wallet);
+      const w = rows[0];
+      if (!w) return { ok: false, message: "Wallet not initialized.", duelId: null };
+      if (w.balance >= COMEBACK_WALLET_UNDER) {
+        return {
+          ok: false,
+          message: `The Comeback room is for wallets under ${COMEBACK_WALLET_UNDER} coins — you have ${w.balance.toLocaleString()} free, so the standard rooms are yours. No coins moved.`,
+          duelId: null,
+        };
+      }
+      const dayKey = detroitDayKey(new Date());
+      const paidWins = comebackPaidWinsToday(allDuels, dayKey);
+      if (paidWins >= COMEBACK_MAX_PAID_WINS_PER_DAY) {
+        return {
+          ok: false,
+          message: `Comeback room done for today — ${COMEBACK_MAX_PAID_WINS_PER_DAY} paid wins banked. It reopens tomorrow. No coins moved.`,
+          duelId: null,
+        };
+      }
+      const bank = botBank(allDuels, opponent, dayKey);
+      if (bank.resting || bank.remaining < COMEBACK_WIN_COINS) {
+        return {
+          ok: false,
+          message: `${opponent}'s bank is ${bank.resting ? "broken — it rests until tomorrow" : `down to ${bank.remaining} coins today`}. Pick another rival for the Comeback room. No coins moved.`,
+          duelId: null,
+        };
+      }
+      const inserted = await db
+        .insert(schema.duels)
+        .values({
+          opponent,
+          wager: 0,
+          durationLabel: "3 min sprint",
+          status: "open",
+          phase: "open",
+          gameNumber: 1,
+          buyingPower: DUEL_BUYING_POWER,
+          yourCash: DUEL_BUYING_POWER,
+          oppCash: DUEL_BUYING_POWER,
+          kind: "comeback",
+          acceptDeadlineAt: new Date(now + 30_000),
+        })
+        .returning({ id: schema.duels.id });
+      const duelId = inserted[0]?.id ?? null;
+      if (duelId == null) return { ok: false, message: "The Comeback room didn't open — try again.", duelId: null };
+      await db.update(schema.duels).set({ seriesId: `series-${duelId}` }).where(eq(schema.duels.id, duelId));
+      const fresh = await loadDuel(ctx, duelId);
+      if (fresh) await beginSealedOpening(ctx, fresh);
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Comeback room vs ${opponent} (bot rival) — free entry, win pays ${COMEBACK_WIN_COINS} coins (${paidWins} of ${COMEBACK_MAX_PAID_WINS_PER_DAY} paid wins banked today), counts for XP and quests, no MMR at stake. Secret pick is live.`,
+        duelId,
+      };
+    },
+  }),
+
+  submitSealedPick: defineAction({
+    description: "Secretly pick your sealed-opening bet (Out / ¼ in / ½ in / All in) before the 10-second clock runs out; no pick means Out. Change it until zero.",
+    request: z.object({
+      duelId: z.number().int().positive(),
+      pct: z.union([z.literal(0), z.literal(25), z.literal(50), z.literal(100)]),
+    }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const d = await loadDuel(ctx, args.duelId);
+      if (!d) return { ok: false, message: "Duel not found." };
+      if (d.phase !== "sealed" || d.status !== "active") {
+        return { ok: false, message: "The secret pick is over — cards are flipping." };
+      }
+      if (d.sealedEndsAt && Date.now() >= d.sealedEndsAt.getTime()) {
+        return { ok: false, message: "The sealed clock hit zero — picks are locked." };
+      }
       await db
         .update(schema.duels)
-        .set({ status: "active" })
+        .set({ yourPickPct: args.pct })
         .where(eq(schema.duels.id, d.id));
       ctx.invalidateQueries();
       return {
         ok: true,
-        message: `${d.opponent} (bot rival) accepted and matched your escrow — ${d.wager} + ${d.wager} coins. Pot is ${d.wager * 2}. Battle is live.`,
+        message: `Secret pick: ${betName(args.pct)}. Your rival can't see it — both cards flip at zero and fill at the same price.`,
+      };
+    },
+  }),
+
+  duelTrade: defineAction({
+    description: "Change your bet inside a live sprint duel: Out / ¼ in / ½ in / All in (0/25/50/100% of buying power) at the live Coinbase price. Never touches your wallet or Trade-tab position.",
+    request: z.object({
+      duelId: z.number().int().positive(),
+      targetPct: z.union([z.literal(0), z.literal(25), z.literal(50), z.literal(100)]),
+    }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let d = await loadDuel(ctx, args.duelId);
+      if (!d) return { ok: false, message: "Duel not found." };
+      if (d.phase === "sealed") {
+        // Advance the flip first: a tap right at zero must not be
+        // refused just because no poll has revealed the picks yet.
+        d = (await tickDuel(ctx, d)).duel;
+      }
+      if (d.phase === "sealed") {
+        return { ok: false, message: "Still in the secret pick — betting starts when the cards flip." };
+      }
+      if (d.phase !== "live" || d.status !== "active") {
+        return { ok: false, message: "This duel isn't live — no trade was made." };
+      }
+      if (d.sprintStartedAt && Date.now() < d.sprintStartedAt.getTime()) {
+        return { ok: false, message: "The picks just flipped — the duel starts in a moment." };
+      }
+      if (d.sprintEndsAt && Date.now() >= d.sprintEndsAt.getTime()) {
+        return { ok: false, message: "The sprint clock ran out — trading is closed and the duel is settling." };
+      }
+      // Final bell order lock (2:50): server-enforced, so no client
+      // can sneak a trade into the settlement window.
+      const ordersLocked = (row: DuelRow) =>
+        row.sprintStartedAt != null &&
+        Date.now() >= row.sprintStartedAt.getTime() + ORDER_LOCK_SEC * 1000;
+      if (ordersLocked(d)) {
+        return { ok: false, message: "Orders locked at 2:50 — no new trades in the final 10 seconds. Settlement uses the average price over that window." };
+      }
+      // 60 trades/hour across the Trade tab and duels combined.
+      const [recentTrades, recentDuelTrades] = await Promise.all([
+        db.select().from(schema.trades),
+        db.select().from(schema.duelTrades),
+      ]);
+      const tradesLastHour =
+        recentTrades.filter((t) => Date.now() - t.createdAt.getTime() < 3600_000).length +
+        recentDuelTrades.filter(
+          (t) => t.side === "you" && Date.now() - t.createdAt.getTime() < 3600_000,
+        ).length;
+      if (tradesLastHour >= MAX_TRADES_PER_HOUR) {
+        return {
+          ok: false,
+          message: "Rate limit: 60 trades per hour max (blueprint anti-abuse). Nothing was recorded.",
+        };
+      }
+      const ticked = await tickDuel(ctx, d);
+      d = ticked.duel;
+      const price = ticked.price;
+      if (price == null) {
+        return { ok: false, message: "Couldn't reach Coinbase for the live BTC price — no duel trade was made. Try again in a moment." };
+      }
+      if (d.phase !== "live") {
+        return { ok: false, message: "The duel just changed phase — no trade was made." };
+      }
+      if (ordersLocked(d)) {
+        return { ok: false, message: "Orders locked at 2:50 — no new trades in the final 10 seconds. Settlement uses the average price over that window." };
+      }
+      const before = (d.yourBtc * price) / (d.buyingPower || DUEL_BUYING_POWER) * 100;
+      const coins = await applyExposureTrade(ctx, d, "you", args.targetPct, price, "buy");
+      if (coins <= 0.01) {
+        return { ok: false, message: `You're already ${betName(args.targetPct)} — nothing to trade.` };
+      }
+      await persistDuelPortfolio(ctx, d);
+      await recordDuelTick(ctx, d, price, true);
+      ctx.invalidateQueries();
+      const bought = args.targetPct > before;
+      return {
+        ok: true,
+        message: `${bought ? "Bought" : "Sold"} ${betDeltaName(args.targetPct - before)}, now ${betName(args.targetPct)} @ BTC $${price.toLocaleString("en-US", { maximumFractionDigits: 2 })}.`,
+      };
+    },
+  }),
+
+  getDuelSprint: defineAction({
+    description: "Live sprint state for one duel: advances the sealed reveal and bot moves at the real Coinbase price, and returns points (the number that settles), badge-score build-up, ticks, your duel trades, rival-move blips (buy/sell revealed 20s after each move), lap dots, the 2:30 holdings snapshot, and the 2:50 order-lock state.",
+    request: z.object({ duelId: z.number().int().positive() }),
+    response: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      price: z.number().nullable(),
+      server_now: z.string(),
+      phase: z.string(),
+      status: z.string(),
+      sealed_ends_at: z.string().nullable(),
+      sprint_started_at: z.string().nullable(),
+      sprint_ends_at: z.string().nullable(),
+      your_pick_pct: z.number().nullable(),
+      opp_pick_pct: z.number().nullable(),
+      opening_price: z.number().nullable(),
+      buying_power: z.number(),
+      // Final bell + middle (Stage 2).
+      orders_locked: z.boolean(),
+      laps: z.object({
+        winners: z.array(z.string().nullable()),
+        your_laps: z.number(),
+        opp_laps: z.number(),
+      }),
+      snapshot: z.object({
+        your_exposure_pct: z.number(),
+        opp_exposure_pct: z.number(),
+        price: z.number(),
+      }).nullable(),
+      settlement_price: z.number().nullable(),
+      settlement_tick_count: z.number().nullable(),
+      you: z.object({
+        equity: z.number(), points: z.number(), return_pct: z.number(),
+        exposure_pct: z.number(), taps: z.number(), tapped: z.boolean(), base_total: z.number(),
+        parts: z.array(z.object({ key: z.string(), label: z.string(), raw: z.number(), weight: z.number(), contribution: z.number() })),
+      }).nullable(),
+      opp: z.object({
+        equity: z.number(), points: z.number(), return_pct: z.number(),
+        exposure_pct: z.number().nullable(), taps: z.number(), tapped: z.boolean(), base_total: z.number(),
+        parts: z.array(z.object({ key: z.string(), label: z.string(), raw: z.number(), weight: z.number(), contribution: z.number() })),
+      }).nullable(),
+      ticks: z.array(z.object({ t: z.string(), price: z.number(), your_equity: z.number(), opp_equity: z.number() })),
+      your_trades: z.array(z.object({ id: z.number(), kind: z.string(), coins: z.number(), qty: z.number(), price: z.number(), created_at: z.string() })),
+      opp_trades: z.array(z.object({ id: z.number(), kind: z.string(), coins: z.number(), qty: z.number(), price: z.number(), created_at: z.string() })),
+      // Rival in-sprint moves for the chart blips. kind/coins stay
+      // null until 20s after the move (anti-copy delay) or the finish.
+      opp_moves: z.array(z.object({
+        id: z.number(),
+        kind: z.string().nullable(),
+        coins: z.number().nullable(),
+        price: z.number(),
+        created_at: z.string(),
+        reveal_at: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const empty = {
+        price: null, server_now: new Date().toISOString(), phase: "legacy",
+        status: "void", sealed_ends_at: null, sprint_started_at: null, sprint_ends_at: null,
+        your_pick_pct: null, opp_pick_pct: null, opening_price: null,
+        buying_power: DUEL_BUYING_POWER, orders_locked: false,
+        laps: { winners: [], your_laps: 0, opp_laps: 0 },
+        snapshot: null, settlement_price: null, settlement_tick_count: null,
+        you: null, opp: null,
+        ticks: [], your_trades: [], opp_trades: [], opp_moves: [],
+      };
+      const loaded = await loadDuel(ctx, args.duelId);
+      if (!loaded) return { ok: false, message: "Duel not found.", ...empty };
+      const ticked = await tickDuel(ctx, loaded);
+      const d = ticked.duel;
+      if (ticked.changed) ctx.invalidateQueries();
+      const { trades, ticks } = await loadDuelTradesTicks(ctx, d.id);
+      // A finished duel scores at its settlement price (the final-10s
+      // average), not wherever BTC wandered after the bell.
+      const lastTickPrice = ticks.length > 0 ? (ticks[ticks.length - 1]?.price ?? null) : null;
+      const price = ticked.price ?? d.settlementPrice ?? lastTickPrice ?? d.openingPrice ?? null;
+      const scores = price != null && d.phase !== "sealed" && d.phase !== "open"
+        ? sprintScores(d, trades, ticks, price)
+        : null;
+      const done = d.status === "completed" || d.status === "void";
+      const mapTrade = (t: DuelTradeRow) => ({
+        id: t.id, kind: t.kind, coins: t.coins, qty: t.qty, price: t.price,
+        created_at: t.createdAt.toISOString(),
+      });
+      const nowMs = Date.now();
+      const laps = d.sprintStartedAt
+        ? computeLaps(tickPoints(ticks), d.sprintStartedAt.getTime(), done ? d.sprintStartedAt.getTime() + SPRINT_SECONDS * 1000 : nowMs)
+        : { winners: [], yourLaps: 0, oppLaps: 0 };
+      const snap = duelSnapshot(d, trades, ticks, nowMs);
+      return {
+        ok: true,
+        message: price != null ? "Live BTC/USD spot from Coinbase." : "Coinbase unreachable — sprint waits on the last real price.",
+        price,
+        server_now: new Date().toISOString(),
+        phase: d.phase,
+        status: d.status,
+        sealed_ends_at: d.sealedEndsAt ? d.sealedEndsAt.toISOString() : null,
+        sprint_started_at: d.sprintStartedAt ? d.sprintStartedAt.toISOString() : null,
+        sprint_ends_at: d.sprintEndsAt ? d.sprintEndsAt.toISOString() : null,
+        your_pick_pct: d.yourPickPct ?? null,
+        opp_pick_pct: d.pickRevealedAt ? (d.oppPickPct ?? null) : null,
+        opening_price: d.openingPrice ?? null,
+        buying_power: d.buyingPower || DUEL_BUYING_POWER,
+        orders_locked:
+          d.phase === "live" &&
+          d.sprintStartedAt != null &&
+          nowMs >= d.sprintStartedAt.getTime() + ORDER_LOCK_SEC * 1000,
+        laps: {
+          winners: laps.winners,
+          your_laps: laps.yourLaps,
+          opp_laps: laps.oppLaps,
+        },
+        snapshot: snap
+          ? {
+              your_exposure_pct: snap.yourExposurePct,
+              opp_exposure_pct: snap.oppExposurePct,
+              price: snap.price,
+            }
+          : null,
+        settlement_price: d.settlementPrice ?? null,
+        settlement_tick_count: d.settlementTickCount ?? null,
+        you: scores ? {
+          equity: scores.you.equity, points: scores.you.points,
+          return_pct: scores.you.returnPct, exposure_pct: scores.you.exposurePct,
+          taps: scores.you.taps, tapped: scores.you.tapped, base_total: scores.you.baseTotal,
+          parts: scores.you.parts,
+        } : null,
+        opp: scores ? {
+          equity: scores.opp.equity, points: scores.opp.points,
+          return_pct: scores.opp.returnPct,
+          // Live rival exposure stays hidden (anti-copy); it is
+          // revealed with their trades at the finish.
+          exposure_pct: done ? scores.opp.exposurePct : null,
+          taps: scores.opp.taps, tapped: scores.opp.tapped, base_total: scores.opp.baseTotal,
+          parts: scores.opp.parts,
+        } : null,
+        ticks: ticks.map((t) => ({
+          t: t.createdAt.toISOString(), price: t.price,
+          your_equity: t.yourEquity, opp_equity: t.oppEquity,
+        })),
+        your_trades: trades.filter((t) => t.side === "you").map(mapTrade),
+        opp_trades: done ? trades.filter((t) => t.side === "opponent").map(mapTrade) : [],
+        // The blip lands the moment the rival trades; what it was
+        // (buy/sell, size) stays server-side until the 20s reveal.
+        opp_moves: trades
+          .filter((t) => t.side === "opponent" && t.kind !== "sealed_open")
+          .map((t) => {
+            const revealMs = t.createdAt.getTime() + RIVAL_REVEAL_DELAY_SEC * 1000;
+            const revealed = done || nowMs >= revealMs;
+            return {
+              id: t.id,
+              kind: revealed ? t.kind : null,
+              coins: revealed ? t.coins : null,
+              price: t.price,
+              created_at: t.createdAt.toISOString(),
+              reveal_at: new Date(revealMs).toISOString(),
+            };
+          }),
       };
     },
   }),
 
   completeDuel: defineAction({
-    description: "Finish a duel with manually entered final scores and pay the pot to the winner.",
+    description: "Manual duel completion is retired: sprint duels settle only on points at the bell, so no result can be entered by hand.",
     request: z.object({
       id: z.number().int().positive(),
       winner: z.enum(["you", "opponent"]),
@@ -3086,72 +9138,23 @@ export const Actions = {
       oppScore: z.number().min(0).max(100),
     }),
     response: okResponse,
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.duels)
-        .where(eq(schema.duels.id, args.id));
-      const d = rows[0];
-      if (!d) return { ok: false, message: "Duel not found." };
-      if (d.status !== "open" && d.status !== "active") {
-        return { ok: false, message: `Duel is already ${d.status}.` };
-      }
-      const walletRows = await db.select().from(schema.wallet);
-      const w = walletRows[0];
-      if (!w) return { ok: false, message: "Wallet not initialized." };
-      // A duel can only pay a 2× pot if both escrows are on record —
-      // if it is being finished straight from "open", the bot rival's
-      // accept + matched escrow is recorded first.
-      await recordBotEscrow(ctx, d);
-
-      let balance = w.balance;
-      let mmr = w.mmr;
-      if (args.winner === "you") {
-        const pot = d.wager * 2;
-        balance += pot;
-        mmr += 25;
-        await db.insert(schema.walletTxns).values({
-          type: "duel_win",
-          amount: pot,
-          label: `Duel win vs ${d.opponent} — pot payout`,
-        });
-      } else {
-        mmr = Math.max(0, mmr - 15);
-      }
-      await db
-        .update(schema.wallet)
-        .set({ balance, mmr })
-        .where(eq(schema.wallet.id, w.id));
-      await db
-        .update(schema.duels)
-        .set({
-          status: "completed",
-          winner: args.winner,
-          yourScore: args.yourScore,
-          oppScore: args.oppScore,
-          completedAt: new Date(),
-        })
-        .where(eq(schema.duels.id, d.id));
-      ctx.invalidateQueries();
+    async handler() {
       return {
-        ok: true,
-        message:
-          args.winner === "you"
-            ? `You won the pot of ${d.wager * 2} coins. MMR +25.`
-            : "Duel lost. MMR −15.",
+        ok: false,
+        message: "Duels settle on points at the bell — manual scores can't be entered. Nothing was changed.",
       };
     },
   }),
 
-  // Auto-score & finish a duel from the player's real record in this
-  // dashboard (blueprint §6 formula). Your side is computed from your
-  // actual positions + trades. The rival side is a bot performance card
-  // derived deterministically from the duel id + rival name — it is game
-  // mechanics for a bot opponent, clearly labelled as such in the UI,
-  // not a real person's trading record.
+  // Settle a sprint duel at the bell (or a legacy duel). POINTS pick
+  // the winner — the big shown number. Forfeit only a side that
+  // never tapped; void + refund only if neither tapped, a dead
+  // points tie laps can't break, or the price feed stalled in the
+  // final 10 seconds. The 5-part score is stored for result badges
+  // only. Sprint settlement price = average of the real ticks
+  // sampled over the final 10 seconds (anti-sniping).
   autoCompleteDuel: defineAction({
-    description: "Auto-score a duel from the player's real BTC record with the blueprint formula and settle the pot (voids under 3 trades).",
+    description: "Settle a duel on points: both duel portfolios valued at the average Coinbase price over the final 10 seconds; most points takes the pot (laps break a points tie). Forfeit only if a side never tapped; void if neither tapped or the feed stalled in that window.",
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({
       ok: z.boolean(),
@@ -3162,166 +9165,539 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.duels)
-        .where(eq(schema.duels.id, args.id));
-      const d = rows[0];
-      if (!d)
+      const loaded = await loadDuel(ctx, args.id);
+      if (!loaded)
         return { ok: false, message: "Duel not found.", yourScore: null, oppScore: null, winner: null };
-      if (d.status !== "open" && d.status !== "active") {
-        return { ok: false, message: `Duel is already ${d.status}.`, yourScore: null, oppScore: null, winner: null };
+      if (loaded.status !== "open" && loaded.status !== "active") {
+        return { ok: false, message: `Duel is already ${loaded.status}.`, yourScore: null, oppScore: null, winner: null };
       }
 
-      const clampN = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
-      const scoreOf = (input: { returnsPct: number; sharpe: number; winRate: number; trades: number; winner: boolean }) => {
-        const r = clampN(input.returnsPct, -50, 50) + 50;
-        let k = clampN(((input.sharpe + 1) / 4) * 100, 0, 100);
-        if (input.trades < 3) k *= 0.5;
-        const c = clampN(input.winRate, 0, 100);
-        const a = Math.min(input.trades / 10, 1) * 100;
-        const b = input.winner ? 10 : 0;
-        return r * 0.4 + k * 0.25 + c * 0.15 + a * 0.1 + b * 0.1;
+      const settleMoney = async (
+        d: DuelRow,
+        decision: ReturnType<typeof settleDecision>,
+        yourScore: number,
+        oppScore: number,
+        detail: string,
+        opts?: {
+          voidReason?: string;
+          voidLabel?: string;
+          voidMessage?: string;
+          settlementPrice?: number | null;
+          settlementTickCount?: number | null;
+          trailingAtSnapshot?: boolean;
+          yourPoints?: number | null;
+          oppPoints?: number | null;
+        },
+      ) => {
+        const walletRows = await db.select().from(schema.wallet);
+        const w = walletRows[0];
+        if (!w) return { ok: false, message: "Wallet not initialized.", yourScore: null, oppScore: null, winner: null };
+        const escrowOk = await recordBotEscrow(ctx, d);
+        if (!escrowOk && decision.kind !== "void") {
+          // The bot's finite stack cannot cover its escrow (drained
+          // since the room opened) — void + refund both sides rather
+          // than invent the pot.
+          decision = { kind: "void", reason: "neither_tapped" };
+          opts = {
+            ...opts,
+            voidReason: "void_bot_stack_short",
+            voidLabel: `Duel voided vs ${d.opponent} — its stack couldn't cover the escrow, wager refunded`,
+            voidMessage: `Duel void: ${d.opponent} (BOT) couldn't cover the ${d.wager}-coin escrow from its stack, so your wager is refunded in full. ${detail}`,
+          };
+        }
+        const comeback = d.kind === "comeback";
+        const titleGame = d.kind === "title";
+        const bountyEscrow = d.bountyHolder === "you" ? d.bountyCoins : 0;
+        // Prior record (this duel excluded) for Nemesis / Revenge /
+        // bank-broken — read before this result lands on it.
+        const allBefore = (await db.select().from(schema.duels)).filter((x) => x.id !== d.id);
+        const priorVs = vsOpponent(allBefore, d.opponent);
+        const priorWins = priorVs.filter((x) => x.winner === "you").length;
+        const priorLosses = priorVs.length - priorWins;
+        const wasNemesis = rivalryStatus(priorWins, priorLosses) === "nemesis";
+        const priorDone = completedDuels(allBefore);
+        const lastPrior = priorDone[priorDone.length - 1];
+        const revenge =
+          lastPrior != null &&
+          lastPrior.winner === "opponent" &&
+          lastPrior.opponent.trim().toLowerCase() === d.opponent.trim().toLowerCase();
+        const dayKey = detroitDayKey(new Date());
+        const bankBefore = botBank(allBefore, d.opponent, dayKey);
+        let balance = w.balance;
+        let mmr = w.mmr;
+        let message: string;
+        let winner: string | null = null;
+        let status: "completed" | "void" = "completed";
+        let reason: string;
+        let xpBonus = 0;
+        const titles: string[] = [];
+        let bankBroken = 0;
+        // Coins credited to the wallet by this settlement — stamped
+        // on the row so result copy states what was actually won
+        // (comeback 25 or 0 at the cap; standard pot + bounty paid
+        // back/collected; void refund; loss 0).
+        let payoutCoins = 0;
+        if (decision.kind === "void") {
+          status = "void";
+          reason = opts?.voidReason ?? (decision.reason === "dead_tie" ? "void_dead_tie" : "void_neither_tapped");
+          const refund = d.wager + bountyEscrow;
+          balance += refund;
+          payoutCoins = refund;
+          if (refund > 0) {
+            await db.insert(schema.walletTxns).values({
+              type: "duel_refund",
+              amount: refund,
+              label: opts?.voidLabel ?? `Duel voided vs ${d.opponent} — ${decision.reason === "dead_tie" ? "dead tie on points" : "neither side ever tapped"}, wager${bountyEscrow > 0 ? " and bounty escrow" : ""} refunded`,
+            });
+          }
+          await releaseBotEscrow(ctx, d);
+          message = opts?.voidMessage ?? (refund <= 0
+            ? decision.reason === "dead_tie"
+              ? `Dead tie on points — free entry, nothing to refund, and the game replays. ${detail}`
+              : `Duel void: neither side ever tapped. Free entry, nothing to refund. ${detail}`
+            : decision.reason === "dead_tie"
+              ? `Dead tie on points — your ${refund}-coin escrow is refunded and the game replays. ${detail}`
+              : `Duel void: neither side ever tapped, so your ${refund}-coin escrow is refunded. ${detail}`);
+        } else {
+          winner = decision.winner;
+          reason = decision.kind === "forfeit"
+            ? winner === "you" ? "forfeit_opponent" : "forfeit_you"
+            : "points";
+          if (comeback) {
+            // Free room: win pays 25 (cap enforced at creation and
+            // re-checked here), MMR never moves either way.
+            if (winner === "you") {
+              const paidWins = comebackPaidWinsToday(allBefore, dayKey);
+              const pay = paidWins < COMEBACK_MAX_PAID_WINS_PER_DAY ? COMEBACK_WIN_COINS : 0;
+              balance += pay;
+              payoutCoins = pay;
+              if (pay > 0) {
+                await db.insert(schema.walletTxns).values({
+                  type: "comeback_win",
+                  amount: pay,
+                  label: `Comeback room win vs ${d.opponent} — ${pay} coins (paid win ${paidWins + 1} of ${COMEBACK_MAX_PAID_WINS_PER_DAY} today)`,
+                });
+              }
+              message = `Comeback win vs ${d.opponent} — ${pay > 0 ? `+${pay} coins` : "today's paid-win cap was already banked, so no coins"}. No MMR change; XP and quests count. ${detail}`;
+            } else {
+              message = decision.kind === "forfeit"
+                ? `Forfeit: you never tapped, so ${d.opponent} (bot rival) takes the Comeback room. Free entry, nothing lost, no MMR change. ${detail}`
+                : `${d.opponent} (bot rival) finished with more points and took the Comeback room. Free entry, nothing lost, no MMR change. ${detail}`;
+            }
+          } else if (winner === "you") {
+            const pot = d.wager * 2;
+            balance += pot;
+            payoutCoins = pot;
+            mmr += 25;
+            if (pot > 0) {
+              await db.insert(schema.walletTxns).values({
+                type: "duel_win",
+                amount: pot,
+                label: decision.kind === "forfeit"
+                  ? `Duel win vs ${d.opponent} — forfeit, pot payout`
+                  : `Duel win vs ${d.opponent} — sprint pot payout`,
+              });
+            }
+            message = titleGame
+              ? `Title game won vs ${d.opponent} (BOT) — free fight, no coins at stake. MMR +25. ${detail}`
+              : decision.kind === "forfeit"
+                ? `${d.opponent} (bot rival) never tapped and forfeits — you take the ${pot}-coin pot. MMR +25. ${detail}`
+                : `Most points wins — you took the ${pot}-coin pot. MMR +25. ${detail}`;
+            if (d.bountyHolder === "opponent" && d.bountyCoins > 0) {
+              balance += d.bountyCoins;
+              payoutCoins += d.bountyCoins;
+              await db.insert(schema.walletTxns).values({
+                type: "bounty_win",
+                amount: d.bountyCoins,
+                label: `Bounty collected — beat ${d.opponent} on their win streak (+${d.bountyCoins} coins, separate from the pot)`,
+              });
+              message += ` Bounty collected: +${d.bountyCoins} coins.`;
+            }
+            if (bountyEscrow > 0) {
+              balance += bountyEscrow;
+              payoutCoins += bountyEscrow;
+              await db.insert(schema.walletTxns).values({
+                type: "bounty_refund",
+                amount: bountyEscrow,
+                label: `Your streak bounty escrow returned — you defended it vs ${d.opponent} (+${bountyEscrow} coins)`,
+              });
+              message += ` Your ${bountyEscrow}-coin bounty escrow is back.`;
+            }
+          } else {
+            mmr = Math.max(0, mmr - 15);
+            message = titleGame
+              ? `Title game lost vs ${d.opponent} (BOT) — free fight, no coins lost. MMR −15. ${detail}`
+              : decision.kind === "forfeit"
+                ? `Forfeit: you never tapped — no pick above Out, no bet change — so ${d.opponent} takes the pot. MMR −15. ${detail}`
+                : `${d.opponent} (bot rival) finished with more points and took the pot. MMR −15. ${detail}`;
+            if (bountyEscrow > 0) {
+              // Already escrowed at creation — ledger note only, no
+              // second debit.
+              await db.insert(schema.walletTxns).values({
+                type: "bounty_lost",
+                amount: 0,
+                label: `Bounty paid out — ${d.opponent} beat you on your win streak and collects your ${bountyEscrow}-coin bounty escrow`,
+              });
+              message += ` ${d.opponent} also collects your ${bountyEscrow}-coin bounty.`;
+            }
+          }
+          if (winner === "you") {
+            if (wasNemesis) {
+              xpBonus = NEMESIS_XP_BONUS;
+              message += ` Nemesis beaten — double XP (+${25 + NEMESIS_XP_BONUS} total for the win).`;
+            }
+            if (revenge) titles.push("revenge");
+            if (opts?.trailingAtSnapshot) titles.push("comeback");
+            // Bank broken: this win pushed today's net loss to the
+            // 500 cap (creation guarantees it cannot pass it).
+            const thisLoss = comeback
+              ? COMEBACK_WIN_COINS
+              : d.wager + (d.bountyHolder === "opponent" ? d.bountyCoins : 0);
+            if (!bankBefore.resting && bankBefore.netLost + thisLoss >= BOT_DAILY_BANK) {
+              bankBroken = 1;
+              titles.push("bank_breaker");
+              message += ` BANK BROKEN — ${d.opponent} has lost its 500 coins for today and rests until tomorrow.`;
+            }
+            if (titles.length > 0) {
+              const names: Record<string, string> = {
+                revenge: "Revenge",
+                comeback: "Comeback",
+                bank_breaker: "Bank Breaker",
+              };
+              message += ` Title earned: ${titles.map((t) => names[t] ?? t).join(", ")}.`;
+            }
+          }
+        }
+        await db.update(schema.wallet).set({ balance, mmr }).where(eq(schema.wallet.id, w.id));
+        await db.update(schema.duels).set({
+          status,
+          winner,
+          yourScore,
+          oppScore,
+          yourPoints: opts?.yourPoints ?? d.yourPoints ?? null,
+          oppPoints: opts?.oppPoints ?? d.oppPoints ?? null,
+          phase: "done",
+          resultReason: reason,
+          settlementPrice: opts?.settlementPrice ?? d.settlementPrice ?? null,
+          settlementTickCount: opts?.settlementTickCount ?? d.settlementTickCount ?? null,
+          xpBonus,
+          earnedTitles: titles.join(","),
+          bankBroken,
+          payoutCoins,
+          completedAt: new Date(),
+        }).where(eq(schema.duels.id, d.id));
+        // Phase 1 bot-stack settlement, exactly once under the
+        // bot_stack_settled claim: a bot win credits its escrow back
+        // plus your wager (and your bounty escrow, if it collected
+        // it); your win leaves the escrow+bounty with you — the stack
+        // was already debited at accept, so only the audit row lands.
+        // Comeback +25 is house money and never touches the stack.
+        if (status === "completed" && d.botEscrowDebited === 1 && d.botStackSettled !== 1) {
+          if (winner === "opponent") {
+            const credit = d.opponentEscrow + d.wager + bountyEscrow;
+            const after = await moveBotStack(
+              ctx,
+              d.opponent,
+              credit,
+              "duel_win",
+              d.id,
+              `${canonicalRivalName(d.opponent)} (BOT) wins the pot — ${credit} coins back into its stack (its ${d.opponentEscrow} escrow + your ${d.wager} wager${bountyEscrow > 0 ? ` + your ${bountyEscrow} bounty` : ""})`,
+            );
+            if (after != null) message += ` ${canonicalRivalName(d.opponent)} stack: ${after.toLocaleString()}.`;
+          } else {
+            const after = await moveBotStack(
+              ctx,
+              d.opponent,
+              0,
+              "duel_loss",
+              d.id,
+              `${canonicalRivalName(d.opponent)} (BOT) loses its ${d.opponentEscrow}-coin escrow${(d.botBountyEscrow ?? 0) > 0 ? ` and ${d.botBountyEscrow}-coin bounty` : ""} to you — stack stays debited`,
+            );
+            if (after != null) message += ` ${canonicalRivalName(d.opponent)} stack: ${after.toLocaleString()}.`;
+          }
+          await db
+            .update(schema.duels)
+            .set({ botStackSettled: 1 })
+            .where(eq(schema.duels.id, d.id));
+          d.botStackSettled = 1;
+        }
+        if (d.kind === "gauntlet") {
+          // Bracket reconciliation (advance / eliminate / champion +
+          // exactly-once bonus / void replay) before the crown
+          // check, so a champion bonus counts in the crown stack.
+          const gauntletNote = await gauntletAfterDuelSettled(ctx, d, status, winner);
+          if (gauntletNote) message += ` ${gauntletNote}`;
+        }
+        if (status === "completed") {
+          // Crown check: duel settlement is one of its two triggers.
+          const crownNote = await runCrownCheck(ctx, "duel_settle");
+          if (crownNote) message += ` ${crownNote}`;
+          if (titleGame) {
+            const seriesGames = (await db.select().from(schema.duels)).filter(
+              (g) => g.seriesId != null && g.seriesId === d.seriesId,
+            );
+            const titleNote = await settleTitleSeries(ctx, d, seriesGames);
+            if (titleNote) message += ` ${titleNote}`;
+            else {
+              const st = seriesState(seriesGames);
+              message += ` Title series: you ${st.yourWins}, ${d.opponent} ${st.oppWins} — run it back for game ${st.nextGameNumber}.`;
+            }
+          } else if ((d.kind === "standard" || d.kind === "gauntlet") && winner === "you") {
+            const { title } = await ensureTitleFoundation(ctx);
+            if (title.beltHolderKind === "bot") {
+              const allNow = await db.select().from(schema.duels);
+              const shot = titleShotProgress(allNow, title.shotResetAfterDuelId, mmr);
+              if (shot.qualified) {
+                message += ` Title shot earned (${shot.qualifiedVia === "power_ranking" ? "#1 Power Ranking" : `${shot.streak} straight wins vs ${shot.rivalsBeaten} rivals`}) — challenge ${title.beltHolderName} (BOT) for the belt in Battle, free best-of-3.`;
+              } else if (shot.streak > 0) {
+                message += ` Title shot: ${shot.progress}/3${shot.needsDifferentRival ? " — beat a different rival to qualify" : ""}.`;
+              }
+            }
+          }
+        }
+        ctx.invalidateQueries();
+        return { ok: true, message, yourScore, oppScore, winner };
       };
 
-      // --- Your real record (BTC/USD only: duels are scored on the
-      // BTC position and BTC trades; legacy holdings don't count) ---
+      // --- Sprint path ---
+      if (loaded.phase === "sealed" || loaded.phase === "live" || loaded.phase === "open") {
+        if (loaded.phase === "open") {
+          return { ok: false, message: "This room hasn't started — the bot rival accepts first, then the secret pick runs.", yourScore: null, oppScore: null, winner: null };
+        }
+        const ticked = await tickDuel(ctx, loaded);
+        const d = ticked.duel;
+        if (d.phase === "sealed") {
+          return { ok: false, message: "Still in the secret pick — the sprint hasn't started yet.", yourScore: null, oppScore: null, winner: null };
+        }
+        if (d.sprintEndsAt && Date.now() < d.sprintEndsAt.getTime()) {
+          const left = Math.ceil((d.sprintEndsAt.getTime() - Date.now()) / 1000);
+          return { ok: false, message: `The sprint is still running — ${left}s to the bell. Duels settle at the bell, never early.`, yourScore: null, oppScore: null, winner: null };
+        }
+        // Final bell: settlement price is the average of the real
+        // ticks sampled over the final 10 seconds — never one
+        // snipable last tick, never an invented price. The settling
+        // poll's own tick is recorded first (it lands inside the
+        // window's small grace) when Coinbase answers.
+        if (ticked.price != null) {
+          await recordDuelTick(ctx, d, ticked.price, true);
+        }
+        const { trades, ticks } = await loadDuelTradesTicks(ctx, d.id);
+        const endMs = d.sprintEndsAt ? d.sprintEndsAt.getTime() : Date.now();
+        const window = assessSettlementWindow(tickPoints(ticks), endMs);
+        if (!window.ok) {
+          // Give the feed a short grace to deliver the closing ticks
+          // (the room polls every second in the final stretch); past
+          // that, a thin window is a stall: void + refund both sides.
+          if (Date.now() < endMs + 15_000) {
+            return { ok: false, message: "Waiting on the closing price ticks to settle at the final-10-second average — nothing moved yet.", yourScore: null, oppScore: null, winner: null };
+          }
+          const lastTickPrice = ticks.length > 0 ? (ticks[ticks.length - 1]?.price ?? null) : null;
+          const scoresAtOpen = sprintScores(d, trades, ticks, lastTickPrice ?? d.openingPrice ?? ticked.price ?? 0);
+          return settleMoney(
+            d,
+            { kind: "void", reason: "neither_tapped" },
+            Math.round(scoresAtOpen.you.baseTotal * 10) / 10,
+            Math.round(scoresAtOpen.opp.baseTotal * 10) / 10,
+            "",
+            {
+              voidReason: "void_feed_stall",
+              voidLabel: `Duel voided vs ${d.opponent} — price feed stalled in the final 10 seconds${d.wager > 0 ? ", wager refunded" : ", free entry"}`,
+              voidMessage: d.wager > 0 ? `Duel void: the price feed stalled in the final stretch (${window.reason}), so it can't settle fairly — your ${d.wager}-coin wager is refunded and ${d.opponent}'s escrow is released.` : `Duel void: the price feed stalled in the final stretch (${window.reason}), so it can't settle fairly — free entry, nothing to refund.`,
+              settlementPrice: null,
+              settlementTickCount: window.tickCount,
+              yourPoints: Math.round(scoresAtOpen.you.points * 10) / 10,
+              oppPoints: Math.round(scoresAtOpen.opp.points * 10) / 10,
+            },
+          );
+        }
+        const price = window.price;
+        const scores = sprintScores(d, trades, ticks, price);
+        const laps = d.sprintStartedAt
+          ? computeLaps(tickPoints(ticks), d.sprintStartedAt.getTime(), endMs)
+          : { winners: [], yourLaps: 0, oppLaps: 0 };
+        const decision = settleDecision({
+          yourTapped: scores.you.tapped,
+          oppTapped: scores.opp.tapped,
+          yourPoints: scores.you.points,
+          oppPoints: scores.opp.points,
+          yourLaps: laps.yourLaps,
+          oppLaps: laps.oppLaps,
+        });
+        const yourScore = Math.round((scores.you.baseTotal + (decision.kind !== "void" && decision.winner === "you" ? 1 : 0)) * 10) / 10;
+        const oppScore = Math.round((scores.opp.baseTotal + (decision.kind !== "void" && decision.winner === "opponent" ? 1 : 0)) * 10) / 10;
+        const fmtPts = (n: number) => `${n >= 0 ? "+" : "−"}${Math.abs(n).toFixed(1)} pts`;
+        const lapNote = laps.yourLaps + laps.oppLaps > 0
+          ? ` · laps ${laps.yourLaps}–${laps.oppLaps}`
+          : "";
+        const detail = `Final points: you ${fmtPts(scores.you.points)}, ${d.opponent} ${fmtPts(scores.opp.points)}${lapNote} · settled at BTC $${price.toLocaleString("en-US", { maximumFractionDigits: 2 })} (average of ${window.tickCount} ticks over the final 10 seconds).`;
+        // Comeback title fact: trailing on equity at the 2:30 mark
+        // (tick nearest it, same window the snapshot uses).
+        let trailingAtSnapshot = false;
+        if (d.sprintStartedAt) {
+          const markMs = d.sprintStartedAt.getTime() + SNAPSHOT_SEC * 1000;
+          let best: DuelTickRow | null = null;
+          for (const t of ticks) {
+            const dt = Math.abs(t.createdAt.getTime() - markMs);
+            if (dt > 8000) continue;
+            if (!best || dt < Math.abs(best.createdAt.getTime() - markMs)) best = t;
+          }
+          trailingAtSnapshot = best != null && best.yourEquity < best.oppEquity - 0.01;
+        }
+        return settleMoney(d, decision, yourScore, oppScore, detail, {
+          settlementPrice: price,
+          settlementTickCount: window.tickCount,
+          trailingAtSnapshot,
+          yourPoints: Math.round(scores.you.points * 10) / 10,
+          oppPoints: Math.round(scores.opp.points * 10) / 10,
+        });
+      }
+
+      // --- Legacy path (duels created before sprint duels) ---
+      // Settled on points from the old record under the current
+      // rules: never trading at all forfeits; holding settles.
       const [allPositions, allTrades] = await Promise.all([
         db.select().from(schema.positions),
         db.select().from(schema.trades),
       ]);
-      const posRows = allPositions.filter(
-        (p) => p.symbol.toUpperCase() === "BTC",
-      );
+      const posRows = allPositions.filter((p) => p.symbol.toUpperCase() === "BTC");
       const tradeRows = allTrades.filter(
-        (t) => t.symbol.toUpperCase() === "BTC",
+        (t) => t.symbol.toUpperCase() === "BTC" && t.createdAt.getTime() >= loaded.createdAt.getTime(),
       );
       const cost = posRows.reduce((s, p) => s + p.qty * p.avgCost, 0);
       const value = posRows.reduce((s, p) => s + p.qty * p.currentPrice, 0);
       const returnsPct = cost > 0 ? ((value - cost) / cost) * 100 : 0;
       const winningPos = posRows.filter((p) => p.currentPrice > p.avgCost).length;
       const winRate = posRows.length > 0 ? (winningPos / posRows.length) * 100 : 50;
-      const tradeCount = tradeRows.length;
-      // Simple risk proxy from position dispersion of P/L %.
+      const yourTaps = tradeRows.length;
       const pls = posRows.map((p) => (p.avgCost > 0 ? ((p.currentPrice - p.avgCost) / p.avgCost) * 100 : 0));
       const mean = pls.length ? pls.reduce((a, b) => a + b, 0) / pls.length : 0;
       const sd = pls.length > 1 ? Math.sqrt(pls.reduce((s, x) => s + (x - mean) ** 2, 0) / pls.length) : 10;
       const sharpe = sd > 0 ? clampN(mean / sd, -1, 3) : 0;
-
-      // Anti-abuse (blueprint): under 3 trades = void.
-      if (tradeCount < 3) {
-        const walletRows0 = await db.select().from(schema.wallet);
-        const w0 = walletRows0[0];
-        if (w0) {
-          await db.update(schema.wallet).set({ balance: w0.balance + d.wager }).where(eq(schema.wallet.id, w0.id));
-          await db.insert(schema.walletTxns).values({
-            type: "duel_refund",
-            amount: d.wager,
-            label: `Duel auto-voided vs ${d.opponent} — under 3 trades (blueprint anti-abuse)`,
-          });
-        }
-        await releaseBotEscrow(ctx, d);
-        await db.update(schema.duels).set({ status: "void", completedAt: new Date() }).where(eq(schema.duels.id, d.id));
-        ctx.invalidateQueries();
-        return { ok: true, message: "Duel auto-voided: fewer than 3 trades on your record (blueprint anti-abuse rule). Wager refunded.", yourScore: null, oppScore: null, winner: null };
-      }
-
-      // Finishing a duel pays a 2× pot, so the bot rival's matched
-      // escrow must be on record first (it is, if the duel went
-      // through Accept; this covers finishing straight from "open").
-      await recordBotEscrow(ctx, d);
-
-      // --- Bot rival card (deterministic game mechanics) ---
-      let seed = d.id * 7919;
-      for (const ch of d.opponent) seed = (seed * 31 + ch.charCodeAt(0)) % 100000;
-      const rnd = (salt: number) => {
-        const x = Math.sin(seed + salt * 9973) * 10000;
-        return x - Math.floor(x);
-      };
-      const oppReturns = Math.round((rnd(1) * 44 - 14) * 10) / 10; // -14% .. +30%
-      const oppSharpe = Math.round((rnd(2) * 2.6 - 0.4) * 10) / 10;
-      const oppWinRate = Math.round(35 + rnd(3) * 45);
-      const oppTrades = 3 + Math.floor(rnd(4) * 10);
-
-      // Winner bonus B depends on the winner, so score both ways and compare pre-bonus totals.
-      const baseYou = scoreOf({ returnsPct, sharpe, winRate, trades: tradeCount, winner: false });
-      const baseOpp = scoreOf({ returnsPct: oppReturns, sharpe: oppSharpe, winRate: oppWinRate, trades: oppTrades, winner: false });
-      const winner = baseYou >= baseOpp ? "you" : "opponent";
-      const yourScore = Math.round((baseYou + (winner === "you" ? 1 : 0)) * 10) / 10;
-      const oppScore = Math.round((baseOpp + (winner === "opponent" ? 1 : 0)) * 10) / 10;
-
-      const walletRows = await db.select().from(schema.wallet);
-      const w = walletRows[0];
-      if (!w) return { ok: false, message: "Wallet not initialized.", yourScore: null, oppScore: null, winner: null };
-      let balance = w.balance;
-      let mmr = w.mmr;
-      if (winner === "you") {
-        const pot = d.wager * 2;
-        balance += pot;
-        mmr += 25;
-        await db.insert(schema.walletTxns).values({
-          type: "duel_win",
-          amount: pot,
-          label: `Duel win vs ${d.opponent} — auto-scored pot payout`,
-        });
-      } else {
-        mmr = Math.max(0, mmr - 15);
-      }
-      await db.update(schema.wallet).set({ balance, mmr }).where(eq(schema.wallet.id, w.id));
-      await db.update(schema.duels).set({
-        status: "completed",
-        winner,
+      const seed = botSeed(loaded.id, loaded.opponent);
+      const oppReturns = Math.round((seededRnd(seed, 1) * 44 - 14) * 10) / 10;
+      const oppSharpe = Math.round((seededRnd(seed, 2) * 2.6 - 0.4) * 10) / 10;
+      const oppWinRate = Math.round(35 + seededRnd(seed, 3) * 45);
+      const oppTaps = 3 + Math.floor(seededRnd(seed, 4) * 10);
+      const baseYou = scoreParts({
+        points: pointsFromReturnPct(returnsPct),
+        riskRaw: clampN(((sharpe + 1) / 4) * 100, 0, 100),
+        consistencyRaw: winRate,
+        taps: yourTaps,
+        winner: false,
+      }).total;
+      const baseOpp = scoreParts({
+        points: pointsFromReturnPct(oppReturns),
+        riskRaw: clampN(((oppSharpe + 1) / 4) * 100, 0, 100),
+        consistencyRaw: oppWinRate,
+        taps: oppTaps,
+        winner: false,
+      }).total;
+      const decision = settleDecision({
+        yourTapped: yourTaps > 0,
+        oppTapped: true,
+        yourPoints: pointsFromReturnPct(returnsPct),
+        oppPoints: pointsFromReturnPct(oppReturns),
+      });
+      const yourScore = Math.round((baseYou + (decision.kind !== "void" && decision.winner === "you" ? 1 : 0)) * 10) / 10;
+      const oppScore = Math.round((baseOpp + (decision.kind !== "void" && decision.winner === "opponent" ? 1 : 0)) * 10) / 10;
+      return settleMoney(
+        loaded,
+        decision,
         yourScore,
         oppScore,
-        completedAt: new Date(),
-      }).where(eq(schema.duels.id, d.id));
-      ctx.invalidateQueries();
-      return {
-        ok: true,
-        message: winner === "you"
-          ? `Auto-scored ${yourScore} – ${oppScore}. You took the pot of ${d.wager * 2} coins. MMR +25.`
-          : `Auto-scored ${yourScore} – ${oppScore}. ${d.opponent} (bot rival) took the pot. MMR −15.`,
-        yourScore,
-        oppScore,
-        winner,
-      };
+        `Final points: you ${pointsFromReturnPct(returnsPct).toFixed(1)}, ${loaded.opponent} ${pointsFromReturnPct(oppReturns).toFixed(1)}.`,
+        {
+          yourPoints: Math.round(pointsFromReturnPct(returnsPct) * 10) / 10,
+          oppPoints: Math.round(pointsFromReturnPct(oppReturns) * 10) / 10,
+        },
+      );
     },
   }),
 
   voidDuel: defineAction({
-    description: "Void an open or active duel and refund the wager.",
+    description: "Cancel an open (not yet accepted) duel room and refund the wager. A live sprint can never be voided by hand — it settles at the bell.",
     request: z.object({ id: z.number().int().positive() }),
     response: okResponse,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.duels)
-        .where(eq(schema.duels.id, args.id));
-      const d = rows[0];
+      const d = await loadDuel(ctx, args.id);
       if (!d) return { ok: false, message: "Duel not found." };
-      if (d.status !== "open" && d.status !== "active") {
-        return { ok: false, message: `Duel is already ${d.status}.` };
+      if (d.status !== "open") {
+        return {
+          ok: false,
+          message: d.status === "active"
+            ? "A live duel can't be voided — it settles on points at the bell. Leaving doesn't forfeit; never tapping does. Nothing was changed."
+            : `Duel is already ${d.status}.`,
+        };
       }
       const walletRows = await db.select().from(schema.wallet);
       const w = walletRows[0];
       if (!w) return { ok: false, message: "Wallet not initialized." };
+      const refund = d.wager + (d.bountyHolder === "you" ? d.bountyCoins : 0);
       await db
         .update(schema.wallet)
-        .set({ balance: w.balance + d.wager })
+        .set({ balance: w.balance + refund })
         .where(eq(schema.wallet.id, w.id));
-      await db.insert(schema.walletTxns).values({
-        type: "duel_refund",
-        amount: d.wager,
-        label: `Duel voided vs ${d.opponent} — wager refunded`,
-      });
+      if (refund > 0) {
+        await db.insert(schema.walletTxns).values({
+          type: "duel_refund",
+          amount: refund,
+          label: `Duel room cancelled vs ${d.opponent} — wager${d.bountyHolder === "you" && d.bountyCoins > 0 ? " and bounty escrow" : ""} refunded`,
+        });
+      }
       await releaseBotEscrow(ctx, d);
       await db
         .update(schema.duels)
-        .set({ status: "void", completedAt: new Date() })
+        .set({ status: "void", phase: "done", resultReason: "cancelled", payoutCoins: refund, completedAt: new Date() })
         .where(eq(schema.duels.id, d.id));
       ctx.invalidateQueries();
-      return { ok: true, message: "Duel voided — wager refunded." };
+      return { ok: true, message: refund > 0 ? "Room cancelled — wager refunded." : "Room cancelled — free entry, nothing to refund." };
+    },
+  }),
+
+
+  // Coached first duel (duel clarity D6): the one-time 90-second
+  // free practice duel stakes nothing, so it runs client-side on
+  // live Coinbase prices; the server only persists whether coaching
+  // is still offered. Skip and completion both end it forever, and
+  // neither can be undone or re-armed by any action.
+  skipCoachDuel: defineAction({
+    description: "Skip the one-time coached practice duel forever (it will never be offered again).",
+    request: z.object({}),
+    response: okResponse,
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.playerProfile);
+      if (rows.length === 0) {
+        await db.insert(schema.playerProfile).values({ id: 1, coachDuelState: "skipped" });
+      } else if (rows[0]?.coachDuelState === "pending") {
+        await db
+          .update(schema.playerProfile)
+          .set({ coachDuelState: "skipped", updatedAt: new Date() })
+          .where(eq(schema.playerProfile.id, 1));
+      }
+      ctx.invalidateQueries();
+      return { ok: true, message: "Coaching skipped — the practice duel won't be offered again." };
+    },
+  }),
+
+  completeCoachDuel: defineAction({
+    description: "Mark the one-time coached practice duel completed (played to the bell); coaching ends forever. No coins, rating, or record changes — practice stakes nothing.",
+    request: z.object({}),
+    response: okResponse,
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.playerProfile);
+      if (rows.length === 0) {
+        await db.insert(schema.playerProfile).values({ id: 1, coachDuelState: "done" });
+      } else if (rows[0]?.coachDuelState === "pending") {
+        await db
+          .update(schema.playerProfile)
+          .set({ coachDuelState: "done", updatedAt: new Date() })
+          .where(eq(schema.playerProfile.id, 1));
+      }
+      ctx.invalidateQueries();
+      return { ok: true, message: "Practice duel complete — coaching done. Real rooms are open." };
     },
   }),
 
@@ -3446,6 +9822,20 @@ export const Actions = {
           milestone: streak.milestone,
         },
       };
+    },
+  }),
+
+  // The streak calendar behind the Home flame: current Detroit
+  // month cells, current vs best streak, and the 12-week activity
+  // heat strip, all derived read-only from the real record. This
+  // read writes nothing — no coins move and no freeze is consumed
+  // or recorded by opening or tapping the calendar.
+  getStreakCalendar: defineAction({
+    description: "Load the streak calendar: the current Detroit month's played/frozen/missed/today cells, current and best streak, a 12-week activity heat strip, and each day's one-line detail — all derived read-only from the real trade, duel, freeze, ledger, quest, quiz, and Daily Pick record.",
+    request: z.object({}),
+    response: streakCalendarResponse,
+    async handler(ctx): Promise<StreakCalendarResponse> {
+      return buildStreakCalendar(ctx);
     },
   }),
 
@@ -3799,6 +10189,151 @@ export const Actions = {
     },
   }),
 
+  // Pattern Library: all eleven Radar patterns with a real recent
+  // example, the forward-4h up/down/sideways split over the last
+  // 720 closed Coinbase hourly candles, and the player's Pattern
+  // Hunter hit rate per pattern. Read-only — nothing stored, no
+  // coins move, no round is generated or settled by opening it.
+  getPatternLibrary: defineAction({
+    description: "Load the Pattern Library: every pattern Pattern Radar detects, each with a plain-words definition, a real recent Coinbase hourly example, its forward-4-hour up/down/sideways counts over the last 720 closed hourly candles, and the player's Pattern Hunter hit rate for that pattern. Read-only — nothing stored, no coins move.",
+    request: z.object({}),
+    response: patternLibraryResponse,
+    async handler(ctx): Promise<PatternLibraryResponse> {
+      const empty: PatternLibraryResponse = {
+        ok: false,
+        message:
+          "Couldn't reach Coinbase for the hourly candles behind the library — no counts are shown rather than invented ones. Try again in a moment.",
+        sample_hours: LIB_SAMPLE_HOURS,
+        sample_start_t: null,
+        sample_end_t: null,
+        search_hours: 0,
+        forward_hours: LIB_FORWARD_HOURS,
+        threshold_pct: LIB_THRESHOLD_PCT,
+        hunter_answered: 0,
+        hunter_checked: 0,
+        hunter_unread: 0,
+        patterns: [],
+      };
+      const search = await fetchClosedHourly(LIB_SEARCH_HOURS);
+      if (!search) return empty;
+      const sample = search.slice(-LIB_SAMPLE_HOURS);
+      const sampleHits = scanRadarPatterns(sample);
+      const searchHits = scanRadarPatterns(search);
+
+      // The player's answered Hunter rounds, attributed by the
+      // pattern(s) sitting at each snippet's cut. Fetched in
+      // small parallel batches; a snippet that can't be re-read
+      // counts as unread, never as a hit or a miss.
+      const db = ctx.db<typeof schema>();
+      const hunterRows = await db.select().from(schema.patternHunterPlays);
+      const answered = hunterRows.filter((r) => r.chosen != null);
+      const hunterTally = new Map<string, { answered: number; correct: number }>();
+      let hunterChecked = 0;
+      let hunterUnread = 0;
+      for (let i = 0; i < answered.length; i += 6) {
+        const batch = answered.slice(i, i + 6);
+        const windows = await Promise.all(
+          batch.map((r) => fetchPatternWindow(r.cutTs)),
+        );
+        batch.forEach((row, j) => {
+          const candles = windows[j];
+          const snippet = candles ? snippetOf(candles, row.cutTs) : [];
+          if (snippet.length < PATTERN_SNIPPET_HOURS) {
+            hunterUnread++;
+            return;
+          }
+          hunterChecked++;
+          const atCut = scanRadarPatterns(snippet).filter(
+            (h) => h.end === snippet.length - 1,
+          );
+          for (const hit of atCut) {
+            const tally = hunterTally.get(hit.kind) ?? {
+              answered: 0,
+              correct: 0,
+            };
+            tally.answered++;
+            if (row.correct === 1) tally.correct++;
+            hunterTally.set(hit.kind, tally);
+          }
+        });
+      }
+
+      const patterns = LIBRARY_PATTERNS.map((def) => {
+        const counted = sampleHits.filter(
+          (h) =>
+            h.kind === def.kind &&
+            h.end + LIB_FORWARD_HOURS < sample.length,
+        );
+        let up = 0;
+        let down = 0;
+        let sideways = 0;
+        for (const hit of counted) {
+          const from = sample[hit.end]!.close;
+          const to = sample[hit.end + LIB_FORWARD_HOURS]!.close;
+          const movePct = from > 0 ? ((to - from) / from) * 100 : 0;
+          if (movePct > LIB_THRESHOLD_PCT) up++;
+          else if (movePct < -LIB_THRESHOLD_PCT) down++;
+          else sideways++;
+        }
+        // Example: most recent counted occurrence in the sample,
+        // else the most recent in the wider search window.
+        let example: PatternLibraryResponse["patterns"][number]["example"] =
+          null;
+        const latestCounted = counted[counted.length - 1];
+        if (latestCounted) {
+          example = {
+            candles: sample.slice(latestCounted.start, latestCounted.end + 1),
+            in_sample: true,
+          };
+        } else {
+          const inSearch = searchHits.filter((h) => h.kind === def.kind);
+          const latest = inSearch[inSearch.length - 1];
+          if (latest) {
+            example = {
+              candles: search.slice(latest.start, latest.end + 1),
+              // A hit inside the sample's span but too close to
+              // its end to count still sits in the sample.
+              in_sample:
+                search[latest.end]!.t >= sample[0]!.t,
+            };
+          }
+        }
+        const tally = hunterTally.get(def.kind) ?? { answered: 0, correct: 0 };
+        return {
+          kind: def.kind,
+          name: def.name,
+          bias: def.bias,
+          tier: def.tier,
+          looks_like: def.looksLike,
+          watch_next: def.watchNext,
+          rule: def.rule,
+          occurrences: counted.length,
+          up,
+          down,
+          sideways,
+          example,
+          hunter_answered: tally.answered,
+          hunter_correct: tally.correct,
+        };
+      });
+
+      return {
+        ok: true,
+        message: "Pattern Library loaded from real Coinbase hourly candles.",
+        sample_hours: LIB_SAMPLE_HOURS,
+        sample_start_t: sample[0]!.t,
+        sample_end_t: sample[sample.length - 1]!.t,
+        search_hours: search.length,
+        forward_hours: LIB_FORWARD_HOURS,
+        threshold_pct: LIB_THRESHOLD_PCT,
+        hunter_answered: answered.length,
+        hunter_checked: hunterChecked,
+        hunter_unread: hunterUnread,
+        patterns,
+      };
+    },
+  }),
+
   // ---------- BTC/USD price alerts (Trade chart) ----------
   // One-shot alerts set from the chart. A row in price_alerts IS an
   // active alert: firing and deleting both remove the row, so an
@@ -3814,8 +10349,10 @@ export const Actions = {
       ok: z.boolean(),
       price: z.number().nullable(),
       message: z.string(),
+      server_now: z.string(),
     }),
     async handler() {
+      const server_now = new Date().toISOString();
       try {
         const res = await fetch(
           "https://api.coinbase.com/v2/prices/BTC-USD/spot",
@@ -3826,6 +10363,7 @@ export const Actions = {
             ok: false,
             price: null,
             message: `Coinbase quote source returned ${res.status} — alerts keep waiting on the last live price.`,
+            server_now,
           };
         }
         const json = (await res.json()) as {
@@ -3834,19 +10372,21 @@ export const Actions = {
         if (json.data?.base === "BTC" && json.data?.currency === "USD") {
           const amount = Number(json.data.amount);
           if (Number.isFinite(amount) && amount > 0) {
-            return { ok: true, price: amount, message: "Live BTC/USD spot from Coinbase." };
+            return { ok: true, price: amount, message: "Live BTC/USD spot from Coinbase.", server_now };
           }
         }
         return {
           ok: false,
           price: null,
           message: "Coinbase sent no usable BTC/USD spot price — alerts keep waiting on the last live price.",
+          server_now,
         };
       } catch {
         return {
           ok: false,
           price: null,
           message: "Couldn't reach the Coinbase quote source — alerts keep waiting on the last live price.",
+          server_now,
         };
       }
     },
@@ -4408,10 +10948,15 @@ export const Actions = {
       }
       // Same anti-abuse cap as the market ticket: while it applies
       // the order stays active and the fill retries on a later read.
-      const recentTrades = await db.select().from(schema.trades);
-      const tradesLastHour = recentTrades.filter(
-        (t) => Date.now() - t.createdAt.getTime() < 3600_000,
-      ).length;
+      const [recentTrades, recentDuelTrades] = await Promise.all([
+        db.select().from(schema.trades),
+        db.select().from(schema.duelTrades),
+      ]);
+      const tradesLastHour =
+        recentTrades.filter((t) => Date.now() - t.createdAt.getTime() < 3600_000).length +
+        recentDuelTrades.filter(
+          (t) => t.side === "you" && Date.now() - t.createdAt.getTime() < 3600_000,
+        ).length;
       if (tradesLastHour >= 60) {
         return { filled: false, cancelled: false, message: "", price, ...base };
       }
@@ -4558,11 +11103,12 @@ export const Actions = {
         note: `${order.coins} coins out`,
       });
       const bracketCleared = await clearBracket(ctx);
+      const crownNote = await runCrownCheck(ctx, "sale_close");
       ctx.invalidateQueries();
       return {
         filled: true,
         cancelled: false,
-        message: `Limit sell filled — sold ${qtyToSell} BTC for ${order.coins} coins @ ${priceLabel} (your ${levelLabel} level was touched). ${w.balance + order.coins} free coins now.${bracketCleared ? BRACKET_CLEARED_NOTE : ""}`,
+        message: `Limit sell filled — sold ${qtyToSell} BTC for ${order.coins} coins @ ${priceLabel} (your ${levelLabel} level was touched). ${w.balance + order.coins} free coins now.${bracketCleared ? BRACKET_CLEARED_NOTE : ""}${crownNote ? ` ${crownNote}` : ""}`,
         price,
         ...base,
       };
@@ -4802,10 +11348,15 @@ export const Actions = {
       }
       // Same anti-abuse cap as the market ticket: while it applies
       // the bracket stays active and the fill retries on a later read.
-      const recentTrades = await db.select().from(schema.trades);
-      const tradesLastHour = recentTrades.filter(
-        (t) => Date.now() - t.createdAt.getTime() < 3600_000,
-      ).length;
+      const [recentTrades, recentDuelTrades] = await Promise.all([
+        db.select().from(schema.trades),
+        db.select().from(schema.duelTrades),
+      ]);
+      const tradesLastHour =
+        recentTrades.filter((t) => Date.now() - t.createdAt.getTime() < 3600_000).length +
+        recentDuelTrades.filter(
+          (t) => t.side === "you" && Date.now() - t.createdAt.getTime() < 3600_000,
+        ).length;
       if (tradesLastHour >= 60) {
         return { filled: false, cancelled: false, message: "", price, coins: null, ...base };
       }
@@ -4891,11 +11442,12 @@ export const Actions = {
         price,
         note: `Bracket ${legName.toLowerCase()} · ${credit} coins out`,
       });
+      const crownNote = await runCrownCheck(ctx, "sale_close");
       ctx.invalidateQueries();
       return {
         filled: true,
         cancelled: false,
-        message: `${legName} filled — BTC touched ${levelLabel} and your whole position closed at the live price ${priceLabel} for ${credit} coins. The ${otherName} leg cancelled itself. ${w.balance + credit} free coins now.`,
+        message: `${legName} filled — BTC touched ${levelLabel} and your whole position closed at the live price ${priceLabel} for ${credit} coins. The ${otherName} leg cancelled itself. ${w.balance + credit} free coins now.${crownNote ? ` ${crownNote}` : ""}`,
         price,
         coins: credit,
         ...base,
@@ -4943,7 +11495,8 @@ export const Actions = {
       const completed = duelRows.filter(
         (d) => d.status === "completed" && d.completedAt != null && d.winner != null,
       );
-      const deltaOf = (winner: string | null) => (winner === "you" ? 25 : -15);
+      const deltaOf = (d: (typeof completed)[number]) =>
+        d.kind === "comeback" ? 0 : d.winner === "you" ? 25 : -15;
 
       // --- Duel results + the rank replay ---------------------------
       // Anchor: the replay starts at the MMR the recorded settle
@@ -4951,7 +11504,7 @@ export const Actions = {
       // so every replayed rank is a rank the standings table held.
       const startMmr =
         (walletRows[0]?.mmr ?? 1000) -
-        completed.reduce((s, d) => s + deltaOf(d.winner), 0);
+        completed.reduce((s, d) => s + deltaOf(d), 0);
       let mmr = startMmr;
       let ranks = leagueRanks(mmr);
       for (const d of completed) {
@@ -4959,10 +11512,13 @@ export const Actions = {
         if (!completedAt) continue;
         const at = completedAt.toISOString();
         const pot = d.wager + d.opponentEscrow;
+        const fmtFeedPts = (n: number) => `${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toFixed(1)}`;
         const score =
-          d.yourScore != null && d.oppScore != null
-            ? `Final ${d.yourScore} – ${d.oppScore} · `
-            : "";
+          d.yourPoints != null && d.oppPoints != null
+            ? `Final points ${fmtFeedPts(d.yourPoints)} – ${fmtFeedPts(d.oppPoints)} · `
+            : d.yourScore != null && d.oppScore != null
+              ? `Final ${d.yourScore} – ${d.oppScore} · `
+              : "";
         push({
           id: `duel-${d.id}`,
           kind: "duel",
@@ -4970,16 +11526,22 @@ export const Actions = {
           headline:
             d.winner === "you" ? `You beat ${d.opponent}` : `${d.opponent} beat you`,
           detail:
-            d.winner === "you"
-              ? `${score}you took the ${pot}-coin pot · MMR +25`
-              : `${score}${d.opponent} took the ${pot}-coin pot · MMR −15`,
+            d.kind === "comeback"
+              ? d.winner === "you"
+                ? d.payoutCoins === 0
+                  ? `${score}Comeback room win · paid-win cap already banked, no coins · no MMR change`
+                  : `${score}Comeback room win · +${d.payoutCoins ?? COMEBACK_WIN_COINS} coins · no MMR change`
+                : `${score}Comeback room · free entry · no MMR change`
+              : d.winner === "you"
+                ? `${score}you took the ${pot}-coin pot · MMR +25`
+                : `${score}${d.opponent} took the ${pot}-coin pot · MMR −15`,
           direction: null,
           duel_id: d.id,
           subject: d.opponent,
           badge_name: null,
           trophy_label: null,
         });
-        mmr = Math.max(0, mmr + deltaOf(d.winner));
+        mmr = Math.max(0, mmr + deltaOf(d));
         const next = leagueRanks(mmr);
         for (const [key, newRank] of next) {
           const oldRank = ranks.get(key);
@@ -5066,7 +11628,7 @@ export const Actions = {
           if (ev.duel.winner === "you") stats.wins++;
           stats.winRate =
             stats.completed > 0 ? (stats.wins / stats.completed) * 100 : 0;
-          stats.mmr = Math.max(0, stats.mmr + deltaOf(ev.duel.winner));
+          stats.mmr = Math.max(0, stats.mmr + deltaOf(ev.duel));
         } else if (ev.kind === "trade") {
           stats.btcTrades++;
         } else if (ev.kind === "txn") {
@@ -5246,6 +11808,342 @@ export const Actions = {
     },
   }),
 
+  // ---------- League Power Rankings (League tab) ----------
+  // Read-only derivation over the full duel record: every league
+  // player ranked by current strength (see the formula notes above
+  // POWER_MIN_GAMES). No row is written, no coins move, and no duel
+  // starts — opening the sheet only re-reads the record.
+  getPowerRankings: defineAction({
+    description: "Derive the League Power Rankings from finished duels only: each league player (you plus the six bot rivals, bots labeled) with games played, win %, average duel score, last-5 form, net coins per duel, and rank-based power points across those three categories; under 3 finished duels is provisional, void and live duels are excluded and counted as excluded. Read-only; moves no coins and starts no duel.",
+    request: z.object({}),
+    response: powerRankingsResponse,
+    async handler(ctx): Promise<PowerRankingsResponse> {
+      const db = ctx.db<typeof schema>();
+      const { wallets } = await ensureTitleFoundation(ctx);
+      const [walletRows, duelRows, player] = await Promise.all([
+        db.select().from(schema.wallet),
+        db.select().from(schema.duels).orderBy(asc(schema.duels.id)),
+        playerCrownStack(ctx),
+      ]);
+      return powerRankings(duelRows, walletRows[0]?.mmr ?? 1000, {
+        you: player.stack,
+        bots: new Map(wallets.map((w) => [w.name, w.stack])),
+      });
+    },
+  }),
+
+  // ---------- Weekly Division Ladder (League tab) ----------
+  // The one read behind the League Division row, its sheet, and the
+  // division badge on the standings row + Profile card. Judges any
+  // elapsed league week exactly once first (see
+  // settleDivisionWeeks), then derives the running week's table
+  // from the finished-duel record. Moves no coins, starts no duel.
+  getDivisionState: defineAction({
+    description: "Load the Weekly Division Ladder (Mon–Sun Detroit league week, Bronze to Diamond): your current division, this week's table (you plus the six labeled BOT house rivals, weekly points = best 5 finished-duel scores, bot points only from real finished duels against you, green promotion zone top 2 / red demotion zone bottom 2), the projected week-end move (only your division moves, one step max, and only with 3+ finished duels — a quiet week holds), and the dated judged-week history. Reading it judges any elapsed week exactly once; it moves no coins.",
+    request: z.object({}),
+    response: divisionStateResponse,
+    async handler(ctx): Promise<DivisionStateResponse> {
+      return loadDivisionState(ctx);
+    },
+  }),
+
+  // ---------- Weekend Tournament Gauntlet (Battle tab) ----------
+  // The bracket read: window/countdown, seeds (projected from the
+  // Power Rankings before entry, the locked snapshot after), your
+  // three-round path with real duel states, the awaiting seeded
+  // rivals, last weekend's result, and your Gauntlet Champion
+  // trophies. Reconciles expiry/advancement and the exactly-once
+  // champion bonus safety net; otherwise moves no coins.
+  getGauntletState: defineAction({
+    description: "Load the Weekend Tournament Gauntlet: Fri–Sun Detroit window or countdown to Friday, the 8-slot bracket seeded from Power Rankings (your quarterfinal/semifinal/final path vs labeled bot seeds, other rivals awaiting — no bot-vs-bot results), your entry and round states, last weekend's result, and Gauntlet Champion trophies.",
+    request: z.object({}),
+    response: gauntletStateResponse,
+    async handler(ctx): Promise<GauntletStateResponse> {
+      return loadGauntletState(ctx);
+    },
+  }),
+
+  // Enter this weekend's gauntlet — one entry per weekend, seeds
+  // locked at entry, no coins moved (the fixed 25 stake escrows when
+  // each round's duel starts). Refused before Friday, on a second
+  // entry, or when the 25 stake breaks the quarter rule / free
+  // coins — a refusal takes no entry, so refilling and entering
+  // later the same weekend still works.
+  enterGauntlet: defineAction({
+    description: "Enter this weekend's Weekend Tournament Gauntlet (Fri–Sun Detroit, one entry per weekend): locks the Power Rankings seeding snapshot, moves no coins — the fixed 25-coin stake escrows when each round starts. Refused before Friday, on a second entry, or when 25 breaks the quarter rule or your free coins.",
+    request: z.object({}),
+    response: okResponse,
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const now = gauntletNow();
+      const win = gauntletWindow(now);
+      if (!win.isWeekend) {
+        return {
+          ok: false,
+          message: `The Weekend Gauntlet opens Friday at 12:00 AM Detroit (${gauntletWeekendLabel(win.fridayKey)}) — entry isn't open yet. No coins moved.`,
+        };
+      }
+      const existing = await db
+        .select()
+        .from(schema.gauntletEntries)
+        .where(eq(schema.gauntletEntries.weekendKey, win.fridayKey));
+      if (existing.length > 0) {
+        const e = await reconcileGauntletEntry(ctx, existing[0]!, now.getTime());
+        return {
+          ok: false,
+          message:
+            e.status === "champion"
+              ? `You're already this weekend's Gauntlet Champion (${gauntletWeekendLabel(win.fridayKey)}) — one entry per weekend, and yours took the title. The next gauntlet opens Friday.`
+              : e.status === "eliminated"
+                ? `Your gauntlet run already ended this weekend in the ${(GAUNTLET_ROUND_LABELS[e.eliminatedRound ?? 0] ?? "quarterfinal").toLowerCase()} — one entry per weekend. The next gauntlet opens Friday. No coins moved.`
+                : e.status === "expired"
+                  ? `This weekend's gauntlet entry already expired — one entry per weekend. The next gauntlet opens Friday. No coins moved.`
+                  : `You're already entered in this weekend's gauntlet — one entry per weekend. Your ${(GAUNTLET_ROUND_LABELS[Math.min(e.currentRound, 2)] ?? "next round").toLowerCase()} is waiting in the bracket. No coins moved.`,
+        };
+      }
+      const walletRows = await db.select().from(schema.wallet);
+      const w = walletRows[0];
+      if (!w) return { ok: false, message: "Wallet not initialized." };
+      if (w.balance < GAUNTLET_STAKE) {
+        return {
+          ok: false,
+          message: `The gauntlet stake is ${GAUNTLET_STAKE} coins a round — you have ${w.balance.toLocaleString()} free. Win a duel or sell BTC to refill; no entry was taken, so you can still enter this weekend once you can stake.`,
+        };
+      }
+      if (!quarterRuleOk(w.balance, GAUNTLET_STAKE)) {
+        return {
+          ok: false,
+          message: `Quarter rule: a ${GAUNTLET_STAKE}-coin stake needs ${quarterRequirement(GAUNTLET_STAKE).toLocaleString()} coins in your wallet (stake at most 25% of your wallet) — you have ${w.balance.toLocaleString()} free. No entry was taken; clear ${quarterRequirement(GAUNTLET_STAKE).toLocaleString()} free and enter any time before Sunday midnight Detroit.`,
+        };
+      }
+      const { wallets } = await ensureTitleFoundation(ctx);
+      const [profileRows, allDuels, player] = await Promise.all([
+        db.select().from(schema.playerProfile),
+        db.select().from(schema.duels).orderBy(asc(schema.duels.id)),
+        playerCrownStack(ctx),
+      ]);
+      const handle = profileRows[0]?.handle?.trim() || "You";
+      const seeds = gauntletSeeds(allDuels, w.mmr, handle, {
+        you: player.stack,
+        bots: new Map(wallets.map((x) => [x.name, x.stack])),
+      });
+      try {
+        await db.insert(schema.gauntletEntries).values({
+          weekendKey: win.fridayKey,
+          status: "active",
+          currentRound: 0,
+          seeds: JSON.stringify(seeds),
+        });
+      } catch {
+        return {
+          ok: false,
+          message: "You're already entered in this weekend's gauntlet — one entry per weekend. No coins moved.",
+        };
+      }
+      const { opponents } = gauntletPath(seeds);
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Entered — Weekend Gauntlet ${gauntletWeekendLabel(win.fridayKey)}, seeds locked from the Power Rankings. Quarterfinal vs ${opponents[0]?.name ?? "the weakest seed"} (BOT, seed #${opponents[0]?.seed ?? "?"}), then ${opponents[1]?.name ?? "?"} (BOT), then top seed ${opponents[2]?.name ?? "?"} (BOT). ${GAUNTLET_STAKE} coins a round, pot ${GAUNTLET_POT}, +${GAUNTLET_CHAMPION_BONUS} house bonus for the title. No coins moved yet — the stake escrows when the quarterfinal starts.`,
+      };
+    },
+  }),
+
+  // Start the current round's Sprint duel: escrows exactly the fixed
+  // 25 stake once (quarter rule + free coins + the bot's bank/stack
+  // re-checked), the bot matches from its real stack, and the secret
+  // pick opens in the existing duel room. A round already live
+  // returns its duel instead of escrowing twice.
+  playGauntletRound: defineAction({
+    description: "Start your current Weekend Gauntlet round (quarterfinal, semifinal, or final) as a 3-minute Sprint duel vs the seeded bot rival: escrows exactly 25 coins once under the quarter rule, win takes the 50 pot, and the secret pick opens in the duel room. Rounds are sequential and playable Fri 12:00 AM – Sun 11:59 PM Detroit.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      duelId: z.number().nullable(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const now = gauntletNow();
+      const win = gauntletWindow(now);
+      if (!win.isWeekend) {
+        return {
+          ok: false,
+          message: `The Weekend Gauntlet runs Friday 12:00 AM – Sunday 11:59 PM Detroit — it opens ${gauntletWeekendLabel(win.fridayKey)}. No coins moved.`,
+          duelId: null,
+        };
+      }
+      const rows = await db
+        .select()
+        .from(schema.gauntletEntries)
+        .where(eq(schema.gauntletEntries.weekendKey, win.fridayKey));
+      const found = rows[0];
+      if (!found) {
+        return {
+          ok: false,
+          message: "You haven't entered this weekend's gauntlet yet — enter first, then the quarterfinal opens. No coins moved.",
+          duelId: null,
+        };
+      }
+      const entry = await reconcileGauntletEntry(ctx, found, now.getTime());
+      if (entry.status === "champion") {
+        return {
+          ok: false,
+          message: `You're this weekend's Gauntlet Champion — the bracket is complete and the +${GAUNTLET_CHAMPION_BONUS} bonus already paid once. The next gauntlet opens Friday.`,
+          duelId: null,
+        };
+      }
+      if (entry.status === "eliminated") {
+        return {
+          ok: false,
+          message: `Your gauntlet run ended in the ${(GAUNTLET_ROUND_LABELS[entry.eliminatedRound ?? 0] ?? "quarterfinal").toLowerCase()} — one entry per weekend. The next gauntlet opens Friday. No coins moved.`,
+          duelId: null,
+        };
+      }
+      if (entry.status === "expired") {
+        return {
+          ok: false,
+          message: "This weekend's gauntlet run expired — one entry per weekend. The next gauntlet opens Friday. No coins moved.",
+          duelId: null,
+        };
+      }
+      const round = Math.min(entry.currentRound, 2);
+      const label = GAUNTLET_ROUND_LABELS[round] ?? "Gauntlet";
+      const linkedId = gauntletDuelIds(entry)[round] ?? null;
+      if (linkedId != null) {
+        const linked = await loadDuel(ctx, linkedId);
+        if (linked && (linked.status === "open" || linked.status === "active")) {
+          return {
+            ok: true,
+            message: `Your gauntlet ${label.toLowerCase()} vs ${linked.opponent} (BOT) is already live — back into the room. The ${GAUNTLET_STAKE}-coin stake escrowed once, when it started.`,
+            duelId: linked.id,
+          };
+        }
+      }
+      const seeds = parseGauntletSeeds(entry.seeds);
+      const { opponents } = gauntletPath(seeds);
+      const opponent = opponents[round]?.name ?? "Nova";
+      const walletRows = await db.select().from(schema.wallet);
+      const w = walletRows[0];
+      if (!w) return { ok: false, message: "Wallet not initialized.", duelId: null };
+      if (w.balance < GAUNTLET_STAKE) {
+        return {
+          ok: false,
+          message: `The ${label.toLowerCase()} stake is ${GAUNTLET_STAKE} coins — you have ${w.balance.toLocaleString()} free. Refill before Sunday midnight Detroit and the round is still yours. No coins moved.`,
+          duelId: null,
+        };
+      }
+      if (!quarterRuleOk(w.balance, GAUNTLET_STAKE)) {
+        return {
+          ok: false,
+          message: `Quarter rule: a ${GAUNTLET_STAKE}-coin stake needs ${quarterRequirement(GAUNTLET_STAKE).toLocaleString()} coins in your wallet (stake at most 25% of your wallet) — you have ${w.balance.toLocaleString()} free. Clear it before Sunday midnight Detroit and the ${label.toLowerCase()} is still yours. No coins moved.`,
+          duelId: null,
+        };
+      }
+      const allDuels = await db.select().from(schema.duels);
+      const bank = botBank(allDuels, opponent, detroitDayKey(now));
+      if (bank.resting || bank.remaining < GAUNTLET_STAKE) {
+        return {
+          ok: false,
+          message: `${opponent} (BOT) ${bank.resting ? "has a broken bank and rests until tomorrow" : `has ${bank.remaining} coins left in today's bank, under the ${GAUNTLET_STAKE}-coin stake`} — the ${label.toLowerCase()} waits for its bank to reset at midnight Detroit. No coins moved.`,
+          duelId: null,
+        };
+      }
+      const botStack = await botStackOf(ctx, opponent);
+      if (botStack != null && botStack < GAUNTLET_STAKE) {
+        return {
+          ok: false,
+          message: `${opponent} (BOT) has ${botStack.toLocaleString()} coins in its stack — it cannot cover the ${GAUNTLET_STAKE}-coin stake, so the ${label.toLowerCase()} can't start. No coins moved.`,
+          duelId: null,
+        };
+      }
+      await db
+        .update(schema.wallet)
+        .set({ balance: w.balance - GAUNTLET_STAKE })
+        .where(eq(schema.wallet.id, w.id));
+      await db.insert(schema.walletTxns).values({
+        type: "duel_entry",
+        amount: -GAUNTLET_STAKE,
+        label: `Weekend Gauntlet ${label.toLowerCase()} vs ${opponent} (BOT) — ${GAUNTLET_STAKE}-coin stake, pot ${GAUNTLET_POT}`,
+      });
+      const inserted = await db
+        .insert(schema.duels)
+        .values({
+          opponent,
+          wager: GAUNTLET_STAKE,
+          durationLabel: "3 min sprint",
+          status: "open",
+          phase: "open",
+          seriesId: null,
+          gameNumber: 1,
+          buyingPower: DUEL_BUYING_POWER,
+          yourCash: DUEL_BUYING_POWER,
+          oppCash: DUEL_BUYING_POWER,
+          kind: "gauntlet",
+          bountyCoins: 0,
+          bountyHolder: null,
+          acceptDeadlineAt: new Date(now.getTime() + 30_000),
+        })
+        .returning({ id: schema.duels.id });
+      const duelId = inserted[0]?.id ?? null;
+      if (duelId == null) {
+        return { ok: false, message: "The gauntlet round didn't open — try again.", duelId: null };
+      }
+      const linkPatch =
+        round === 0
+          ? { qfDuelId: duelId }
+          : round === 1
+            ? { sfDuelId: duelId }
+            : { finalDuelId: duelId };
+      await db
+        .update(schema.gauntletEntries)
+        .set({ ...linkPatch, updatedAt: new Date() })
+        .where(eq(schema.gauntletEntries.id, entry.id));
+      const fresh = await loadDuel(ctx, duelId);
+      const begun = fresh ? await beginSealedOpening(ctx, fresh) : null;
+      if (!begun) {
+        // Bot stack came up short between the check and the accept:
+        // void the round and refund the stake in full — the round
+        // replays, the entry stands.
+        const walletNow = await db.select().from(schema.wallet);
+        const wn = walletNow[0];
+        if (wn) {
+          await db
+            .update(schema.wallet)
+            .set({ balance: wn.balance + GAUNTLET_STAKE })
+            .where(eq(schema.wallet.id, wn.id));
+          await db.insert(schema.walletTxns).values({
+            type: "duel_refund",
+            amount: GAUNTLET_STAKE,
+            label: `Weekend Gauntlet ${label.toLowerCase()} vs ${opponent} (BOT) cancelled — its stack couldn't cover the escrow, your stake refunded`,
+          });
+        }
+        await db
+          .update(schema.duels)
+          .set({
+            status: "void",
+            phase: "done",
+            resultReason: "cancelled",
+            payoutCoins: GAUNTLET_STAKE,
+            completedAt: new Date(),
+          })
+          .where(eq(schema.duels.id, duelId));
+        ctx.invalidateQueries();
+        return {
+          ok: false,
+          message: `${opponent} (BOT) couldn't cover the ${GAUNTLET_STAKE}-coin escrow from its stack, so the ${label.toLowerCase()} can't start. Your stake was refunded in full and the round can replay.`,
+          duelId: null,
+        };
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Weekend Gauntlet ${label.toLowerCase()} vs ${opponent} (BOT, seed #${opponents[round]?.seed ?? "?"}) — ${GAUNTLET_STAKE} coins each, pot ${GAUNTLET_POT}${round === 2 ? `, plus the +${GAUNTLET_CHAMPION_BONUS} house champion bonus and the trophy if you take the final` : ""}. Secret pick is live.`,
+        duelId,
+      };
+    },
+  }),
+
   // ---------- Trader Levels + XP (Profile) ----------
   // The one read behind the level ring/badge, the levels sheet, and
   // the level-up moment. XP and level are derived from the stored
@@ -5422,24 +12320,125 @@ export const Actions = {
     },
   }),
 
-  // ---------- One-Tap Rematch (Battle) ----------
-  // Re-challenge the SAME bot rival at the SAME stakes as a finished
-  // duel, in one server step: the new stake is escrowed from the
-  // wallet (the finished duel is already settled — its pot was paid
-  // or lost and is never touched again), the new duel is created,
-  // and the bot rival's matched escrow is recorded with the duel
-  // going straight to active, so the VS intro the client plays on
-  // the open → active transition fires for the rematch too.
-  // Anti-abuse: the 5-duels-per-hour creation cap still applies and
-  // is reported honestly. The 24h same-opponent cooldown in
-  // createDuel guards the manual creator; a rematch is the explicit
-  // exception the game promises on the result card — the rival here
-  // is a bot, always available, and the player is deliberately
-  // tapping "run it back", so the cooldown does not block it. If
-  // the wallet can't cover the new stake, nothing is created and
-  // nothing dangles.
+  // ---------- Run it back (best-of-3 series) ----------
+  // The result screen's main button. Starts the next game of the
+  // best-of-3 series against the same bot rival at the same stake:
+  // each game escrows its own stake, counts toward the 5/hour and
+  // 3-games-per-opponent-per-24h caps, and goes straight into the
+  // sealed opening (bot rivals accept instantly; the 30s accept
+  // window is recorded for the human multiplayer build). A void game
+  // replays at the same game number; once a series is decided (2
+  // wins), Run it back opens a fresh series at game 1. A legacy duel
+  // with no series becomes game 1 of its series retroactively — only
+  // its series fields are stamped, its settled result never changes.
+  // Champion Belt title fight (Phase 1): free best-of-3 vs the
+  // holder when the shot is earned (3 straight wagered wins vs 2+
+  // rivals, or #1 Power Ranking), or the player's defense vs the
+  // named challenger while they hold the belt. No wager escrow from
+  // either side; run-it-back carries the series games. Settlement
+  // transfers/defends the belt (settleTitleSeries).
+  createTitleFight: defineAction({
+    description: "Start a Champion Belt title fight: free best-of-3 vs the belt holder when your shot is earned (3 straight wagered-duel wins vs 2+ rivals, or #1 Power Ranking), or your defense vs the named challenger while you hold the belt. No coins escrowed either side.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      duelId: z.number().nullable(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      await expireDefenseIfDue(ctx);
+      const { title } = await ensureTitleFoundation(ctx);
+      const allDuels = await db.select().from(schema.duels);
+      const liveTitle = allDuels.find(
+        (d) => d.kind === "title" && (d.status === "open" || d.status === "active"),
+      );
+      if (liveTitle) {
+        return {
+          ok: false,
+          message: `A title game vs ${liveTitle.opponent} (BOT) is already live — finish it first. Nothing was started.`,
+          duelId: liveTitle.id,
+        };
+      }
+      // A title series between games is still the same fight: never
+      // open a fresh game 1 over it. Send the player back to the
+      // last game, where Run it back starts the next one (the gold
+      // Decider at 1–1).
+      const titleGames = allDuels
+        .filter((d) => d.kind === "title" && d.seriesId != null)
+        .sort((a, b) => b.id - a.id);
+      const lastTitleGame = titleGames[0];
+      if (lastTitleGame) {
+        const seriesGames = titleGames.filter(
+          (d) => d.seriesId === lastTitleGame.seriesId,
+        );
+        const st = seriesState(seriesGames);
+        if (!st.decided && lastTitleGame.status !== "open" && lastTitleGame.status !== "active") {
+          return {
+            ok: false,
+            message: `Your title series vs ${lastTitleGame.opponent} (BOT) is live at ${st.yourWins}–${st.oppWins} — run it back for game ${st.nextGameNumber}${st.isDecider ? ", the Decider" : ""}. No new fight was started.`,
+            duelId: lastTitleGame.id,
+          };
+        }
+      }
+      const walletRows = await db.select().from(schema.wallet);
+      const w = walletRows[0];
+      if (!w) return { ok: false, message: "Wallet not initialized.", duelId: null };
+      let opponent: string;
+      let titleKind: "shot" | "defense";
+      if (title.beltHolderKind === "you") {
+        opponent = title.challengerName ?? (await nextChallenger(ctx, allDuels, w.mmr));
+        titleKind = "defense";
+      } else {
+        const shot = titleShotProgress(allDuels, title.shotResetAfterDuelId, w.mmr);
+        if (!shot.qualified) {
+          return {
+            ok: false,
+            message: shot.needsDifferentRival
+              ? `Title shot: ${shot.streak} straight wins, but all against one rival — beat a different rival to qualify (3 straight vs 2+ rivals, or #1 Power Ranking). ${title.beltHolderName} (BOT) holds the belt.`
+              : `Title shot not earned yet: ${shot.progress}/3 — win 3 straight wagered duels against 2+ different rivals, or reach #1 Power Ranking. ${title.beltHolderName} (BOT) holds the belt.`,
+            duelId: null,
+          };
+        }
+        opponent = title.beltHolderName;
+        titleKind = "shot";
+      }
+      const now = Date.now();
+      const inserted = await db
+        .insert(schema.duels)
+        .values({
+          opponent,
+          wager: 0,
+          durationLabel: "3 min sprint",
+          status: "open",
+          phase: "open",
+          gameNumber: 1,
+          buyingPower: DUEL_BUYING_POWER,
+          yourCash: DUEL_BUYING_POWER,
+          oppCash: DUEL_BUYING_POWER,
+          kind: "title",
+          titleKind,
+          acceptDeadlineAt: new Date(now + 30_000),
+        })
+        .returning({ id: schema.duels.id });
+      const duelId = inserted[0]?.id ?? null;
+      if (duelId == null) return { ok: false, message: "The title fight didn't open — try again.", duelId: null };
+      await db.update(schema.duels).set({ seriesId: `series-${duelId}` }).where(eq(schema.duels.id, duelId));
+      const fresh = await loadDuel(ctx, duelId);
+      if (fresh) await beginSealedOpening(ctx, fresh);
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: titleKind === "defense"
+          ? `Belt defense vs ${opponent} (BOT) — free best-of-3, game 1. Secret pick is live.`
+          : `Title fight vs ${opponent} (BOT), the House Champion — free best-of-3 for the Champion Belt, game 1. Secret pick is live.`,
+        duelId,
+      };
+    },
+  }),
+
   rematchDuel: defineAction({
-    description: "One-tap rematch: instantly re-challenge the same bot rival at the same stakes as a completed duel — escrows only the new stake, records the bot's matched escrow, and starts the new duel active. Refuses honestly (rate limit, insufficient coins, duel not finished) without creating anything.",
+    description: "Run it back: start the next game of the best-of-3 series vs the same bot rival at the same stake (gold Decider at 1–1; a decided series restarts at game 1). Escrows only the new stake and opens the sealed pick.",
     request: z.object({ duelId: z.number().int().positive() }),
     response: z.object({
       ok: z.boolean(),
@@ -5448,86 +12447,796 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.duels)
-        .where(eq(schema.duels.id, args.duelId));
-      const src = rows[0];
+      const src = await loadDuel(ctx, args.duelId);
       if (!src) {
-        return { ok: false, message: "That duel isn't on the record anymore — no rematch was started and no coins moved.", duelId: null };
+        return { ok: false, message: "That duel isn't on the record anymore — nothing was started and no coins moved.", duelId: null };
       }
-      if (src.status !== "completed") {
+      if (src.status !== "completed" && src.status !== "void") {
         return {
           ok: false,
-          message: `Rematch is for finished duels — this one is still ${src.status}, so nothing was started and no coins moved.`,
+          message: `Run it back is for finished games — this one is still ${src.status}, so nothing was started and no coins moved.`,
           duelId: null,
         };
       }
       const now = Date.now();
       const allDuels = await db.select().from(schema.duels);
-      const createdLastHour = allDuels.filter(
-        (d) => now - d.createdAt.getTime() < 3600_000,
-      ).length;
-      if (createdLastHour >= 5) {
+      const comeback = src.kind === "comeback";
+      const titleGame = src.kind === "title";
+      if (src.kind === "gauntlet") {
+        // Gauntlet rounds are single bracket duels — the next round
+        // (or next weekend) is the run-it-back, never a rematch.
         return {
           ok: false,
-          message:
-            "Rate limit: 5 duels per hour max (blueprint anti-abuse) — the rematch didn't start and no coins moved. Try again in a bit.",
+          message: "Gauntlet rounds don't run it back — the bracket is the series. Win and the next round opens in the bracket; lose and the run ends until next Friday. Nothing was started and no coins moved.",
           duelId: null,
         };
       }
+      if (titleGame) {
+        // A decided title series is over — the belt already moved (or
+        // stayed). The next title fight is earned, not run back.
+        const games = allDuels.filter(
+          (d) => d.seriesId != null && d.seriesId === src.seriesId,
+        );
+        if (seriesState(games).decided) {
+          return {
+            ok: false,
+            message: "That title series is decided and the belt is settled — earn the next shot (3 straight wins vs 2+ rivals, or #1 Power Ranking) or defend when due. Nothing was started.",
+            duelId: null,
+          };
+        }
+      }
+      // Title games are earned and free: the hourly/opponent caps
+      // never block a belt series from finishing.
+      const refusal = titleGame
+        ? null
+        : duelCreationRefusal(allDuels, src.opponent, now, { skipOpponentCap: comeback });
+      if (refusal) return { ok: false, message: refusal, duelId: null };
       const walletRows = await db.select().from(schema.wallet);
       const w = walletRows[0];
       if (!w) return { ok: false, message: "Wallet not initialized.", duelId: null };
+      if (comeback) {
+        const dayKey = detroitDayKey(new Date());
+        if (w.balance >= COMEBACK_WALLET_UNDER) {
+          return { ok: false, message: `Your wallet is back over ${COMEBACK_WALLET_UNDER} coins (${w.balance.toLocaleString()} free) — the Comeback room closes and the standard rooms are yours. Nothing was started.`, duelId: null };
+        }
+        if (comebackPaidWinsToday(allDuels, dayKey) >= COMEBACK_MAX_PAID_WINS_PER_DAY) {
+          return { ok: false, message: `Comeback room done for today — ${COMEBACK_MAX_PAID_WINS_PER_DAY} paid wins banked. It reopens tomorrow. Nothing was started.`, duelId: null };
+        }
+        const bank = botBank(allDuels, src.opponent, dayKey);
+        if (bank.resting || bank.remaining < COMEBACK_WIN_COINS) {
+          return { ok: false, message: `${src.opponent}'s bank is ${bank.resting ? "broken — it rests until tomorrow" : `down to ${bank.remaining} coins today`}. Pick another rival. Nothing was started.`, duelId: null };
+        }
+      }
       if (src.wager > w.balance) {
         return {
           ok: false,
-          message: `Rematch needs ${src.wager} coins for the new stake but your balance is ${w.balance} — nothing was started and no coins moved. Sell BTC or win a duel to refill.`,
+          message: `Run it back needs ${src.wager} coins for the new stake but your balance is ${w.balance} — nothing was started and no coins moved. Sell BTC or win a duel to refill.`,
           duelId: null,
         };
       }
-      await db
-        .update(schema.wallet)
-        .set({ balance: w.balance - src.wager })
-        .where(eq(schema.wallet.id, w.id));
-      await db.insert(schema.walletTxns).values({
-        type: "duel_entry",
-        amount: -src.wager,
-        label: `Rematch vs ${src.opponent} — same stakes (${src.durationLabel})`,
-      });
+      // Series bookkeeping. A cancelled room (void before accept)
+      // never became a series game — running it back just opens a
+      // fresh series.
+      let seriesId = src.seriesId;
+      let gameNumber = 1;
+      let seriesLabel = "Game 1 of a new best-of-3 series";
+      if (src.resultReason !== "cancelled") {
+        if (!seriesId) {
+          seriesId = `series-${src.id}`;
+          await db
+            .update(schema.duels)
+            .set({ seriesId, gameNumber: 1 })
+            .where(eq(schema.duels.id, src.id));
+        }
+        const games = allDuels.filter((d) => d.seriesId === seriesId || d.id === src.id);
+        const state = seriesState(games);
+        if (state.decided) {
+          seriesId = null; // fresh series, stamped from the new duel id below
+          gameNumber = 1;
+          seriesLabel = `New best-of-3 series — ${state.seriesWinner === "you" ? "you" : src.opponent} took the last one ${state.yourWins}–${state.oppWins}`;
+        } else {
+          gameNumber = state.nextGameNumber;
+          seriesLabel = state.isDecider
+            ? `The Decider — series tied ${state.yourWins}–${state.oppWins}`
+            : `Series game ${gameNumber} — you ${state.yourWins}, ${src.opponent} ${state.oppWins}`;
+        }
+      }
+      let bounty: ReturnType<typeof bountyForNewDuel> = null;
+      if (!comeback && !titleGame) {
+        const check = standardCreationCheck(allDuels, src.opponent, src.wager, w.balance, await botStackOf(ctx, src.opponent));
+        if ("refusal" in check) return { ok: false, message: check.refusal, duelId: null };
+        bounty = check.bounty;
+      }
+      const escrowTotal = src.wager + (bounty?.holder === "you" ? bounty.coins : 0);
+      if (escrowTotal > 0) {
+        await db
+          .update(schema.wallet)
+          .set({ balance: w.balance - escrowTotal })
+          .where(eq(schema.wallet.id, w.id));
+        await db.insert(schema.walletTxns).values({
+          type: "duel_entry",
+          amount: -escrowTotal,
+          label: `Run it back vs ${src.opponent} — ${seriesLabel.toLowerCase()} (${src.wager} coins)${bounty?.holder === "you" ? ` · includes your ${bounty.coins}-coin streak bounty escrow` : ""}`,
+        });
+      }
       const inserted = await db
         .insert(schema.duels)
         .values({
           opponent: src.opponent,
           wager: src.wager,
-          durationLabel: src.durationLabel,
+          durationLabel: "3 min sprint",
           status: "open",
+          phase: "open",
+          seriesId,
+          gameNumber,
+          buyingPower: DUEL_BUYING_POWER,
+          yourCash: DUEL_BUYING_POWER,
+          oppCash: DUEL_BUYING_POWER,
+          kind: titleGame ? "title" : comeback ? "comeback" : "standard",
+          titleKind: titleGame ? src.titleKind : null,
+          bountyCoins: bounty?.coins ?? 0,
+          bountyHolder: bounty?.holder ?? null,
+          acceptDeadlineAt: new Date(now + 30_000),
         })
         .returning({ id: schema.duels.id });
       const newId = inserted[0]?.id ?? null;
       if (newId == null) {
-        return { ok: false, message: "The rematch room didn't open — try again.", duelId: null };
+        return { ok: false, message: "The next game didn't open — try again.", duelId: null };
       }
-      // The bot rival accepts immediately (it is a bot — always
-      // available): matched escrow on record, duel goes live.
-      const fresh = await db
-        .select()
-        .from(schema.duels)
-        .where(eq(schema.duels.id, newId));
-      const nd = fresh[0];
-      if (nd) {
-        await recordBotEscrow(ctx, nd);
+      if (!seriesId) {
         await db
           .update(schema.duels)
-          .set({ status: "active" })
+          .set({ seriesId: `series-${newId}` })
           .where(eq(schema.duels.id, newId));
+      }
+      const fresh = await loadDuel(ctx, newId);
+      const begun = fresh ? await beginSealedOpening(ctx, fresh) : null;
+      if (!begun) {
+        // Bot stack came up short between the check and the accept:
+        // void the new game and refund your escrow in full.
+        if (escrowTotal > 0) {
+          const walletNow = await db.select().from(schema.wallet);
+          const wn = walletNow[0];
+          if (wn) {
+            await db.update(schema.wallet).set({ balance: wn.balance + escrowTotal }).where(eq(schema.wallet.id, wn.id));
+            await db.insert(schema.walletTxns).values({
+              type: "duel_refund",
+              amount: escrowTotal,
+              label: `Run it back vs ${src.opponent} cancelled — its stack couldn't cover the escrow, your stake refunded`,
+            });
+          }
+        }
+        await db.update(schema.duels).set({ status: "void", phase: "done", resultReason: "cancelled", payoutCoins: escrowTotal, completedAt: new Date() }).where(eq(schema.duels.id, newId));
+        ctx.invalidateQueries();
+        const stack = await botStackOf(ctx, src.opponent);
+        return {
+          ok: false,
+          message: `${src.opponent} (BOT) has ${(stack ?? 0).toLocaleString()} coins in its stack — it cannot cover the ${src.wager}-coin stake, so the next game can't start. Your escrow was refunded in full.`,
+          duelId: null,
+        };
       }
       ctx.invalidateQueries();
       return {
         ok: true,
-        message: `Rematch on — you vs ${src.opponent}, ${src.wager} coins each, pot ${src.wager * 2}. Only the new ${src.wager}-coin stake was charged; the finished duel stays settled.`,
+        message: titleGame
+          ? `Run it back — ${seriesLabel}. Title fight vs ${src.opponent} (BOT), free best-of-3 for the belt. Secret pick is live.`
+          : comeback
+            ? `Run it back — Comeback room vs ${src.opponent}, free entry, win pays ${COMEBACK_WIN_COINS} coins, no MMR at stake. Secret pick is live.`
+            : `Run it back — ${seriesLabel}. You vs ${src.opponent}, ${src.wager} coins each, pot ${src.wager * 2}${bounty ? bounty.holder === "opponent" ? `, plus ${src.opponent}'s ${bounty.coins}-coin bounty` : `, plus your ${bounty.coins}-coin bounty escrow` : ""}. Only the new stake was charged; secret pick is live.`,
         duelId: newId,
       };
     },
   }),
+
+  // ---------- Trade Journal (Trade tab, trade-history header) ----------
+  // The realized-P&L scorecard: a pure read over the full trade
+  // record + wallet ledger (see computeTradeJournal). No write
+  // path exists on this action — opening the journal, filtering
+  // it, and tapping through to a Coach's Review move no coins.
+  getTradeJournal: defineAction({
+    description: "Load the Trade Journal realized-P&L scorecard: closed BTC trades FIFO-matched to their buys (the Coach's Review walk) with coin amounts from the wallet ledger — win rate, profit factor, average, best/worst closed trade, per-Detroit-day realized P&L, and the closed-trade list. Aggregates stay null until 3 closed trades exist; open BTC is excluded. Read-only — moves no coins.",
+    request: z.object({}),
+    response: tradeJournalResponse,
+    async handler(ctx): Promise<TradeJournalResponse> {
+      const db = ctx.db<typeof schema>();
+      const [tradeRows, txnRows, positionRows] = await Promise.all([
+        db.select().from(schema.trades).orderBy(asc(schema.trades.id)),
+        db.select().from(schema.walletTxns).orderBy(asc(schema.walletTxns.id)),
+        db.select().from(schema.positions),
+      ]);
+      const hasOpenBtc = positionRows.some(
+        (p) => p.symbol.toUpperCase() === "BTC" && p.qty > 0,
+      );
+      return computeTradeJournal(tradeRows, txnRows, hasOpenBtc);
+    },
+  }),
+  // ---------- Receipts Wall (Profile row → sheet) ----------
+  // The pick-streak / Pattern Hunter / season-milestone receipts,
+  // derived read-only from the stored record (see loadReceipts):
+  // already-settled Daily Picks only — this read never settles a
+  // pick — and season rows as stored, never created or closed.
+  getReceipts: defineAction({
+    description: "Load the Receipts Wall derivations that need the full record: longest correct Daily Pick streak from already-settled picks only (never settles a pick), best Pattern Hunter day, and highest season milestone reached. Read-only — nothing stored, no coins move; a category with no real event returns null.",
+    request: z.object({}),
+    response: receiptsResponse,
+    async handler(ctx): Promise<ReceiptsResponse> {
+      return loadReceipts(ctx);
+    },
+  }),
+  // ---------- Personal Records + Tiered Medals (Profile row → sheet) ----------
+  // Read-only derivation (see derivePersonalRecords): settled
+  // picks only, stored season rows only, freeze walk records
+  // nothing. pending_moments compares against the moment
+  // snapshot; reading never claims or writes.
+  getPersonalRecords: defineAction({
+    description: "Load the eight Personal Records with gold/silver/bronze tiers and exact next-tier gaps, derived read-only from the real record (finished duels, FIFO closed trades, settled Daily Picks, Pattern Hunter days, season points, play streak), plus any unclaimed new-PR or tier-up moments. Nothing stored, no coins move.",
+    request: z.object({}),
+    response: personalRecordsResponse,
+    async handler(ctx): Promise<PersonalRecordsResponse> {
+      return loadPersonalRecords(ctx);
+    },
+  }),
+  // The one-time moment claim, fired when Profile opens with
+  // moments pending. Advances only the moment snapshot row under
+  // a version guard, so the moment shows exactly once; no coins
+  // or record rows move.
+  claimPersonalRecordMoments: defineAction({
+    description: "Claim any pending Personal Records moments (new PR or medal tier-up) exactly once for the Profile-open celebration, advancing only the moment snapshot bookkeeping. No coins or game record rows move.",
+    request: z.object({}),
+    response: claimRecordMomentsResponse,
+    async handler(ctx): Promise<ClaimRecordMomentsResponse> {
+      return claimPersonalRecordMoments(ctx);
+    },
+  }),
+  // ---------- Free Season Track (Home row → sheet; Profile flair) ----------
+  getSeasonState: defineAction({
+    description:
+      "Load the Free Season Track: the current 14-Detroit-day season (points derived from finished duels, quest claims, settled Daily Picks, answered Pattern Hunter rounds, and BTC sales inside the window), its 10 free milestones with claim states, past seasons with final standings, and earned season flair. Free-only — no premium track, points cannot be bought.",
+    request: z.object({}),
+    response: seasonStateResponse,
+    async handler(ctx): Promise<SeasonStateResponse> {
+      return loadSeasonState(ctx);
+    },
+  }),
+
+  claimSeasonMilestone: defineAction({
+    description:
+      "Claim one earned Free Season Track milestone by the player's own tap: coin prizes pay once through the wallet ledger (house-paid), the flair milestone grants the season flair for Profile and title history. Locked or already-claimed milestones refuse and pay nothing; nothing auto-pays.",
+    request: z.object({
+      season: z.number().int().min(1).max(999),
+      milestoneId: z.string().trim().min(1).max(10),
+    }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const milestone = SEASON_MILESTONES.find(
+        (m) => m.id === args.milestoneId,
+      );
+      if (!milestone) {
+        return {
+          ok: false,
+          message: "That milestone isn't on the season track. Nothing was paid.",
+        };
+      }
+      const db = ctx.db<typeof schema>();
+      const rows = await ensureSeasons(ctx);
+      const row = rows.find((r) => r.id === args.season);
+      if (!row) {
+        return {
+          ok: false,
+          message: `Season ${args.season} isn't on the record. Nothing was paid.`,
+        };
+      }
+      const claims = await db.select().from(schema.seasonClaims);
+      if (
+        claims.some(
+          (c) => c.seasonId === row.id && c.milestoneId === milestone.id,
+        )
+      ) {
+        return {
+          ok: false,
+          message: `Season ${row.id} milestone "${milestone.name}" was already claimed — it pays once. Nothing was paid again.`,
+        };
+      }
+      const pts = await computeSeasonPoints(
+        ctx,
+        row.startDayKey,
+        row.endDayKey,
+      );
+      const points = row.finalPoints ?? pts.total;
+      if (points < milestone.threshold) {
+        return {
+          ok: false,
+          message: `Locked: "${milestone.name}" needs ${milestone.threshold} Season Points — you have ${points} in Season ${row.id}, ${milestone.threshold - points} to go. Nothing was paid.`,
+        };
+      }
+      const walletRows = await db.select().from(schema.wallet);
+      const w = walletRows[0];
+      if (!w) return { ok: false, message: "Wallet not initialized." };
+      const profileRows = await db.select().from(schema.playerProfile);
+      const handle = profileRows[0]?.handle?.trim() || "You";
+      const isFlair = milestone.id === SEASON_FLAIR_MILESTONE;
+      const isFinal = milestone.id === SEASON_FINAL_MILESTONE;
+      const label = isFlair
+        ? `Season ${row.id} flair earned — ${seasonFlairLabel(row.id)}`
+        : `Season ${row.id} milestone — ${milestone.name} (${milestone.threshold} pts)`;
+      const batch: BatchItem<"sqlite">[] = [
+        db.insert(schema.seasonClaims).values({
+          seasonId: row.id,
+          milestoneId: milestone.id,
+          rewardCoins: milestone.coins,
+        }),
+        db
+          .update(schema.wallet)
+          .set({ balance: w.balance + milestone.coins })
+          .where(eq(schema.wallet.id, w.id)),
+        db.insert(schema.walletTxns).values({
+          type: "season_reward",
+          amount: milestone.coins,
+          label,
+        }),
+      ];
+      if (isFlair || isFinal) {
+        batch.push(
+          db.insert(schema.titleHistory).values({
+            title: "season",
+            event: isFlair ? "flair_earned" : "track_completed",
+            fromKind: null,
+            fromName: null,
+            toKind: "you",
+            toName: handle,
+            opponent: null,
+            score: null,
+            amountFrom: null,
+            amountTo: points,
+            detail: isFlair
+              ? `${seasonFlairLabel(row.id)} flair earned at ${milestone.threshold} Season Points — free track, earned by playing, never bought.`
+              : `Season ${row.id} track completed at ${milestone.threshold} Season Points (${points} earned) — free track, earned by playing, never bought.`,
+          }),
+        );
+      }
+      const [firstStmt, ...restStmts] = batch;
+      if (!firstStmt) return { ok: false, message: "Nothing to claim." };
+      try {
+        await db.batch([firstStmt, ...restStmts]);
+      } catch {
+        // Unique (season_id, milestone_id) refused a second claim
+        // (a simultaneous tap won the race): the whole batch rolled
+        // back, nothing paid.
+        return {
+          ok: false,
+          message: `Season ${row.id} milestone "${milestone.name}" was already claimed — it pays once. Nothing was paid again.`,
+        };
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: isFlair
+          ? `${seasonFlairLabel(row.id)} flair is yours — it shows on your Profile and in title history. Earned, never bought.`
+          : `Season ${row.id} "${milestone.name}" claimed — +${milestone.coins} coins paid once, through your ledger. Wallet: ${w.balance + milestone.coins} coins.`,
+      };
+    },
+  }),
+
+  // ---------- Chart Bar Replay Trainer (Trade tab) ----------
+  getReplayStatus: defineAction({
+    description:
+      "Load the Bar Replay Trainer status: whether today's scored replay (one per Detroit day, small Trader Level XP, no coins) is still available or already earned, the practice-stack size and step count, and the last completed replay's practice result vs buy-and-hold.",
+    request: z.object({}),
+    response: replayStatusResponse,
+    async handler(ctx): Promise<ReplayStatusResponse> {
+      return loadReplayStatus(ctx);
+    },
+  }),
+
+  startReplay: defineAction({
+    description:
+      "Start a Bar Replay Trainer session: the server picks a random past window of real Coinbase BTC/USD hourly candles (24 shown, 12 to step through), hides its dates, and deals a 1,000-coin PRACTICE stack that is separate from the wallet — no wallet coins are won, lost, or spent. The first completed replay of a Detroit day earns small XP; later ones are practice-only.",
+    request: z.object({}),
+    response: replaySessionResponse,
+    async handler(ctx): Promise<ReplaySessionResponse> {
+      const db = ctx.db<typeof schema>();
+      const todayKey = detroitDayKey(new Date());
+      const credits = await db.select().from(schema.replayCredits);
+      const scoredEligible = !credits.some((c) => c.dayKey === todayKey);
+      const window = await fetchReplayWindow();
+      if (!window) {
+        return replayEmptyView(
+          "Couldn't reach Coinbase for historical candles — no replay started, nothing spent. Try again in a moment.",
+        );
+      }
+      // One live trainer at a time: starting fresh abandons any
+      // unfinished session (practice only — nothing is lost).
+      const actives = await db
+        .select()
+        .from(schema.replaySessions)
+        .where(eq(schema.replaySessions.status, "active"));
+      for (const a of actives) {
+        await db
+          .update(schema.replaySessions)
+          .set({ status: "abandoned" })
+          .where(eq(schema.replaySessions.id, a.id));
+      }
+      const inserted = await db
+        .insert(schema.replaySessions)
+        .values({
+          dayKey: todayKey,
+          status: "active",
+          stepIndex: 0,
+          cash: REPLAY_PRACTICE_STACK,
+          btcQty: 0,
+          candles: JSON.stringify(window),
+          calls: "[]",
+          scoredEligible: scoredEligible ? 1 : 0,
+          creditAwarded: 0,
+        })
+        .returning();
+      const row = inserted[0];
+      if (!row) {
+        return replayEmptyView(
+          "The replay couldn't start — nothing spent. Try again in a moment.",
+        );
+      }
+      ctx.invalidateQueries();
+      return replayView(
+        row,
+        scoredEligible
+          ? `Scored replay — finish all ${REPLAY_STEPS} steps to earn +${XP_PER_REPLAY_DAY} XP (once today, no coins). Practice stack only: your wallet is untouched.`
+          : "Practice-only replay — today's scored XP is already earned, so this one pays no credit. Practice stack only: your wallet is untouched.",
+      );
+    },
+  }),
+
+  stepReplay: defineAction({
+    description:
+      "Make one Bar Replay call (Buy all-in, Sell all-out, or Hold) at the last shown candle's real Coinbase close, reveal the next real hourly candle, and mark the practice stack at its close. Finishing the last step reveals the window's real dates and prices, compares the practice result with buy-and-hold over the identical window, and awards the once-per-Detroit-day XP credit if it is still unearned. Wallet coins never move.",
+    request: z.object({
+      sessionId: z.number().int().positive(),
+      call: z.enum(["buy", "sell", "hold"]),
+    }),
+    response: replaySessionResponse,
+    async handler(ctx, args): Promise<ReplaySessionResponse> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.replaySessions)
+        .where(eq(schema.replaySessions.id, args.sessionId));
+      const row = rows[0];
+      if (!row) {
+        return replayEmptyView(
+          "That replay session isn't on the record — start a fresh replay. Nothing was spent.",
+        );
+      }
+      if (row.status === "completed") {
+        return replayView(
+          row,
+          "This replay is already finished — its result and credit stand exactly as recorded.",
+        );
+      }
+      if (row.status !== "active") {
+        return replayEmptyView(
+          "That replay was abandoned when a new one started — start a fresh replay. Nothing was spent.",
+        );
+      }
+      const candles = parseReplayCandles(row.candles);
+      const current = candles[REPLAY_HISTORY - 1 + row.stepIndex];
+      const next = candles[REPLAY_HISTORY + row.stepIndex];
+      if (!current || !next || row.stepIndex >= REPLAY_STEPS) {
+        return replayEmptyView(
+          "This replay's candles are unreadable — start a fresh replay. Nothing was spent.",
+        );
+      }
+      const execPrice = current.close;
+      let cash = row.cash;
+      let btcQty = row.btcQty;
+      let note: string;
+      if (args.call === "buy") {
+        if (cash > 0.000001) {
+          const bought = cash / execPrice;
+          btcQty += bought;
+          note = `Bought ${bought.toFixed(6)} BTC with ${cash.toFixed(2)} practice coins at $${execPrice.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+          cash = 0;
+        } else {
+          note = "Buy called while already all-in — position unchanged";
+        }
+      } else if (args.call === "sell") {
+        if (btcQty > 0.00000001) {
+          const proceeds = btcQty * execPrice;
+          note = `Sold ${btcQty.toFixed(6)} BTC for ${proceeds.toFixed(2)} practice coins at $${execPrice.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+          cash += proceeds;
+          btcQty = 0;
+        } else {
+          note = "Sell called while flat — still all practice cash";
+        }
+      } else {
+        note =
+          btcQty > 0
+            ? "Held the BTC position through the next candle"
+            : "Held practice cash through the next candle";
+      }
+      const stepIndex = row.stepIndex + 1;
+      const equity = cash + btcQty * next.close;
+      const calls = [
+        ...parseReplayCalls(row.calls),
+        {
+          step: stepIndex,
+          call: args.call,
+          exec_price: execPrice,
+          revealed_close: next.close,
+          cash,
+          btc_qty: btcQty,
+          equity,
+          note,
+        } satisfies ReplayCall,
+      ];
+      const finished = stepIndex >= REPLAY_STEPS;
+      if (!finished) {
+        const updated = await db
+          .update(schema.replaySessions)
+          .set({ stepIndex, cash, btcQty, calls: JSON.stringify(calls) })
+          .where(eq(schema.replaySessions.id, row.id))
+          .returning();
+        const nextRow = updated[0];
+        if (!nextRow) {
+          return replayEmptyView(
+            "That step didn't save — try the call again. Nothing was spent.",
+          );
+        }
+        ctx.invalidateQueries();
+        return replayView(
+          nextRow,
+          `${note}. Next candle closed at $${next.close.toLocaleString("en-US", { maximumFractionDigits: 2 })} — practice stack marked at ${equity.toFixed(2)}.`,
+        );
+      }
+      // Final candle: settle the practice result, compare with
+      // buy-and-hold over the identical window, and claim today's
+      // XP credit exactly once (unique day_key). The credit insert
+      // and the session completion ride one batch; if the credit
+      // was already earned today the batch refuses and the session
+      // completes practice-only instead — no second credit, ever.
+      const cut = candles[REPLAY_HISTORY - 1]!;
+      const finalEquity = equity;
+      const buyHoldEquity =
+        (REPLAY_PRACTICE_STACK * next.close) / cut.close;
+      const todayKey = detroitDayKey(new Date());
+      const completion = {
+        status: "completed" as const,
+        stepIndex,
+        cash,
+        btcQty,
+        calls: JSON.stringify(calls),
+        finalEquity,
+        buyHoldEquity,
+        completedAt: new Date(),
+      };
+      let creditAwarded = false;
+      try {
+        await db.batch([
+          db.insert(schema.replayCredits).values({
+            dayKey: todayKey,
+            sessionId: row.id,
+            xp: XP_PER_REPLAY_DAY,
+          }),
+          db
+            .update(schema.replaySessions)
+            .set({ ...completion, creditAwarded: 1 })
+            .where(eq(schema.replaySessions.id, row.id)),
+        ]);
+        creditAwarded = true;
+      } catch {
+        await db
+          .update(schema.replaySessions)
+          .set({ ...completion, creditAwarded: 0 })
+          .where(eq(schema.replaySessions.id, row.id));
+      }
+      const finalRows = await db
+        .select()
+        .from(schema.replaySessions)
+        .where(eq(schema.replaySessions.id, row.id));
+      const finalRow = finalRows[0];
+      if (!finalRow) {
+        return replayEmptyView(
+          "The replay finished but its result couldn't be read back — check the trainer status. No wallet coins moved.",
+        );
+      }
+      ctx.invalidateQueries();
+      return replayView(
+        finalRow,
+        creditAwarded
+          ? `Replay complete — +${XP_PER_REPLAY_DAY} XP earned for today's scored replay. Practice stack only: no wallet coins won, lost, or spent.`
+          : "Replay complete — practice-only, so no XP credit (today's scored replay was already earned). No wallet coins won, lost, or spent.",
+      );
+    },
+  }),
+
+  // Order Book Depth — "Buyers vs Sellers" (Trade tab sheet).
+  // Read-only snapshot of the real Coinbase BTC-USD level-2 book,
+  // aggregated server-side into price buckets. Nothing is stored,
+  // no coins or orders move, and a failed fetch returns ok:false
+  // with empty buckets — levels are never invented or replayed.
+  getOrderBook: defineAction({
+    description:
+      "Fetch a read-only snapshot of the real Coinbase BTC-USD level-2 order book, aggregated into price buckets (best bid/ask, spread, depth totals, biggest walls). Moves no coins or orders.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      snapshot_at: z.string().nullable(),
+      sequence: z.number().nullable(),
+      best_bid: z.number().nullable(),
+      best_ask: z.number().nullable(),
+      mid: z.number().nullable(),
+      spread_usd: z.number().nullable(),
+      spread_pct: z.number().nullable(),
+      bucket_width: z.number().nullable(),
+      buckets_per_side: z.number(),
+      bid_total_btc: z.number(),
+      ask_total_btc: z.number(),
+      bid_levels: z.number(),
+      ask_levels: z.number(),
+      // "bids" | "asks" | "even" — which side stacks more BTC in the
+      // shown buckets (within 10% counts as even). Null when no book.
+      lean: z.enum(["bids", "asks", "even"]).nullable(),
+      bids: z.array(
+        z.object({
+          price_low: z.number(),
+          price_high: z.number(),
+          btc: z.number(),
+          usd: z.number(),
+          orders: z.number(),
+          levels: z.number(),
+          is_wall: z.boolean(),
+        }),
+      ),
+      asks: z.array(
+        z.object({
+          price_low: z.number(),
+          price_high: z.number(),
+          btc: z.number(),
+          usd: z.number(),
+          orders: z.number(),
+          levels: z.number(),
+          is_wall: z.boolean(),
+        }),
+      ),
+    }),
+    async handler() {
+      const BUCKETS = 10;
+      const empty = (message: string) => ({
+        ok: false,
+        message,
+        snapshot_at: null,
+        sequence: null,
+        best_bid: null,
+        best_ask: null,
+        mid: null,
+        spread_usd: null,
+        spread_pct: null,
+        bucket_width: null,
+        buckets_per_side: BUCKETS,
+        bid_total_btc: 0,
+        ask_total_btc: 0,
+        bid_levels: 0,
+        ask_levels: 0,
+        lean: null,
+        bids: [],
+        asks: [],
+      });
+      type Level = { price: number; size: number; orders: number };
+      let rawBids: Level[] = [];
+      let rawAsks: Level[] = [];
+      let sequence: number | null = null;
+      try {
+        const res = await fetch(
+          "https://api.exchange.coinbase.com/products/BTC-USD/book?level=2",
+          { headers: { accept: "application/json", "user-agent": "paper-trading-league" } },
+        );
+        if (!res.ok) {
+          return empty(
+            `Coinbase order book returned ${res.status} — no snapshot to show. Nothing was invented to fill the gap.`,
+          );
+        }
+        const json = (await res.json()) as {
+          sequence?: number;
+          bids?: unknown;
+          asks?: unknown;
+        };
+        const parse = (v: unknown): Level[] => {
+          if (!Array.isArray(v)) return [];
+          const out: Level[] = [];
+          for (const row of v) {
+            if (!Array.isArray(row) || row.length < 2) continue;
+            const price = Number(row[0]);
+            const size = Number(row[1]);
+            const orders = Number(row[2] ?? 0);
+            if (Number.isFinite(price) && price > 0 && Number.isFinite(size) && size > 0) {
+              out.push({ price, size, orders: Number.isFinite(orders) ? orders : 0 });
+            }
+          }
+          return out;
+        };
+        rawBids = parse(json.bids).sort((a, b) => b.price - a.price);
+        rawAsks = parse(json.asks).sort((a, b) => a.price - b.price);
+        sequence = typeof json.sequence === "number" ? json.sequence : null;
+      } catch {
+        return empty(
+          "Couldn't reach the Coinbase order book — no snapshot to show. Nothing was invented to fill the gap.",
+        );
+      }
+      const bestBid = rawBids[0]?.price;
+      const bestAsk = rawAsks[0]?.price;
+      if (bestBid == null || bestAsk == null || bestAsk <= bestBid) {
+        return empty("Coinbase sent no usable BTC-USD book — no snapshot to show.");
+      }
+      const snapshot_at = new Date().toISOString();
+      const mid = (bestBid + bestAsk) / 2;
+      const spread = bestAsk - bestBid;
+      // Bucket width ≈ 0.05% of mid, snapped up to a clean step so
+      // bucket edges land on round dollar lines.
+      const steps = [1, 2, 5, 10, 25, 50, 100, 250, 500];
+      const target = mid * 0.0005;
+      const width = steps.find((s) => s >= target) ?? 500;
+      const aggregate = (levels: Level[], anchorPrice: number, dir: 1 | -1) => {
+        const anchorIdx = Math.floor(anchorPrice / width);
+        const buckets = Array.from({ length: BUCKETS }, (_, i) => {
+          const idx = anchorIdx + dir * i;
+          return {
+            price_low: idx * width,
+            price_high: (idx + 1) * width,
+            btc: 0,
+            usd: 0,
+            orders: 0,
+            levels: 0,
+            is_wall: false,
+          };
+        });
+        for (const lv of levels) {
+          const idx = Math.floor(lv.price / width);
+          const slot = dir === 1 ? idx - anchorIdx : anchorIdx - idx;
+          if (slot < 0 || slot >= BUCKETS) {
+            if ((dir === 1 && idx > anchorIdx + BUCKETS) || (dir === -1 && idx < anchorIdx - BUCKETS)) break;
+            continue;
+          }
+          const b = buckets[slot]!;
+          b.btc += lv.size;
+          b.usd += lv.price * lv.size;
+          b.orders += lv.orders;
+          b.levels += 1;
+        }
+        let wall = 0;
+        for (let i = 1; i < buckets.length; i++) {
+          if (buckets[i]!.btc > buckets[wall]!.btc) wall = i;
+        }
+        if (buckets[wall]!.btc > 0) buckets[wall]!.is_wall = true;
+        return buckets;
+      };
+      const bids = aggregate(rawBids, bestBid, -1);
+      const asks = aggregate(rawAsks, bestAsk, 1);
+      const bidTotal = bids.reduce((s, b) => s + b.btc, 0);
+      const askTotal = asks.reduce((s, b) => s + b.btc, 0);
+      const ratio = askTotal > 0 ? bidTotal / askTotal : bidTotal > 0 ? Infinity : 1;
+      const lean: "bids" | "asks" | "even" =
+        ratio >= 1.1 ? "bids" : ratio <= 1 / 1.1 ? "asks" : "even";
+      return {
+        ok: true,
+        message: "Coinbase BTC-USD level-2 snapshot loaded.",
+        snapshot_at,
+        sequence,
+        best_bid: bestBid,
+        best_ask: bestAsk,
+        mid,
+        spread_usd: spread,
+        spread_pct: (spread / mid) * 100,
+        bucket_width: width,
+        buckets_per_side: BUCKETS,
+        bid_total_btc: bidTotal,
+        ask_total_btc: askTotal,
+        bid_levels: bids.reduce((s, b) => s + b.levels, 0),
+        ask_levels: asks.reduce((s, b) => s + b.levels, 0),
+        lean,
+        bids,
+        asks,
+      };
+    },
+  }),
+
 } satisfies ActionsModule;

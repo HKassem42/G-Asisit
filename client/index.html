@@ -3,17 +3,44 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
-    <meta name="color-scheme" content="light dark" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#050507" />
     <!-- Empty inline icon: stops the browser fetching /favicon.ico, which
          lives outside the space's routes and fails auth. -->
     <link rel="icon" href="data:," />
-    <title>G-Asisit Trading Dashboard</title>
+    <title>Paper Trading League Game</title>
+    <!-- Launch screen: true black from the first paint, no white
+         flash. React replaces this placeholder on mount. -->
+    <style>
+      html, body { background: #050507; margin: 0; }
+      .launch {
+        position: fixed; inset: 0; background: #050507;
+        display: grid; place-items: center;
+      }
+      .launch-coin {
+        width: 54px; height: 54px; border-radius: 50%;
+        background: radial-gradient(circle at 35% 30%, #fff3c4, #ffc93c 55%, #e0a800);
+        box-shadow: 0 0 0 3px #e0a800, 0 12px 32px rgba(0,0,0,0.6);
+        animation: launch-pulse 1.1s ease-in-out infinite;
+      }
+      @keyframes launch-pulse {
+        0%, 100% { transform: scale(1); opacity: 0.85; }
+        50% { transform: scale(1.08); opacity: 1; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .launch-coin { animation: none; }
+      }
+    </style>
     <script src="./src/main.tsx" type="module"></script>
   </head>
   <body>
     <div
       data-generated-space-root=""
       data-generated-space-slug="g-asisit-trading-dashboard"
-    ></div>
+    >
+      <div class="launch" role="status" aria-label="Loading the league">
+        <div class="launch-coin" aria-hidden="true"></div>
+      </div>
+    </div>
   </body>
 </html>
