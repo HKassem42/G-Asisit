@@ -225,6 +225,34 @@
       "when": 1797572508270,
       "tag": "0032_personal_record_moment_baseline",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1797830764837,
+      "tag": "0033_journal_trade_tags",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1797831823604,
+      "tag": "0034_bot_reactions_mute",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1797920030144,
+      "tag": "0035_quest_reroll_and_weekly_quest_claims",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1798089193084,
+      "tag": "0036_trailing_stops_and_chart_drawings",
+      "breakpoints": true
     }
   ]
 }

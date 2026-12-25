@@ -22,6 +22,7 @@ type AvatarId,
 type RingColorId
 } from "./avatars";
 import { Belt3D, Coin3D, CoinStack3D, Crown3D, DivisionMedallion3D, Lock3D, Medal3D, RichestCrown3D, Trophy3D } from "./objects";
+import { ArenaBackdrop, playCue, setSoundEnabled, useLeadFlip, useSoundEnabled, type BtcDirection } from "./arena";
 
 // Form inputs take their limits from the actions' request schemas
 // (platform v29): spread the matching field onto each input instead
@@ -40,7 +41,10 @@ type PatternLibrary = ApiResponse<typeof api, "getPatternLibrary">;
 type LeagueActivity = ApiResponse<typeof api, "getLeagueActivity">;
 type LeagueEntry = LeagueActivity["entries"][number];
 type PowerRankings = ApiResponse<typeof api, "getPowerRankings">;
+type LeagueRecordBook = ApiResponse<typeof api, "getLeagueRecordBook">;
+type LeagueRecordEntry = LeagueRecordBook["entries"][number];
 type DivisionState = ApiResponse<typeof api, "getDivisionState">;
+type WeekRecap = ApiResponse<typeof api, "getWeekRecap">;
 type PowerRow = PowerRankings["rows"][number];
 type TraderLevel = ApiResponse<typeof api, "getTraderLevel">;
 type DailyPickState = ApiResponse<typeof api, "getDailyPick">;
@@ -573,7 +577,10 @@ type IconName =
   | "candles"
   | "gear"
   | "share"
-  | "list";
+  | "list"
+  | "ruler"
+  | "pencil"
+  | "chat";
 
 const ICON_PATHS: Record<IconName, ReactNode> = {
   home: (
@@ -727,6 +734,26 @@ const ICON_PATHS: Record<IconName, ReactNode> = {
       <circle cx="4.6" cy="6.2" r="1.15" fill="currentColor" stroke="none" />
       <circle cx="4.6" cy="12" r="1.15" fill="currentColor" stroke="none" />
       <circle cx="4.6" cy="17.8" r="1.15" fill="currentColor" stroke="none" />
+    </>
+  ),
+  ruler: (
+    <>
+      <path d="m3.5 16.5 13-13 4 4-13 13z" />
+      <path d="m8 12 1.8 1.8M11 9l1.8 1.8M14 6l1.8 1.8" />
+    </>
+  ),
+  pencil: (
+    <>
+      <path d="m14.5 4.5 5 5L8 21H3v-5z" />
+      <path d="m12.5 6.5 5 5" />
+    </>
+  ),
+  chat: (
+    <>
+      <path d="M20.5 12.6a8.5 7.6 0 0 1-12.4 6.7L3.5 20.5l1.3-4.3A8.5 7.6 0 1 1 20.5 12.6z" />
+      <circle cx="8.2" cy="12.4" r="1.1" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12.4" r="1.1" fill="currentColor" stroke="none" />
+      <circle cx="15.8" cy="12.4" r="1.1" fill="currentColor" stroke="none" />
     </>
   ),
 };
@@ -1146,7 +1173,7 @@ function HomeTitles({
         }}
       >
         <span className="flex items-center gap-3">
-          <Belt3D size={80} />
+          <span className="object-alive"><Belt3D size={80} /></span>
           <span className="min-w-0 flex-1">
             <span className="flex items-center justify-between gap-2">
               <span className="font-display font-extrabold" style={{ color: "var(--gold)" }}>
@@ -1198,7 +1225,7 @@ function HomeTitles({
         }}
       >
         <span className="flex items-center gap-3">
-          <RichestCrown3D size={72} />
+          <span className="object-alive"><RichestCrown3D size={72} /></span>
           <span className="min-w-0 flex-1">
             <span className="flex items-center justify-between gap-2">
               <span className="font-display font-extrabold" style={{ color: "var(--gold)" }}>
@@ -1563,6 +1590,93 @@ const GAUNTLET_STATE_PILL: Record<GauntletPathRound["state"], { label: string; s
   expired: { label: "Expired", style: { background: "var(--surface3)", color: "var(--dim)" } },
 };
 
+type GauntletScout = GauntletState["scouting"][number];
+
+// Mini scouting card for one seeded rival — real record only:
+// published habit, today's bank, average duel score (the Power
+// Rankings' average; no-history when they have no scored
+// meetings, never zero-filled), your head-to-head W–L and last
+// meeting, and power rank. First meetings read honestly. The
+// button taps through to the full Tale of the Tape.
+function GauntletScoutCard({
+  scout,
+  onOpenScout,
+}: {
+  scout: GauntletScout;
+  onOpenScout: (name: string) => void;
+}) {
+  const last = scout.last_meeting;
+  return (
+    <div
+      className="mt-2.5 rounded-2xl p-3"
+      style={{ background: "rgba(139,123,216,0.12)", boxShadow: "inset 0 0 0 1px var(--violet)" }}
+      role="group"
+      aria-label={`Scouting ${scout.name} (BOT): ${scout.style}. ${scout.habit} Bank ${scout.bank_remaining} of ${scout.bank_total} today. ${scout.avg_score != null ? `Average duel score ${scout.avg_score.toFixed(1)} across ${scout.scored_games} scored ${scout.scored_games === 1 ? "duel" : "duels"}.` : "No scored duels yet — average duel score is no-history, never zero-filled."} ${scout.meetings === 0 ? "First meeting — no history yet." : `Your head-to-head: ${scout.your_wins} wins, ${scout.your_losses} losses.`} ${scout.power_rank != null ? `Power rank #${scout.power_rank}.` : "Provisional in the Power Rankings — ranked at 3 finished duels."}`}
+    >
+      <div className="flex items-center gap-2.5">
+        <AvatarFace avatarId={botAvatarId(scout.name)} ring={botRingHex(scout.name)} size={36} />
+        <div className="min-w-0 flex-1">
+          <p className="font-display text-[13px] leading-tight font-extrabold break-words">
+            {scout.name}
+            <BotTag />
+            <span className="mono ml-1.5 text-[10px] font-bold text-[#c9bdf5]">{scout.style}</span>
+          </p>
+          <p className="text-xs leading-snug break-words text-[var(--dim)]">{scout.habit}</p>
+        </div>
+      </div>
+      <div className="mono mt-2.5 grid grid-cols-3 gap-2 text-center">
+        <div className="rounded-xl bg-[var(--surface2)] px-1 py-2">
+          <p className="text-[13px] font-black">{scout.bank_remaining}/{scout.bank_total}</p>
+          <p className="text-[9px] font-bold tracking-wide text-[var(--dim)] uppercase">Bank today</p>
+        </div>
+        <div className="rounded-xl bg-[var(--surface2)] px-1 py-2">
+          <p className="text-[13px] font-black">{scout.avg_score != null ? scout.avg_score.toFixed(1) : "No history"}</p>
+          <p className="text-[9px] font-bold tracking-wide text-[var(--dim)] uppercase">Avg duel score</p>
+        </div>
+        <div className="rounded-xl bg-[var(--surface2)] px-1 py-2">
+          <p className={`font-black break-words ${scout.power_rank != null ? "text-[13px]" : "text-[11px] leading-[18px]"}`}>{scout.power_rank != null ? `#${scout.power_rank}` : "Provisional"}</p>
+          <p className="text-[9px] font-bold tracking-wide text-[var(--dim)] uppercase">Power rank</p>
+        </div>
+      </div>
+      {scout.meetings === 0 ? (
+        <p className="mt-2 text-[13px] leading-relaxed font-semibold">
+          First meeting — no history yet.{" "}
+          <span className="font-normal text-[var(--dim)]">
+            {scout.avg_score != null
+              ? "No head-to-head and no last meeting against you yet — the average above is their real scored record. Nothing is projected."
+              : "No head-to-head, no last meeting, and no average to show — nothing is projected."}
+          </span>
+        </p>
+      ) : (
+        <p className="mt-2 text-[13px] leading-relaxed">
+          <span className="font-bold">Your head-to-head: {scout.your_wins}W–{scout.your_losses}L</span>
+          {last ? (
+            <span className="text-[var(--dim)]">
+              {" "}· Last meeting {fmtDate(last.at)}: {last.you_won ? "you won" : `${scout.name} won`}
+              {last.your_points != null && last.opp_points != null
+                ? ` ${fmtPoints(last.your_points)} – ${fmtPoints(last.opp_points)} pts`
+                : last.your_score != null && last.opp_score != null
+                  ? ` (scores ${last.your_score.toFixed(1)} – ${last.opp_score.toFixed(1)})`
+                  : ""}
+              .
+            </span>
+          ) : null}
+        </p>
+      )}
+      <button
+        type="button"
+        onClick={() => onOpenScout(scout.name)}
+        aria-label={`Open the full Tale of the Tape vs ${scout.name} (BOT)`}
+        className="mono mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-full py-2 text-[11px] font-black text-[#c9bdf5]"
+        style={{ background: "var(--surface2)", boxShadow: "inset 0 0 0 1px var(--violet)" }}
+      >
+        Full Tale of the Tape
+        <Icon name="chevron" size={13} />
+      </button>
+    </div>
+  );
+}
+
 function GauntletSheet({
   state,
   youAvatarId,
@@ -1571,6 +1685,7 @@ function GauntletSheet({
   onEnterDuel,
   refresh,
   showToast,
+  onOpenScout,
 }: {
   state: GauntletState;
   youAvatarId: string;
@@ -1579,8 +1694,16 @@ function GauntletSheet({
   onEnterDuel: (duelId: number) => void;
   refresh: () => void;
   showToast: (s: string) => void;
+  onOpenScout: (name: string) => void;
 }) {
   const [notice, setNotice] = useState<string | null>(null);
+  // Which seeded rival's mini scouting card is open (tap a rival
+  // row to scout them; tap again to close). Read-only.
+  const [scoutName, setScoutName] = useState<string | null>(null);
+  const scoutOf = (name: string) =>
+    state.scouting.find((x) => x.name.trim().toLowerCase() === name.trim().toLowerCase());
+  const toggleScout = (name: string) =>
+    setScoutName((prev) => (prev === name ? null : name));
   const now = useNowTick(true, 1000);
   // Server-clock offset, re-anchored whenever a fresh state lands.
   const offsetRef = useRef(0);
@@ -1715,18 +1838,27 @@ function GauntletSheet({
                     </div>
                   </div>
                   <p className="font-display text-sm font-black text-[var(--dim)]" aria-hidden>VS</p>
-                  <div className="flex min-w-0 items-center justify-end gap-2 text-right">
-                    <div className="min-w-0">
-                      <p className="font-display text-[13px] leading-tight font-extrabold break-words">
+                  <button
+                    type="button"
+                    onClick={() => toggleScout(round.opponent)}
+                    aria-expanded={scoutName === round.opponent}
+                    aria-label={`Scout ${round.opponent} (BOT), seed #${round.opponent_seed}, your ${round.label.toLowerCase()} opponent — habit, bank, average duel score, head-to-head and power rank from the real record`}
+                    className="flex min-w-0 items-center justify-end gap-2 rounded-2xl text-right"
+                  >
+                    <span className="min-w-0">
+                      <span className="font-display block text-[13px] leading-tight font-extrabold break-words">
                         {round.opponent}
                         <BotTag />
-                      </p>
-                      <p className="mono text-[10px] leading-snug font-semibold break-words text-[var(--dim)]">
+                      </span>
+                      <span className="mono block text-[10px] leading-snug font-semibold break-words text-[var(--dim)]">
                         Seed #{round.opponent_seed} · {round.opponent_basis}
-                      </p>
-                    </div>
+                      </span>
+                      <span className="mono block text-[10px] leading-snug font-black text-[#c9bdf5]">
+                        {scoutName === round.opponent ? "Hide scouting ▾" : "Scout ▸"}
+                      </span>
+                    </span>
                     <AvatarFace avatarId={botAvatarId(round.opponent)} ring={botRingHex(round.opponent)} size={36} />
-                  </div>
+                  </button>
                 </div>
                 {round.your_points != null && round.opp_points != null ? (
                   <p className="mono mt-2 text-center text-[11px] font-bold text-[var(--dim)]">
@@ -1737,6 +1869,9 @@ function GauntletSheet({
                     Voided and refunded — replay this round before Sunday midnight
                   </p>
                 ) : null}
+                {scoutName === round.opponent && scoutOf(round.opponent) ? (
+                  <GauntletScoutCard scout={scoutOf(round.opponent)!} onOpenScout={onOpenScout} />
+                ) : null}
               </div>
             </div>
           );
@@ -1746,20 +1881,32 @@ function GauntletSheet({
       <p className={`${labelCls} mt-5`}>Seeded &amp; awaiting</p>
       <div className={`${cardCls} divide-y divide-[var(--border)] px-3.5`}>
         {state.awaiting.map((s) => (
-          <div key={s.seed} className="flex items-center gap-2.5 py-2.5">
-            <AvatarFace avatarId={botAvatarId(s.name)} ring={botRingHex(s.name)} size={32} />
-            <div className="min-w-0 flex-1">
-              <p className="font-display text-[13px] leading-tight font-extrabold break-words">
-                {s.name}
-                <BotTag />
-              </p>
-              <p className="mono text-[10px] leading-snug font-semibold break-words text-[var(--dim)]">
-                Seed #{s.seed} · {s.basis}
-              </p>
-            </div>
-            <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2 py-0.5 text-[10px] font-black text-[var(--dim)] uppercase">
-              Awaiting
-            </span>
+          <div key={s.seed} className="py-2.5">
+            <button
+              type="button"
+              onClick={() => toggleScout(s.name)}
+              aria-expanded={scoutName === s.name}
+              aria-label={`Scout ${s.name} (BOT), seed #${s.seed}, awaiting — habit, bank, average duel score, head-to-head and power rank from the real record`}
+              className="flex w-full items-center gap-2.5 text-left"
+            >
+              <AvatarFace avatarId={botAvatarId(s.name)} ring={botRingHex(s.name)} size={32} />
+              <span className="min-w-0 flex-1">
+                <span className="font-display block text-[13px] leading-tight font-extrabold break-words">
+                  {s.name}
+                  <BotTag />
+                </span>
+                <span className="mono block text-[10px] leading-snug font-semibold break-words text-[var(--dim)]">
+                  Seed #{s.seed} · {s.basis} ·{" "}
+                  <span className="font-black text-[#c9bdf5]">{scoutName === s.name ? "Hide scouting ▾" : "Scout ▸"}</span>
+                </span>
+              </span>
+              <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2 py-0.5 text-[10px] font-black text-[var(--dim)] uppercase">
+                Awaiting
+              </span>
+            </button>
+            {scoutName === s.name && scoutOf(s.name) ? (
+              <GauntletScoutCard scout={scoutOf(s.name)!} onOpenScout={onOpenScout} />
+            ) : null}
           </div>
         ))}
         <div className="flex items-center gap-2.5 py-2.5">
@@ -1780,6 +1927,17 @@ function GauntletSheet({
       <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
         Only your path is played. The awaiting rivals hold their seeds — no
         bot-vs-bot scores or results are invented to fill the bracket.
+      </p>
+
+      <p className={`${labelCls} mt-5`}>Scouting path</p>
+      <p className="rounded-2xl bg-[var(--surface2)] px-3.5 py-3 text-sm leading-relaxed font-semibold" role="status">
+        {state.path_line}
+      </p>
+      <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+        Tap any seeded rival to scout them — habit, bank, average duel
+        score, head-to-head and power rank, all from the real record.
+        Scouting is read-only: entry, stakes and the quarter rule are
+        unchanged.
       </p>
 
       {notice ? (
@@ -2651,7 +2809,7 @@ function LeagueTitles({
         }}
       >
         <span className="flex justify-center">
-          <RichestCrown3D size={96} />
+          <span className="object-alive"><RichestCrown3D size={96} /></span>
         </span>
         <span className="mono mt-1 block text-[11px] font-bold tracking-[0.18em] uppercase" style={{ color: "var(--gold)" }}>
           Richest Crown
@@ -2687,7 +2845,7 @@ function LeagueTitles({
           boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.4)",
         }}
       >
-        <Belt3D size={64} />
+        <span className="object-alive"><Belt3D size={64} /></span>
         <span className="min-w-0 flex-1">
           <span className="font-display block font-extrabold break-words">
             Champion Belt — {belt.holder_is_you ? "You" : belt.holder_name}
@@ -2951,7 +3109,10 @@ function TitleCeremonyOverlay({
 }) {
   const reduced = usePrefersReducedMotion();
   const [skipped, setSkipped] = useState(false);
+  const [armed, setArmed] = useState(!reduced);
   const crownRef = useRef<HTMLDivElement | null>(null);
+  const ceremonyRootRef = useRef<HTMLDivElement | null>(null);
+  const ceremonyTlRef = useRef<{ complete: () => void; revert: () => void } | null>(null);
   const isCrown = ceremony.kind === "crown_won" || ceremony.kind === "crown_lost";
   const respectful =
     ceremony.kind === "belt_lost" ||
@@ -2959,28 +3120,82 @@ function TitleCeremonyOverlay({
     ceremony.kind === "belt_returned" ||
     ceremony.kind === "crown_lost";
 
-  // Crown spring drop: 32px, stiffness 300, damping 22.
+  // Modern Arena Night 2: ceremonies run on an Anime.js timeline
+  // (lazy-imported, ceremonies only). Tap-to-skip completes the
+  // timeline; on complete/skip/unmount we revert() so no inline
+  // transform is ever retained (a retained transform traps
+  // position:fixed sheets). Reduced motion = the CSS fade family
+  // only, no timeline. Title bell rings once for a won title.
   useEffect(() => {
-    if (!isCrown || reduced || skipped) return;
-    const el = crownRef.current;
-    if (!el) return;
-    const cancel = animateSpring({
-      from: -32,
-      to: 0,
-      stiffness: 300,
-      damping: 22,
-      onUpdate: (y) => {
-        el.style.transform = `translateY(${y}px)`;
-      },
-      onDone: () => {
-        el.style.transform = "";
-      },
-    });
+    if (
+      ceremony.kind === "new_champion" ||
+      ceremony.kind === "still_champion" ||
+      ceremony.kind === "crown_won"
+    ) {
+      playCue("bell");
+    }
+    if (reduced) {
+      setArmed(false);
+      return;
+    }
+    let cancelled = false;
+    const root = ceremonyRootRef.current;
+    if (!root) return;
+    const target = (name: string) =>
+      root.querySelector<HTMLElement>(`[data-ceremony="${name}"]`);
+    const object = target("object");
+    const headline = target("headline");
+    const lineEl = target("line");
+    const buttons = target("buttons");
+    const disarm = () => setArmed(false);
+    void import("animejs")
+      .then(({ createTimeline }) => {
+        if (cancelled) return;
+        const tl = createTimeline({
+          defaults: { ease: "outExpo" },
+          onComplete: () => {
+            tl.revert();
+            disarm();
+          },
+        });
+        ceremonyTlRef.current = tl;
+        if (object) {
+          tl.add(
+            object,
+            isCrown
+              ? { opacity: [0, 1], translateY: [-32, 0], duration: 620, ease: "outBack" }
+              : { opacity: [0, 1], translateY: [respectful ? 18 : 120, 0], duration: respectful ? 700 : 650 },
+            120,
+          );
+        }
+        if (headline) {
+          tl.add(
+            headline,
+            { opacity: [0, 1], scale: [respectful ? 1 : 1.15, 1], duration: 560 },
+            respectful ? 260 : 520,
+          );
+        }
+        if (lineEl) {
+          tl.add(lineEl, { opacity: [0, 1], translateY: [10, 0], duration: 460 }, respectful ? 420 : 820);
+        }
+        if (buttons) {
+          tl.add(
+            buttons,
+            { opacity: [0, 1], translateY: [14, 0], duration: 420 },
+            ceremony.kind === "new_champion" ? 1750 : 950,
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) disarm();
+      });
     return () => {
-      cancel();
-      el.style.transform = "";
+      cancelled = true;
+      ceremonyTlRef.current?.revert();
+      ceremonyTlRef.current = null;
     };
-  }, [isCrown, reduced, skipped, ceremony.historyId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ceremony.historyId, reduced]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -3026,45 +3241,47 @@ function TitleCeremonyOverlay({
       : ceremony.kind === "still_champion"
         ? `${playerName} defended the Champion Belt in Paper Trading League — defense #${ceremony.defenses} vs ${opp} (BOT)${score}. Earned. Never bought.`
         : `${playerName} holds the Richest Crown in Paper Trading League — ${(ceremony.amountTo ?? 0).toLocaleString()} coins, past ${opp} (BOT)'s ${(ceremony.amountFrom ?? 0).toLocaleString()}. Earned. Never bought.`;
-  const buttonsCls =
-    ceremony.kind === "new_champion" ? "ceremony-buttons-in" : "ceremony-buttons-fast";
 
   return (
     <div
-      className={`ceremony-dim fixed inset-0 z-[90] ${skipped ? "ceremony-skipped" : ""}`}
+      ref={ceremonyRootRef}
+      className={`ceremony-dim fixed inset-0 z-[90] ${skipped ? "ceremony-skipped" : ""} ${armed && !skipped ? "ceremony-armed" : ""}`}
       role="dialog"
       aria-modal="true"
       aria-label={`${headline}. ${line}`}
-      onClick={() => setSkipped(true)}
+      onClick={() => {
+        setSkipped(true);
+        setArmed(false);
+        ceremonyTlRef.current?.complete();
+      }}
       style={{ background: "rgba(3,3,6,0.88)" }}
     >
       <div className="mx-auto flex h-full w-full max-w-[430px] flex-col items-center justify-center overflow-y-auto px-6 py-8 text-center">
-        <div className={respectful ? "ceremony-fade-900" : ceremony.kind === "still_champion" ? "ceremony-fade-1400" : undefined}>
+        <div>
           {isCrown ? (
-            <div ref={crownRef} className="ceremony-sheen ceremony-sheen-early mx-auto w-fit rounded-full px-3 py-1">
+            <div ref={crownRef} data-ceremony="object" className="object-alive ceremony-sheen ceremony-sheen-early mx-auto w-fit rounded-full px-3 py-1">
               <RichestCrown3D size={130} />
             </div>
           ) : (
-            <div
-              className={`mx-auto w-fit ${ceremony.kind === "new_champion" ? "ceremony-belt-rise" : ""}`}
-            >
-              <div className={`ceremony-sheen rounded-full px-3 py-1 ${ceremony.kind === "still_champion" ? "ceremony-sheen-early" : ""}`}>
+            <div data-ceremony="object" className="mx-auto w-fit">
+              <div className={`object-alive ceremony-sheen rounded-full px-3 py-1 ${ceremony.kind === "still_champion" ? "ceremony-sheen-early" : ""}`}>
                 <Belt3D size={140} />
               </div>
             </div>
           )}
           <h2
-            className={`font-display mt-4 text-[34px] leading-none font-black tracking-tight ${ceremony.kind === "new_champion" ? "ceremony-name-in" : ""}`}
+            data-ceremony="headline"
+            className="font-display display-outline mt-4 text-[34px] leading-none font-black tracking-tight"
             style={{ color: respectful ? "var(--text)" : "var(--gold)" }}
           >
             {headline}
           </h2>
-          <p className={`mt-3 text-[16px] leading-relaxed font-semibold ${ceremony.kind === "new_champion" ? "ceremony-line-in" : ""}`}>
+          <p data-ceremony="line" className="mt-3 text-[16px] leading-relaxed font-semibold">
             {line}
           </p>
 
           {ceremony.kind === "new_champion" || ceremony.kind === "still_champion" ? (
-            <div className={`mt-4 flex flex-wrap items-center justify-center gap-2 ${ceremony.kind === "new_champion" ? "ceremony-line-in" : ""}`}>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
               {ceremony.xp > 0 ? <CeremonyChip gold>+{ceremony.xp} XP</CeremonyChip> : null}
               <CeremonyChip>
                 {ceremony.kind === "still_champion" ? (
@@ -3089,7 +3306,7 @@ function TitleCeremonyOverlay({
           {(ceremony.kind === "new_champion" || ceremony.kind === "still_champion") &&
           ceremony.challenger ? (
             <div
-              className={`mt-5 rounded-[var(--radius)] px-4 py-3.5 text-left ${ceremony.kind === "new_champion" ? "ceremony-line-in-late" : ""}`}
+              className="mt-5 rounded-[var(--radius)] px-4 py-3.5 text-left"
               style={{
                 background: "linear-gradient(160deg, #241a05 0%, #11151f 55%)",
                 boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.45)",
@@ -3113,7 +3330,8 @@ function TitleCeremonyOverlay({
           ) : null}
 
           <div
-            className={`mt-6 flex w-full flex-col gap-2.5 ${buttonsCls}`}
+            data-ceremony="buttons"
+            className="mt-6 flex w-full flex-col gap-2.5"
             onClick={(e) => e.stopPropagation()}
           >
             {ceremony.kind === "new_champion" ? (
@@ -5531,6 +5749,23 @@ type LimitOrder = ApiResponse<typeof api, "getLimitOrders">["orders"][number];
 // other leg cancels in the same step) or when the player cancels.
 type Bracket = NonNullable<ApiResponse<typeof api, "getBracket">["bracket"]>;
 
+// The active trailing stop on the open BTC position (Trade chart),
+// or null. Same storage rule as the bracket: a stored row is an
+// active stop; the server deletes the row when it fills, when the
+// player cancels, or when any other trade dissolves it. The
+// high-water mark and stop persist server-side, so a reload shows
+// the ratcheted stop, never a reset one.
+type TrailingStop = NonNullable<
+  ApiResponse<typeof api, "getTrailingStop">["trailing_stop"]
+>;
+
+// A saved chart drawing (Trade chart): a horizontal ray or a
+// trendline anchored to real candle closes by time + price, so it
+// renders at the same prices across ranges and reloads. Local
+// chart job only — drawings place no orders and move no coins.
+type ChartDrawing = ApiResponse<typeof api, "getChartDrawings">["drawings"][number];
+type DrawTool = "ray" | "trendline";
+
 // A limit order touches when the live price crosses INTO its level
 // between two consecutive live spot reads: a buy fills on a cross
 // down to at-or-below the level, a sell on a cross up to at-or-above
@@ -5554,13 +5789,21 @@ function useCandles(range: CandleRange, limit?: number, enabled = true) {
       api.getBtcCandles(limit != null ? { range, limit } : { range }),
     staleTime: 60_000,
     enabled,
+    // A failed candle fetch comes back as data (ok:false), not a
+    // query error, so nothing would retry it on its own — keep
+    // re-asking every 15s until Coinbase answers again instead of
+    // leaving the fallback box up until the next manual refresh.
+    refetchInterval: (query) =>
+      query.state.data?.ok === false || query.state.data?.stale
+        ? 15_000
+        : false,
   });
 }
 
 // ---------- indicator settings (persisted server-side on the
 // player card via updateIndicatorSettings; getState returns them) --
 type IndicatorSettings = NonNullable<State["profile"]>["indicator_settings"];
-type IndicatorSection = "ema" | "rsi" | "macd" | "bb" | "stoch" | "vwap" | "fib";
+type IndicatorSection = "ema" | "rsi" | "macd" | "bb" | "stoch" | "vwap" | "fib" | "st" | "adx" | "cloud";
 
 const DEFAULT_INDICATOR_SETTINGS: IndicatorSettings = {
   emaOn: true,
@@ -5588,6 +5831,21 @@ const DEFAULT_INDICATOR_SETTINGS: IndicatorSettings = {
   // hourly candles.
   fibOn: false,
   fibLookback: 168,
+  // Supertrend factory setup (mirrors the server defaults): band
+  // off, classic ATR(10) × 3.0 on closed hourly candles.
+  stOn: false,
+  stPeriod: 10,
+  stMultiplier: 3,
+  // ADX factory setup (mirrors the server defaults): pane off,
+  // classic Wilder period 14 on closed hourly candles.
+  adxOn: false,
+  adxPeriod: 14,
+  // Ichimoku Cloud factory setup (mirrors the server defaults):
+  // cloud off, classic 9 / 26 / 52 on closed hourly candles.
+  cloudOn: false,
+  cloudTenkan: 9,
+  cloudKijun: 26,
+  cloudSenkou: 52,
 };
 
 // Labels ALWAYS carry the live settings — never a bare "RSI".
@@ -5614,6 +5872,18 @@ const vwapLabel = (s: IndicatorSettings) =>
 // The Fib chip always names its lookback in closed hourly candles
 // ("Fib·168" = the last week) — the lookback IS the setting.
 const fibLabel = (s: IndicatorSettings) => `Fib·${s.fibLookback}`;
+// The Supertrend chip always names its ATR period and multiplier
+// ("ST·10·3.0") — those two numbers ARE the band.
+const stLabel = (s: IndicatorSettings) =>
+  `ST·${s.stPeriod}·${s.stMultiplier.toFixed(1)}`;
+// The ADX chip always names its Wilder period ("ADX·14") — the
+// period IS the setting, so a bare "ADX" would hide it.
+const adxLabel = (s: IndicatorSettings) => `ADX·${s.adxPeriod}`;
+// The Cloud chip always names its three periods ("Cloud·9·26·52")
+// — Tenkan, Kijun and Senkou ARE the cloud, so a bare "Cloud"
+// would hide which one is drawn.
+const cloudLabel = (s: IndicatorSettings) =>
+  `Cloud·${s.cloudTenkan}·${s.cloudKijun}·${s.cloudSenkou}`;
 
 function BtcSparkline() {
   const q = useCandles("24H");
@@ -6390,6 +6660,453 @@ function fibPlainRead(fib: FibResult): string {
   return "Price is above the 0.786 level — most of the down-swing has retraced; levels are watched prices, not promises.";
 }
 
+// ---------- Supertrend (Trade chart, main-chart overlay) ----------
+// A trailing band that rides under price in an uptrend and over
+// it in a downtrend, flipping sides only when an hourly candle
+// CLOSES through it. Computed ENTIRELY from real Coinbase HOURLY
+// candles, CLOSED only — the still-forming hour never counts, so
+// the band can never repaint mid-hour; it moves once, at the
+// close. The ATR inside it is the Risk Planner's own Wilder ATR
+// (wilderAtrSeries below — one implementation, two consumers):
+// true range = max(high−low, |high−prevClose|, |low−prevClose|),
+// first ATR = simple mean of the first `period` true ranges,
+// then ATR = (ATR·(period−1) + TR) / period. Per closed candle:
+//   hl2        = (high + low) / 2
+//   basicUpper = hl2 + multiplier·ATR
+//   basicLower = hl2 − multiplier·ATR
+//   finalUpper = basicUpper if basicUpper < finalUpper[prev] or
+//                close[prev] > finalUpper[prev], else finalUpper[prev]
+//   finalLower = basicLower if basicLower > finalLower[prev] or
+//                close[prev] < finalLower[prev], else finalLower[prev]
+// (the ratchet: each final band only tightens toward price until
+// a close through it resets it — the classic TradingView form).
+// Direction starts on the first ATR candle (close at/above hl2 =
+// uptrend, band = finalLower; below = downtrend, band =
+// finalUpper); after that, an uptrend flips down when a close
+// lands below finalLower, a downtrend flips up when a close
+// lands above finalUpper. Pure derivation from the fetched
+// candles — nothing is stored beyond the on/off + period +
+// multiplier settings, and drawing the band places no order and
+// moves no coins. Too few closed candles for the period means no
+// band at all, never a shorter ATR wearing the period's name.
+
+// Wilder ATR aligned to the candle array (null until the first
+// `period` true ranges exist, i.e. index `period`). The ATR Risk
+// Planner reads its last value from this same series, so the
+// planner and the Supertrend can never disagree on what ATR is.
+function wilderAtrSeries(
+  closed: Candle[],
+  period: number,
+): Array<number | null> {
+  const out: Array<number | null> = new Array(closed.length).fill(null);
+  if (period < 1 || closed.length < period + 1) return out;
+  const trueRange = (i: number) => {
+    const c = closed[i]!;
+    const prevClose = closed[i - 1]!.close;
+    return Math.max(
+      c.high - c.low,
+      Math.abs(c.high - prevClose),
+      Math.abs(c.low - prevClose),
+    );
+  };
+  let atr = 0;
+  for (let i = 1; i <= period; i++) atr += trueRange(i);
+  atr /= period;
+  out[period] = atr;
+  for (let i = period + 1; i < closed.length; i++) {
+    atr = (atr * (period - 1) + trueRange(i)) / period;
+    out[i] = atr;
+  }
+  return out;
+}
+
+type SupertrendPoint = {
+  t: number; // epoch seconds the closed hourly candle started
+  value: number; // the band level for that candle
+  direction: "up" | "down"; // up = band under price (uptrend side)
+};
+
+type SupertrendResult = {
+  period: number;
+  multiplier: number;
+  points: SupertrendPoint[]; // one per closed candle with an ATR
+  current: number; // band at the newest closed candle
+  direction: "up" | "down";
+  atr: number; // Wilder ATR at the newest closed candle
+  // Newest hourly candle's close (the still-forming hour included)
+  // — the price the plain-words read compares against the band,
+  // from the same fetch. The band itself never uses it.
+  price: number;
+  // Signed distance of that price from the band, % of the band.
+  priceDistPct: number;
+  asOfSec: number; // close of the newest closed hourly candle
+  candleCount: number; // closed hourly candles the band ran on
+  formingExcluded: boolean;
+  // Epoch seconds the current direction began (the flip candle's
+  // start), or the first band candle if it never flipped.
+  directionSinceT: number;
+};
+
+function computeSupertrend(
+  hourly: Candle[],
+  period: number,
+  multiplier: number,
+  nowMs: number,
+): SupertrendResult | null {
+  const nowSec = Math.floor(nowMs / 1000);
+  const closed = hourly
+    .filter((c) => c.t + 3600 <= nowSec)
+    .sort((a, b) => a.t - b.t);
+  if (closed.length < period + 1 || hourly.length === 0) return null;
+  const atrs = wilderAtrSeries(closed, period);
+  const points: SupertrendPoint[] = [];
+  let finalUpper = 0;
+  let finalLower = 0;
+  let direction: "up" | "down" = "up";
+  let directionSinceT = 0;
+  let lastAtr = 0;
+  for (let i = 0; i < closed.length; i++) {
+    const atr = atrs[i];
+    if (atr == null || !(atr > 0)) continue;
+    const c = closed[i]!;
+    const hl2 = (c.high + c.low) / 2;
+    const basicUpper = hl2 + multiplier * atr;
+    const basicLower = hl2 - multiplier * atr;
+    if (points.length === 0) {
+      finalUpper = basicUpper;
+      finalLower = basicLower;
+      direction = c.close >= hl2 ? "up" : "down";
+      directionSinceT = c.t;
+    } else {
+      const prevClose = closed[i - 1]!.close;
+      finalUpper =
+        basicUpper < finalUpper || prevClose > finalUpper
+          ? basicUpper
+          : finalUpper;
+      finalLower =
+        basicLower > finalLower || prevClose < finalLower
+          ? basicLower
+          : finalLower;
+      if (direction === "up" && c.close < finalLower) {
+        direction = "down";
+        directionSinceT = c.t;
+      } else if (direction === "down" && c.close > finalUpper) {
+        direction = "up";
+        directionSinceT = c.t;
+      }
+    }
+    lastAtr = atr;
+    points.push({
+      t: c.t,
+      value: direction === "up" ? finalLower : finalUpper,
+      direction,
+    });
+  }
+  const last = points[points.length - 1];
+  if (!last) return null;
+  const price = hourly[hourly.length - 1]!.close;
+  return {
+    period,
+    multiplier,
+    points,
+    current: last.value,
+    direction: last.direction,
+    atr: lastAtr,
+    price,
+    priceDistPct: ((price - last.value) / last.value) * 100,
+    asOfSec: closed[closed.length - 1]!.t + 3600,
+    candleCount: closed.length,
+    formingExcluded: hourly.some((c) => c.t + 3600 > nowSec),
+    directionSinceT,
+  };
+}
+
+// The plain-words read for the gear sheet: which side of the band
+// price is on, how far, and what a flip would take. A price that
+// has poked through the band inside the still-forming hour is
+// named as exactly that — the flip only counts on the close, so
+// the band on the chart has not moved and will not until then.
+function supertrendPlainRead(st: SupertrendResult): string {
+  const dist = `${Math.abs(st.priceDistPct).toFixed(2)}%`;
+  if (st.direction === "up") {
+    return st.price >= st.current
+      ? `Price is ${dist} above the band — the uptrend side. The band trails under price and only flips if an hourly candle closes below it.`
+      : `Price has dipped ${dist} below the band inside the still-forming hour — the band has not flipped. It only flips if this hour closes below it.`;
+  }
+  return st.price <= st.current
+    ? `Price is ${dist} below the band — the downtrend side. The band caps price from above and only flips if an hourly candle closes above it.`
+    : `Price has poked ${dist} above the band inside the still-forming hour — the band has not flipped. It only flips if this hour closes above it.`;
+}
+
+// ---------- Ichimoku Cloud (Trade chart, main-chart overlay) --
+// The classic cloud, computed ENTIRELY from real Coinbase HOURLY
+// candles, CLOSED only — the still-forming hour never counts, so
+// the cloud can never repaint mid-hour; it moves once, at the
+// close. Midpoint math, no shortcuts:
+//   Tenkan-sen  = (highest high + lowest low over tenkan closed
+//                  hourly candles) / 2
+//   Kijun-sen   = same midpoint over kijun candles
+//   Senkou A    = (Tenkan + Kijun) / 2
+//   Senkou B    = midpoint over senkou candles
+// Displacement is honest: both spans are plotted kijun candles
+// FORWARD of the candle they were computed on, so the cloud under
+// the newest closed candle was computed kijun closed candles ago
+// from closed history only. Points carry the PLOT candle's time
+// (the display candle the cloud sits under); the live read names
+// the calculation candle too, so every number can be hand-checked
+// against the raw Coinbase candles. Pure derivation — nothing is
+// stored beyond the on/off + period settings, and drawing the
+// cloud places no order and moves no coins. Too few closed
+// candles to compute the displaced cloud under the newest closed
+// candle (senkou + kijun) means no result at all, never a shorter
+// midpoint wearing the period's name.
+
+type CloudPoint = {
+  t: number; // epoch seconds the PLOT hourly candle started
+  spanA: number;
+  spanB: number;
+};
+
+type CloudResult = {
+  tenkanPeriod: number;
+  kijunPeriod: number;
+  senkouPeriod: number;
+  points: CloudPoint[];
+  tenkan: number; // Tenkan-sen at the newest closed candle
+  kijun: number; // Kijun-sen at the newest closed candle
+  spanA: number; // displaced spans under the newest closed candle
+  spanB: number;
+  top: number;
+  bottom: number;
+  // "green" when Span A sits on/above Span B (support below
+  // price), "red" when Span A is under Span B (resistance above).
+  color: "green" | "red";
+  price: number; // newest candle close (the forming hour's last)
+  position: "above" | "inside" | "below";
+  calcT: number; // start of the candle the current spans were computed on
+  asOfSec: number; // close time of the newest closed candle
+  candleCount: number;
+  formingExcluded: boolean;
+};
+
+function computeIchimoku(
+  hourly: Candle[],
+  tenkanPeriod: number,
+  kijunPeriod: number,
+  senkouPeriod: number,
+  nowMs: number,
+): CloudResult | null {
+  const nowSec = Math.floor(nowMs / 1000);
+  const closed = hourly
+    .filter((c) => c.t + 3600 <= nowSec)
+    .sort((a, b) => a.t - b.t);
+  // The cloud under the newest closed candle is computed kijun
+  // candles earlier and needs a full senkou midpoint there.
+  if (closed.length < senkouPeriod + kijunPeriod || hourly.length === 0)
+    return null;
+  const midpoint = (endIdx: number, period: number): number | null => {
+    if (endIdx - period + 1 < 0) return null;
+    let hi = -Infinity;
+    let lo = Infinity;
+    for (let i = endIdx - period + 1; i <= endIdx; i++) {
+      const c = closed[i]!;
+      if (c.high > hi) hi = c.high;
+      if (c.low < lo) lo = c.low;
+    }
+    return (hi + lo) / 2;
+  };
+  const points: CloudPoint[] = [];
+  for (let plot = 0; plot < closed.length; plot++) {
+    const calc = plot - kijunPeriod;
+    if (calc < 0) continue;
+    const t = midpoint(calc, tenkanPeriod);
+    const k = midpoint(calc, kijunPeriod);
+    const b = midpoint(calc, senkouPeriod);
+    if (t == null || k == null || b == null) continue;
+    points.push({ t: closed[plot]!.t, spanA: (t + k) / 2, spanB: b });
+  }
+  const lastIdx = closed.length - 1;
+  const tenkan = midpoint(lastIdx, tenkanPeriod);
+  const kijun = midpoint(lastIdx, kijunPeriod);
+  const current = points[points.length - 1];
+  if (tenkan == null || kijun == null || !current) return null;
+  const top = Math.max(current.spanA, current.spanB);
+  const bottom = Math.min(current.spanA, current.spanB);
+  const price = hourly[hourly.length - 1]!.close;
+  return {
+    tenkanPeriod,
+    kijunPeriod,
+    senkouPeriod,
+    points,
+    tenkan,
+    kijun,
+    spanA: current.spanA,
+    spanB: current.spanB,
+    top,
+    bottom,
+    color: current.spanA >= current.spanB ? "green" : "red",
+    price,
+    position: price > top ? "above" : price < bottom ? "below" : "inside",
+    calcT: closed[lastIdx - kijunPeriod]!.t,
+    asOfSec: closed[lastIdx]!.t + 3600,
+    candleCount: closed.length,
+    formingExcluded: hourly.some((c) => c.t + 3600 > nowSec),
+  };
+}
+
+// The plain-words read for the gear sheet and Read My Chart:
+// where price sits against the displaced cloud, with the exact
+// top and bottom. Green cloud under price reads as support, red
+// cloud over price as resistance, price inside the cloud as no
+// clear trend — the classic reading, stated as a read, not a
+// promise.
+function cloudPlainRead(cloud: CloudResult): string {
+  const range = `$${fmtPrice(cloud.bottom)} – $${fmtPrice(cloud.top)}`;
+  if (cloud.position === "above")
+    return `Price is above the ${cloud.color} cloud (${range}) — the cloud sits under price as support, and the trend read is up while price holds over it.`;
+  if (cloud.position === "below")
+    return `Price is below the ${cloud.color} cloud (${range}) — the cloud caps price from above as resistance, and the trend read is down while price stays under it.`;
+  return `Price is inside the ${cloud.color} cloud (${range}) — no clear trend; the cloud is the battleground until price closes out of it.`;
+}
+
+// ---------- ADX trend strength (Trade chart, sub-chart pane) ----
+// Wilder's Average Directional Index with its +DI / −DI lines,
+// computed ENTIRELY from real Coinbase HOURLY candles, CLOSED only
+// — the still-forming hour never counts, so the lines can never
+// repaint mid-hour; they move once, at the close. Classic Wilder
+// math, no shortcuts:
+//   +DM = high−prevHigh when that beats prevLow−low and is > 0
+//   −DM = prevLow−low when that beats high−prevHigh and is > 0
+//   TR  = max(high−low, |high−prevClose|, |low−prevClose|)
+// The first smoothed TR / +DM / −DM are the SUMS of the first
+// `period` values; after that each is Wilder-smoothed:
+//   smoothed = smoothed − smoothed/period + today's value
+//   +DI = 100·smoothed(+DM)/smoothed(TR), −DI likewise
+//   DX  = 100·|+DI − −DI| / (+DI + −DI)
+// The first ADX is the simple mean of the first `period` DX
+// values; after that ADX = (ADX·(period−1) + DX) / period.
+// Pure derivation from the fetched candles — nothing is stored
+// beyond the on/off + period settings, and drawing the pane
+// places no order and moves no coins. Too few closed candles to
+// seed the first ADX (2·period) means no result at all, never a
+// shorter smoothing wearing the period's name.
+
+type AdxPoint = {
+  t: number; // epoch seconds the closed hourly candle started
+  adx: number | null; // null until the first ADX seeds
+  plusDi: number;
+  minusDi: number;
+};
+
+type AdxResult = {
+  period: number;
+  points: AdxPoint[]; // one per closed candle from the first DI
+  adx: number; // ADX at the newest closed candle
+  prevAdx: number | null; // ADX one closed candle earlier
+  plusDi: number;
+  minusDi: number;
+  asOfSec: number; // close of the newest closed hourly candle
+  candleCount: number; // closed hourly candles the math ran on
+  formingExcluded: boolean;
+};
+
+function computeAdx(
+  hourly: Candle[],
+  period: number,
+  nowMs: number,
+): AdxResult | null {
+  if (period < 2 || hourly.length === 0) return null;
+  const nowSec = Math.floor(nowMs / 1000);
+  const closed = hourly
+    .filter((c) => c.t + 3600 <= nowSec)
+    .sort((a, b) => a.t - b.t);
+  // Seeding needs `period` TR/DM values for the first DI and
+  // `period` DX values for the first ADX: 2·period closed candles.
+  if (closed.length < 2 * period) return null;
+  const points: AdxPoint[] = [];
+  let sTr = 0;
+  let sPlus = 0;
+  let sMinus = 0;
+  let dxSum = 0;
+  let dxCount = 0;
+  let adx: number | null = null;
+  for (let i = 1; i < closed.length; i++) {
+    const c = closed[i]!;
+    const prev = closed[i - 1]!;
+    const upMove = c.high - prev.high;
+    const downMove = prev.low - c.low;
+    const plusDm = upMove > downMove && upMove > 0 ? upMove : 0;
+    const minusDm = downMove > upMove && downMove > 0 ? downMove : 0;
+    const tr = Math.max(
+      c.high - c.low,
+      Math.abs(c.high - prev.close),
+      Math.abs(c.low - prev.close),
+    );
+    if (i <= period) {
+      sTr += tr;
+      sPlus += plusDm;
+      sMinus += minusDm;
+      if (i < period) continue;
+    } else {
+      sTr = sTr - sTr / period + tr;
+      sPlus = sPlus - sPlus / period + plusDm;
+      sMinus = sMinus - sMinus / period + minusDm;
+    }
+    const plusDi = sTr > 0 ? (100 * sPlus) / sTr : 0;
+    const minusDi = sTr > 0 ? (100 * sMinus) / sTr : 0;
+    const diSum = plusDi + minusDi;
+    const dx = diSum > 0 ? (100 * Math.abs(plusDi - minusDi)) / diSum : 0;
+    if (adx == null) {
+      dxSum += dx;
+      dxCount++;
+      if (dxCount === period) adx = dxSum / period;
+    } else {
+      adx = (adx * (period - 1) + dx) / period;
+    }
+    points.push({ t: c.t, adx, plusDi, minusDi });
+  }
+  const last = points[points.length - 1];
+  if (!last || last.adx == null) return null;
+  const prevPoint = points[points.length - 2];
+  return {
+    period,
+    points,
+    adx: last.adx,
+    prevAdx: prevPoint?.adx ?? null,
+    plusDi: last.plusDi,
+    minusDi: last.minusDi,
+    asOfSec: closed[closed.length - 1]!.t + 3600,
+    candleCount: closed.length,
+    formingExcluded: hourly.some((c) => c.t + 3600 > nowSec),
+  };
+}
+
+// The plain-words read for the gear sheet and Read My Chart: how
+// strong the trend is (ADX level + whether it's still building),
+// and which side is pushing harder (the +DI / −DI gap). ADX itself
+// never names the direction — the DI lines do.
+function adxPlainRead(a: AdxResult): string {
+  const dir =
+    a.plusDi > a.minusDi
+      ? "buyers pushing harder (+DI above −DI)"
+      : a.minusDi > a.plusDi
+        ? "sellers pushing harder (−DI above +DI)"
+        : "neither side pushing harder (+DI level with −DI)";
+  const trendWord =
+    a.prevAdx == null
+      ? ""
+      : a.adx > a.prevAdx
+        ? " and rising"
+        : a.adx < a.prevAdx
+          ? " and easing"
+          : " and flat";
+  if (a.adx < 20)
+    return `ADX·${a.period} reads ${a.adx.toFixed(1)} — chop: no real trend, trend tools get whipsawed here (${dir}).`;
+  if (a.adx < 25)
+    return `ADX·${a.period} reads ${a.adx.toFixed(1)}${trendWord} — a trend may be forming, but it isn't proven yet (${dir}).`;
+  return `ADX·${a.period} reads ${a.adx.toFixed(1)}${trendWord} — a real trend, ${dir}.`;
+}
+
 // ---------- Pattern Radar (Trade chart) ----------
 // A live candlestick-pattern scanner over the REAL Coinbase candles
 // in the chart's visible window. Nothing is stored: the scan is a
@@ -6619,6 +7336,29 @@ type ChartRead = {
   // Auto Fibonacci nearest level, cited only while its lines are
   // on (null when off or uncomputable) — context, never a vote.
   fib: { label: string; ratio: number; value: number; pct: number } | null;
+  // Supertrend band, cited only while it is on (null when off or
+  // uncomputable) — context, never a vote. Direction is the
+  // closed-hourly-candle side; pct is price vs the band.
+  supertrend: {
+    label: string;
+    value: number;
+    pct: number;
+    direction: "up" | "down";
+  } | null;
+  // ADX trend strength, cited only while its pane is on (null
+  // when off or uncomputable) — context, never a vote.
+  adx: { label: string; value: number; plusDi: number; minusDi: number } | null;
+  // Ichimoku Cloud position, cited only while the cloud is on
+  // (null when off or uncomputable) — context, never a vote.
+  // Top/bottom are the displaced spans under the newest closed
+  // candle; position compares the last price against them.
+  cloud: {
+    label: string;
+    position: "above" | "inside" | "below";
+    color: "green" | "red";
+    top: number;
+    bottom: number;
+  } | null;
   pattern: PatternHit | null;
   verdict: "buy" | "sell" | "wait";
   confidence: number;
@@ -6635,6 +7375,9 @@ function computeChartRead(
   hits: PatternHit[],
   vwap: VwapResult | null,
   fib: FibResult | null,
+  supertrend: SupertrendResult | null,
+  adx: AdxResult | null,
+  cloud: CloudResult | null,
 ): ChartRead | null {
   if (visible.length < 6 || full.length < 6) return null;
   const last = visible[visible.length - 1]!;
@@ -6752,6 +7495,77 @@ function computeChartRead(
       `Nearest ${fibRead.label} level is ${fmtFibRatio(fibRead.ratio)} at $${fmtPrice(fibRead.value)} — price is ${Math.abs(fibRead.pct).toFixed(1)}% ${fibRead.pct >= 0 ? "above" : "below"} it; levels are watched prices, not promises (0)`,
     );
   }
+  // Supertrend context (0 points, same discipline as VWAP/Fib):
+  // the trailing band from closed hourly candles, cited only
+  // while it is on the chart. A price poked through the band
+  // inside the forming hour is named as unflipped — the band
+  // only flips on an hourly close.
+  const stRead =
+    settings.stOn && supertrend
+      ? {
+          label: stLabel(settings),
+          value: supertrend.current,
+          pct: ((lastPrice - supertrend.current) / supertrend.current) * 100,
+          direction: supertrend.direction,
+        }
+      : null;
+  if (stRead) {
+    const pokedThrough =
+      (stRead.direction === "up" && stRead.pct < 0) ||
+      (stRead.direction === "down" && stRead.pct > 0);
+    reasons.push(
+      pokedThrough
+        ? `Your ${stRead.label} band sits at $${fmtPrice(stRead.value)} on the ${stRead.direction === "up" ? "uptrend" : "downtrend"} side — price is ${Math.abs(stRead.pct).toFixed(1)}% ${stRead.pct >= 0 ? "above" : "below"} it inside the forming hour, so the band has not flipped; it only flips on an hourly close through it (0)`
+        : `Price is ${Math.abs(stRead.pct).toFixed(1)}% ${stRead.pct >= 0 ? "above" : "below"} your ${stRead.label} band at $${fmtPrice(stRead.value)} — the ${stRead.direction === "up" ? "uptrend" : "downtrend"} side, flipped only by an hourly close through it (0)`,
+    );
+  }
+  // ADX context (0 points, same discipline as VWAP/Fib/ST): trend
+  // strength from closed hourly candles, cited only while its
+  // pane is on. It says how strong, never which way — the
+  // +DI/−DI gap in the read carries the direction.
+  const adxRead =
+    settings.adxOn && adx
+      ? {
+          label: adxLabel(settings),
+          value: adx.adx,
+          plusDi: adx.plusDi,
+          minusDi: adx.minusDi,
+        }
+      : null;
+  if (adxRead && adx) {
+    reasons.push(
+      `${adxPlainRead(adx)} ADX confirms late and says strength, not direction (0)`,
+    );
+  }
+  // Ichimoku Cloud context (0 points, same discipline as
+  // VWAP/Fib/ST/ADX): price against the displaced cloud from
+  // closed hourly candles, cited only while the cloud is on.
+  // Position uses the same last price the tally reads, so the
+  // citation can never disagree with the gear sheet's live read
+  // on the same candles.
+  const cloudRead =
+    settings.cloudOn && cloud
+      ? {
+          label: cloudLabel(settings),
+          position: (lastPrice > cloud.top
+            ? "above"
+            : lastPrice < cloud.bottom
+              ? "below"
+              : "inside") as "above" | "inside" | "below",
+          color: cloud.color,
+          top: cloud.top,
+          bottom: cloud.bottom,
+        }
+      : null;
+  if (cloudRead) {
+    reasons.push(
+      cloudRead.position === "above"
+        ? `Price is above your ${cloudRead.label} ${cloudRead.color} cloud ($${fmtPrice(cloudRead.bottom)} – $${fmtPrice(cloudRead.top)}) — the cloud sits under price as support (0)`
+        : cloudRead.position === "below"
+          ? `Price is below your ${cloudRead.label} ${cloudRead.color} cloud ($${fmtPrice(cloudRead.bottom)} – $${fmtPrice(cloudRead.top)}) — the cloud caps price as resistance (0)`
+          : `Price is inside your ${cloudRead.label} ${cloudRead.color} cloud ($${fmtPrice(cloudRead.bottom)} – $${fmtPrice(cloudRead.top)}) — no clear trend until it closes out (0)`,
+    );
+  }
   const verdict: ChartRead["verdict"] =
     score >= 3 ? "buy" : score <= -3 ? "sell" : "wait";
   const confidence =
@@ -6781,6 +7595,9 @@ function computeChartRead(
     stochK,
     vwap: vwapRead,
     fib: fibRead,
+    supertrend: stRead,
+    adx: adxRead,
+    cloud: cloudRead,
     pattern,
     verdict,
     confidence,
@@ -7073,20 +7890,11 @@ function computeAtrPlan(
     .filter((c) => c.t + 3600 <= nowSec)
     .sort((a, b) => a.t - b.t);
   // Wilder needs `period` true ranges, i.e. period+1 closed candles.
+  // The series is the shared wilderAtrSeries (Supertrend's ATR too)
+  // — the planner reads its newest value.
   if (closed.length < period + 1) return null;
-  const trueRanges: number[] = [];
-  for (let i = 1; i < closed.length; i++) {
-    const c = closed[i]!;
-    const prevClose = closed[i - 1]!.close;
-    trueRanges.push(
-      Math.max(c.high - c.low, Math.abs(c.high - prevClose), Math.abs(c.low - prevClose)),
-    );
-  }
-  let atr = trueRanges.slice(0, period).reduce((sum, v) => sum + v, 0) / period;
-  for (let i = period; i < trueRanges.length; i++) {
-    atr = (atr * (period - 1) + trueRanges[i]!) / period;
-  }
-  if (!(atr > 0)) return null;
+  const atr = lastNum(wilderAtrSeries(closed, period));
+  if (atr == null || !(atr > 0)) return null;
   const stopDistance = atr * settings.atrMultiplier;
   const formulaSize = Math.floor(
     (settings.atrRiskCoins * livePrice) / stopDistance,
@@ -7356,9 +8164,23 @@ function MarketChart({
   vwapLoading,
   fib,
   fibLoading,
+  supertrend,
+  supertrendLoading,
+  cloud,
+  cloudLoading,
+  adx,
+  adxLoading,
   entryPrice,
   entryDrawKey = 0,
   candleTheme = "classic",
+  measureOn = false,
+  trailingStop,
+  drawings,
+  drawTool = null,
+  drawPending = null,
+  onDrawTap,
+  onDeleteDrawing,
+  highlightLevel,
 }: {
   // Full fetched history (up to 300 real Coinbase candles): the
   // indicators compute over ALL of it so long periods (RSI(100),
@@ -7436,6 +8258,30 @@ function MarketChart({
   // whole swing, so no level is silently dropped off-chart.
   fib?: FibResult | null;
   fibLoading?: boolean;
+  // Supertrend band computed from the real CLOSED hourly candles
+  // (see computeSupertrend) — drawn on the main chart only while
+  // settings.stOn, mapped onto the display candles by time like
+  // VWAP. The newest closed band carries across the forming
+  // candle's slot at the same level: that is the live trailing
+  // level, and it does not move until the hour closes.
+  supertrend?: SupertrendResult | null;
+  supertrendLoading?: boolean;
+  // Ichimoku Cloud computed from the real CLOSED hourly candles
+  // (see computeIchimoku) — drawn on the main chart only while
+  // settings.cloudOn, mapped onto the display candles by plot
+  // time like Supertrend. The cloud under the forming candle is
+  // the displaced cloud computed kijun closed candles ago: it
+  // does not move until the hour closes.
+  cloud?: CloudResult | null;
+  cloudLoading?: boolean;
+  // ADX trend strength computed from the real CLOSED hourly
+  // candles (see computeAdx) — its own sub-chart pane under the
+  // oscillator pane, drawn only while settings.adxOn, mapped onto
+  // the display candles by time like Supertrend. The forming hour
+  // carries the newest closed values flat: they do not move until
+  // the hour closes.
+  adx?: AdxResult | null;
+  adxLoading?: boolean;
   // The open position's average entry (real avg_cost from stored
   // state): drawn as a solid white line with an AVG gutter tag
   // while a position is open. entryDrawKey is the fill moment's
@@ -7450,6 +8296,32 @@ function MarketChart({
   // tags, the oscillator pane, and every other surface keep the
   // locked look whatever this is set to.
   candleTheme?: CandleTheme;
+  // Chart Measure Tool (Trade tab): while on, taps replace the
+  // scrub/pin grammar — tap one visible candle, tap a second, and
+  // the box + label measure close-to-close between them from the
+  // raw Coinbase candles (never Heikin-Ashi closes). Local only:
+  // nothing is stored, no order is placed, no coins move.
+  measureOn?: boolean;
+  // The active trailing stop: drawn as a dashed red level line
+  // with a TS gutter tag naming the trail % and current stop.
+  trailingStop?: TrailingStop | null;
+  // Saved chart drawings: violet ray / trendline lines anchored
+  // by time + price, each with a tappable gutter tag that deletes
+  // it. drawTool arms the tap grammar (ray = one tap, trendline =
+  // two taps, magneted to the raw candle close); drawPending is
+  // the trendline's first anchor while it waits for the second.
+  // Measure / Draw / scrub are mutually exclusive — the parent
+  // enforces it and the chart footer states it.
+  drawings?: ChartDrawing[];
+  drawTool?: DrawTool | null;
+  drawPending?: { t: number; p: number } | null;
+  onDrawTap?: (candle: Candle) => void;
+  onDeleteDrawing?: (id: number) => void;
+  // My Levels highlight: the one level the player tapped in the
+  // Levels sheet, drawn as a bold white line + tag over its own
+  // line so the eye lands on exactly that level. Always joins the
+  // scale — the player tapped it to see it. Local chart state only.
+  highlightLevel?: { price: number; label: string } | null;
 }) {
   // Scrubbing (Robinhood grammar via 60fps): finger tracks 1:1, the
   // crosshair snaps to the nearest candle, and the parent swaps its
@@ -7464,10 +8336,47 @@ function MarketChart({
   // chart clears the pin.
   const [pinIdx, setPinIdx] = useState<number | null>(null);
   const [pinMode, setPinMode] = useState<"menu" | "alert" | "buy" | "sell">("menu");
+  // Measure points are candle timestamps (epoch seconds), first
+  // tapped = start, second tapped = end — so a candle refresh
+  // re-anchors to the same real candles instead of drifting by
+  // index, and tapping a later candle first signs the move, bars
+  // and hours negative. A third tap clears; toggling Measure off
+  // clears; a range switch (displayCount change) clears rather
+  // than re-interpreting the points on a different granularity.
+  const [measureTs, setMeasureTs] = useState<number[] | null>(null);
+  const measureTapRef = useRef<{ x: number; y: number; idx: number } | null>(null);
   useEffect(() => {
     setPinIdx(null);
     setPinMode("menu");
   }, [displayCount, chartType]);
+  useEffect(() => {
+    setMeasureTs(null);
+    measureTapRef.current = null;
+  }, [displayCount]);
+  useEffect(() => {
+    // Entering measure mode drops any scrub/pin so the Buy / Sell /
+    // Alert chips can never sit under the ruler; leaving it clears
+    // the measurement and hands the chart back to scrubbing.
+    setPinIdx(null);
+    setPinMode("menu");
+    setScrubIdx(null);
+    scrubbingRef.current = false;
+    if (!measureOn) {
+      setMeasureTs(null);
+      measureTapRef.current = null;
+    }
+  }, [measureOn]);
+  useEffect(() => {
+    // Entering Draw mode drops any scrub/pin the same way Measure
+    // does — Measure / Draw / scrub are mutually exclusive, so the
+    // Buy / Sell / Alert chips never sit under a drawing tap.
+    if (drawTool) {
+      setPinIdx(null);
+      setPinMode("menu");
+      setScrubIdx(null);
+      scrubbingRef.current = false;
+    }
+  }, [drawTool]);
   useEffect(() => {
     // scrubIdx indexes the DISPLAY window; the reported candle must
     // come from that same window (display = full.slice(start)), not
@@ -7512,6 +8421,39 @@ function MarketChart({
     return found && found.t + 3600 > c.t ? found : null;
   });
   const vwapNow = vwapOn && vwap ? vwap.current : null;
+  // Supertrend points mapped onto the display window: each display
+  // candle takes the band of the last closed hourly candle that
+  // starts inside it (for the 24H view that's the candle itself,
+  // and the forming hour carries the newest closed band at the
+  // same level; for 6-hour / daily candles it's the band at their
+  // last closed hour). Display candles older than the first band
+  // point get none — the line starts where the ATR warmed up.
+  const stOn = settings.stOn && supertrend != null;
+  const stDisplay: Array<SupertrendPoint | null> = display.map((c) => {
+    if (!stOn || !supertrend) return null;
+    let found: SupertrendPoint | null = null;
+    for (const pt of supertrend.points) {
+      if (pt.t < c.t + displayGranSec) found = pt;
+      else break;
+    }
+    return found;
+  });
+  const stNow = stOn && supertrend ? supertrend.current : null;
+  // Cloud points mapped onto the display window the same way:
+  // each display candle takes the displaced cloud of the last
+  // hourly plot slot that starts inside it (24H: the candle
+  // itself, forming hour included — that cloud was computed
+  // kijun closed candles ago and cannot repaint).
+  const cloudOn = settings.cloudOn && cloud != null;
+  const cloudDisplay: Array<CloudPoint | null> = display.map((c) => {
+    if (!cloudOn || !cloud) return null;
+    let found: CloudPoint | null = null;
+    for (const pt of cloud.points) {
+      if (pt.t < c.t + displayGranSec) found = pt;
+      else break;
+    }
+    return found;
+  });
   const lastClose = display[display.length - 1]!.close;
   const highlightSet = new Set(highlightTs ?? []);
   const highlightCount = display.filter((c) => highlightSet.has(c.t)).length;
@@ -7553,6 +8495,40 @@ function MarketChart({
     highs.push(fib.swingHigh);
     lows.push(fib.swingLow);
   }
+  // Supertrend joins the scale under the same near-level rule as
+  // VWAP (within one candle span): a wide-multiplier band far
+  // from this window's prices must not squash the candles flat —
+  // the legend still states its exact level.
+  if (stOn) {
+    const cMax1 = Math.max(...highs);
+    const cMin1 = Math.min(...lows);
+    const cSpan1 = Math.max(cMax1 - cMin1, 1);
+    for (const pt of stDisplay) {
+      if (!pt) continue;
+      if (pt.value >= cMin1 - cSpan1 && pt.value <= cMax1 + cSpan1) {
+        highs.push(pt.value);
+        lows.push(pt.value);
+      }
+    }
+  }
+  // The cloud joins the scale under the same near-level rule as
+  // VWAP/Supertrend: spans far from this window's prices must not
+  // squash the candles flat — the legend still states the exact
+  // cloud top and bottom.
+  if (cloudOn) {
+    const cMax2 = Math.max(...highs);
+    const cMin2 = Math.min(...lows);
+    const cSpan2 = Math.max(cMax2 - cMin2, 1);
+    for (const pt of cloudDisplay) {
+      if (!pt) continue;
+      for (const v of [pt.spanA, pt.spanB]) {
+        if (v >= cMin2 - cSpan2 && v <= cMax2 + cSpan2) {
+          highs.push(v);
+          lows.push(v);
+        }
+      }
+    }
+  }
   // Alert levels join the scale only when they sit within one chart
   // span of the visible candles — a level set on another range stays
   // in the bell list but never squashes this chart flat.
@@ -7574,6 +8550,28 @@ function MarketChart({
   if (bracket) {
     for (const lvl of [bracket.take_profit, bracket.stop_loss]) {
       if (lvl >= candleMin - candleSpan && lvl <= candleMax + candleSpan) {
+        highs.push(lvl);
+        lows.push(lvl);
+      }
+    }
+  }
+  // The trailing stop joins the scale under the same near-level
+  // rule: in view within one candle-span of the window, offscreen
+  // (tag only) when the trail sits far below the candles.
+  if (
+    trailingStop &&
+    trailingStop.stop_price >= candleMin - candleSpan &&
+    trailingStop.stop_price <= candleMax + candleSpan
+  ) {
+    highs.push(trailingStop.stop_price);
+    lows.push(trailingStop.stop_price);
+  }
+  // Drawing anchors join under the same rule, so a ray drawn on a
+  // nearby candle stays in view without squashing the chart for a
+  // far-away anchor from another range.
+  for (const d of drawings ?? []) {
+    for (const lvl of [d.p1, d.p2]) {
+      if (lvl != null && lvl >= candleMin - candleSpan && lvl <= candleMax + candleSpan) {
         highs.push(lvl);
         lows.push(lvl);
       }
@@ -7616,12 +8614,99 @@ function MarketChart({
     highs.push(entryPrice);
     lows.push(entryPrice);
   }
+  if (highlightLevel) {
+    highs.push(highlightLevel.price);
+    lows.push(highlightLevel.price);
+  }
   const max = Math.max(...highs);
   const min = Math.min(...lows);
   const span = Math.max(max - min, 1);
   const y = (v: number) => 8 + ((max - v) / span) * (H - 24);
   const step = PLOT / display.length;
   const bw = Math.max(3, step * 0.55);
+  // Measure derivation — always from the RAW Coinbase candles in
+  // the visible window (candles.slice(start)), even when the
+  // Heikin-Ashi type is drawing smoothed closes, so every number
+  // in the label is a real close / real volume the player can
+  // check. Move and % run start-close → end-close in tap order;
+  // bars and hours are signed the same way; volume sums every
+  // candle from the earlier to the later tap, both ends included.
+  const rawDisplay = candles.slice(start);
+  const measureAIdx =
+    measureOn && measureTs ? rawDisplay.findIndex((c) => c.t === measureTs[0]) : -1;
+  const measureBIdx =
+    measureOn && measureTs && measureTs.length === 2
+      ? rawDisplay.findIndex((c) => c.t === measureTs[1])
+      : -1;
+  const measureA = measureAIdx >= 0 ? rawDisplay[measureAIdx] : undefined;
+  const measureB = measureBIdx >= 0 ? rawDisplay[measureBIdx] : undefined;
+  const measure =
+    measureA && measureB
+      ? (() => {
+          const move = measureB.close - measureA.close;
+          const loIdx = Math.min(measureAIdx, measureBIdx);
+          const hiIdx = Math.max(measureAIdx, measureBIdx);
+          return {
+            move,
+            pct: measureA.close > 0 ? (move / measureA.close) * 100 : 0,
+            bars: measureBIdx - measureAIdx,
+            hours: (measureB.t - measureA.t) / 3600,
+            volume: rawDisplay
+              .slice(loIdx, hiIdx + 1)
+              .reduce((s, c) => s + c.volume, 0),
+            xA: measureAIdx * step + step / 2,
+            xB: measureBIdx * step + step / 2,
+            yA: y(measureA.close),
+            yB: y(measureB.close),
+          };
+        })()
+      : null;
+  useEffect(() => {
+    // A refresh that slides a measured candle out of the visible
+    // window clears the ruler instead of leaving it pointing at
+    // a candle that is no longer on screen.
+    if (
+      measureTs &&
+      (measureAIdx < 0 || (measureTs.length === 2 && measureBIdx < 0))
+    ) {
+      setMeasureTs(null);
+    }
+  }, [measureTs, measureAIdx, measureBIdx]);
+  // Drawing geometry — anchors are time + price, so a drawing
+  // lands at the same prices on every range: x comes from the
+  // anchor time against this window's first candle and spacing
+  // (an anchor from another range sits offscreen left and its
+  // line runs in from the plot edge, slope true).
+  const firstT = rawDisplay[0]?.t ?? 0;
+  const lastT = rawDisplay[rawDisplay.length - 1]?.t ?? firstT;
+  const dtSec =
+    rawDisplay.length > 1 ? Math.max(1, (lastT - firstT) / (rawDisplay.length - 1)) : 3600;
+  const xForTime = (t: number) => ((t - firstT) / dtSec) * step + step / 2;
+  const priceForTime = (d: ChartDrawing, t: number) =>
+    d.kind === "trendline" && d.t2 != null && d.p2 != null && d.t2 !== d.t1
+      ? d.p1 + ((d.p2 - d.p1) * (t - d.t1)) / (d.t2 - d.t1)
+      : d.p1;
+  const drawingShapes = (drawings ?? []).map((d) => {
+    const x1 = xForTime(d.t1);
+    const y1 = y(d.p1);
+    // Trendlines extend right through both anchors to the plot
+    // edge; rays run right from their anchor at its price. The
+    // SVG clip keeps every line inside the plot.
+    const edgeT = firstT + ((PLOT - step / 2) / step) * dtSec;
+    const edgePrice = priceForTime(d, edgeT);
+    const edgeInScale = edgePrice >= min && edgePrice <= max;
+    const tagPrice = d.kind === "ray" ? d.p1 : edgeInScale ? edgePrice : (d.p2 ?? d.p1);
+    return {
+      d,
+      x1,
+      y1,
+      x2: PLOT,
+      y2: y(edgePrice),
+      tagPrice,
+      tagY: y(tagPrice),
+      anchorInWindow: x1 >= 0 && x1 <= PLOT,
+    };
+  });
   const linePts = display
     .map((c, i) => `${(i * step + step / 2).toFixed(1)},${y(c.close).toFixed(1)}`)
     .join(" ");
@@ -7664,6 +8749,81 @@ function MarketChart({
         vwap.startSec < display[vwapFirstIdx]!.t + displayGranSec &&
         vwap.startSec >= display[0]!.t
       : false;
+  // Supertrend step path: the band holds one level per closed
+  // hour and jumps on a flip, so it draws as horizontal segments
+  // across each candle slot joined by verticals — never a diagonal
+  // pretending the level slid. Endpoint slot for the dot.
+  const stPath = (() => {
+    if (!stOn) return "";
+    let d = "";
+    let prevY: number | null = null;
+    stDisplay.forEach((pt, i) => {
+      if (!pt) {
+        prevY = null;
+        return;
+      }
+      const x0 = (i * step).toFixed(1);
+      const x1 = ((i + 1) * step).toFixed(1);
+      const yy = y(pt.value).toFixed(1);
+      d +=
+        prevY == null
+          ? `M${x0},${yy} L${x1},${yy} `
+          : `L${x0},${yy} L${x1},${yy} `;
+      prevY = pt.value;
+    });
+    return d.trim();
+  })();
+  const stDrawnIdx = stDisplay
+    .map((pt, i) => (pt ? i : -1))
+    .filter((i) => i >= 0);
+  const stLastIdx = stDrawnIdx[stDrawnIdx.length - 1];
+  // Cloud fill segments: contiguous display slots split wherever
+  // the span order flips, so each segment fills green (Span A on
+  // top) or red (Span A underneath) between the two span lines.
+  // Slot-center points, like the other overlay lines.
+  const cloudSegments: Array<{ color: "green" | "red"; pts: string }> = [];
+  if (cloudOn) {
+    let run: Array<{ i: number; a: number; b: number }> = [];
+    let runColor: "green" | "red" | null = null;
+    const flush = () => {
+      if (run.length && runColor) {
+        const topEdge = run
+          .map((r) => `${(r.i * step + step / 2).toFixed(1)},${y(r.a).toFixed(1)}`)
+          .join(" ");
+        const botEdge = [...run]
+          .reverse()
+          .map((r) => `${(r.i * step + step / 2).toFixed(1)},${y(r.b).toFixed(1)}`)
+          .join(" ");
+        cloudSegments.push({ color: runColor, pts: `${topEdge} ${botEdge}` });
+      }
+      run = [];
+      runColor = null;
+    };
+    cloudDisplay.forEach((pt, i) => {
+      if (!pt) {
+        flush();
+        return;
+      }
+      const color = pt.spanA >= pt.spanB ? "green" : "red";
+      if (runColor !== color) {
+        // Keep the flip slot in both segments so the fill meets
+        // at the crossing instead of leaving a gap.
+        const prev = run[run.length - 1];
+        flush();
+        if (prev) run = [prev];
+        runColor = color;
+      }
+      run.push({ i, a: pt.spanA, b: pt.spanB });
+    });
+    flush();
+  }
+  const cloudSpanPts = (pick: (pt: CloudPoint) => number) =>
+    cloudDisplay
+      .map((pt, i) =>
+        pt ? `${(i * step + step / 2).toFixed(1)},${y(pick(pt)).toFixed(1)}` : null,
+      )
+      .filter(Boolean)
+      .join(" ");
   const typeLabel = chartType === "candles" ? "candlestick" : chartType === "line" ? "line" : "Heikin-Ashi";
 
   // Oscillator sub-panel geometry — exactly ONE pane is drawn, the
@@ -7695,6 +8855,45 @@ function MarketChart({
     .map((v, i) => (v == null || i < start ? null : `${((i - start) * step + step / 2).toFixed(1)},${macdY(v).toFixed(1)}`))
     .filter(Boolean)
     .join(" ");
+  // ADX pane geometry: points mapped onto the display window by
+  // time (each display candle takes the last closed-hour point
+  // that starts inside it; the forming hour carries the newest
+  // closed values flat). The scale tops out at the next ten above
+  // the highest drawn value, never below 50, so the 20 / 25 guide
+  // lines stay readable instead of hugging the floor of a 0–100
+  // scale ADX rarely climbs.
+  const adxOn = settings.adxOn && adx != null;
+  const adxDisplay: Array<AdxPoint | null> = display.map((c) => {
+    if (!adxOn || !adx) return null;
+    let found: AdxPoint | null = null;
+    for (const pt of adx.points) {
+      if (pt.t < c.t + displayGranSec) found = pt;
+      else break;
+    }
+    return found;
+  });
+  const AH = 62;
+  const adxMaxDrawn = Math.max(
+    50,
+    ...adxDisplay.flatMap((pt) =>
+      pt ? [pt.adx ?? 0, pt.plusDi, pt.minusDi] : [],
+    ),
+  );
+  const adxScaleMax = Math.min(100, Math.ceil(adxMaxDrawn / 10) * 10);
+  const adxY = (v: number) => 6 + ((adxScaleMax - v) / adxScaleMax) * (AH - 12);
+  const adxPtsOf = (pick: (pt: AdxPoint) => number | null) =>
+    adxDisplay
+      .map((pt, i) => {
+        const v = pt ? pick(pt) : null;
+        return v == null
+          ? null
+          : `${(i * step + step / 2).toFixed(1)},${adxY(v).toFixed(1)}`;
+      })
+      .filter(Boolean)
+      .join(" ");
+  const adxLinePts = adxOn ? adxPtsOf((pt) => pt.adx) : "";
+  const plusDiPts = adxOn ? adxPtsOf((pt) => pt.plusDi) : "";
+  const minusDiPts = adxOn ? adxPtsOf((pt) => pt.minusDi) : "";
 
   // While scrubbing, the crosshair follows the finger; once the
   // scrub is released the pin (if any) holds it on the same candle
@@ -7727,6 +8926,26 @@ function MarketChart({
   if (bracket && Math.abs(tpTagTop - slTagTop) < 16) {
     if (slTagTop >= tpTagTop) slTagTop = Math.min(H - 15, tpTagTop + 16);
     else tpTagTop = Math.max(0, slTagTop - 16);
+  }
+  // Trailing-stop tag: same de-collision against the last-price
+  // tag. The dashed line always sits at the stop's true level.
+  const tsTagTop = trailingStop ? legTagTop(trailingStop.stop_price) : 0;
+  // Drawing tags: each starts at its tag price's true height
+  // (legTagTop clears the last-price tag), then all drawing tags
+  // spread at least 16px apart so up to five never stack.
+  const drawingTagTops = new Map<number, number>();
+  {
+    const placed = drawingShapes
+      .map((s) => ({ id: s.d.id, top: legTagTop(s.tagPrice) }))
+      .sort((a, b) => a.top - b.top);
+    for (let i = 0; i < placed.length; i++) {
+      const cur = placed[i]!;
+      if (i > 0) {
+        const prev = placed[i - 1]!;
+        if (cur.top < prev.top + 16) cur.top = Math.min(H - 15, prev.top + 16);
+      }
+      drawingTagTops.set(cur.id, cur.top);
+    }
   }
 
   // Setup-line gutter tags: same de-collision discipline — each tag
@@ -7835,6 +9054,16 @@ function MarketChart({
     for (const t of placed) fibTagTops[t.key] = Math.max(0, t.top);
   }
 
+  // Supertrend gutter tag: same de-collision discipline — starts
+  // at the band's true height, shifted only to clear the
+  // last-price tag (via legTagTop). Whole dollars, like the
+  // other level tags; the exact cents are in the legend + gear
+  // sheet.
+  const stTagTop = stNow != null ? legTagTop(clamp(stNow, min, max)) : 0;
+  // Cloud gutter tag at the cloud's top edge, same de-collision.
+  const cloudTagTop =
+    cloudOn && cloud ? legTagTop(clamp(cloud.top, min, max)) : 0;
+
   const idxFromEvent = (e: ReactPointerEvent<HTMLDivElement>): number => {
     const rect = e.currentTarget.getBoundingClientRect();
     // The plot occupies the left PLOT/W of the svg; the gutter is inert.
@@ -7848,6 +9077,21 @@ function MarketChart({
       <div
         className="relative touch-pan-y select-none"
         onPointerDown={(e) => {
+          if (measureOn || drawTool) {
+            // Measure and Draw grammar is tap, tap — no drag, no
+            // scrub, no pin chips. Remember where the press
+            // landed; the tap only counts on release if the finger
+            // stayed put. Presses in the price gutter are inert,
+            // never a silent snap to the last candle.
+            const rect = e.currentTarget.getBoundingClientRect();
+            const plotWidth = (rect.width * PLOT) / W;
+            measureTapRef.current =
+              e.clientX - rect.left <= plotWidth
+                ? { x: e.clientX, y: e.clientY, idx: idxFromEvent(e) }
+                : null;
+            e.currentTarget.setPointerCapture(e.pointerId);
+            return;
+          }
           // A fresh press starts a new scrub and drops any chart pin.
           setPinIdx(null);
           setPinMode("menu");
@@ -7856,9 +9100,39 @@ function MarketChart({
           setScrubIdx(idxFromEvent(e));
         }}
         onPointerMove={(e) => {
-          if (scrubbingRef.current) setScrubIdx(idxFromEvent(e));
+          if (!measureOn && !drawTool && scrubbingRef.current) setScrubIdx(idxFromEvent(e));
         }}
-        onPointerUp={() => {
+        onPointerUp={(e) => {
+          if (drawTool) {
+            const tap = measureTapRef.current;
+            measureTapRef.current = null;
+            if (!tap) return;
+            if (Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 12) return;
+            const tapped = rawDisplay[tap.idx];
+            if (!tapped) return;
+            // Magnet to the raw Coinbase close, even in
+            // Heikin-Ashi mode — the anchor is a real close.
+            onDrawTap?.(tapped);
+            return;
+          }
+          if (measureOn) {
+            const tap = measureTapRef.current;
+            measureTapRef.current = null;
+            if (!tap) return;
+            // A drag is not a tap: past a small slop radius the
+            // press measures nothing (and still places no order).
+            if (Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 12) return;
+            const tapped = rawDisplay[tap.idx];
+            if (!tapped) return;
+            setMeasureTs((prev) => {
+              if (!prev) return [tapped.t];
+              if (prev.length === 1) return [prev[0]!, tapped.t];
+              // Third tap clears the finished measurement and
+              // leaves the ruler ready for a fresh first tap.
+              return null;
+            });
+            return;
+          }
           scrubbingRef.current = false;
           // Releasing pins the crosshair to the scrubbed candle: the
           // Buy / Sell / + Alert chips appear at that level and stay
@@ -7867,11 +9141,12 @@ function MarketChart({
           setScrubIdx(null);
         }}
         onPointerCancel={() => {
+          measureTapRef.current = null;
           scrubbingRef.current = false;
           setScrubIdx(null);
         }}
       >
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label={`BTC/USD ${typeLabel} chart, high ${fmtPrice(max)}, low ${fmtPrice(min)}, last ${fmtPrice(lastClose)}${emaNow != null && settings.emaOn ? `, ${emaLabel(settings)} at ${fmtPrice(emaNow)}` : ""}${settings.bbOn ? `, ${bbLabel(settings)} overlay on` : ""}${vwapNow != null ? `, ${vwapLabel(settings)} at ${fmtPrice(vwapNow)} dollars${settings.vwapBands ? " with plus-minus one sigma bands" : ""}` : settings.vwapOn ? `, ${vwapLabel(settings)} ${vwapLoading ? "loading from Coinbase hourly candles" : "unavailable — hourly candle history does not reach its anchor"}` : ""}${fibOn && fib ? `, ${fibLabel(settings)} retracement levels on: ${fib.levels.map((l) => `${fmtFibRatio(l.ratio)} at ${fmtPrice(l.price)} dollars`).join("; ")}, anchored to swing high ${fmtPrice(fib.swingHigh)} and swing low ${fmtPrice(fib.swingLow)}` : settings.fibOn ? `, ${fibLabel(settings)} ${fibLoading ? "loading from Coinbase hourly candles" : "unavailable — not enough closed hourly candles for the lookback"}` : ""}${alerts && alerts.length ? `, ${alerts.length} active price ${alerts.length === 1 ? "alert" : "alerts"}: ${alerts.map((a) => `crossing ${a.direction} at ${fmtPrice(a.level)} dollars`).join("; ")}` : ""}${limitOrders && limitOrders.length ? `, ${limitOrders.length} active limit ${limitOrders.length === 1 ? "order" : "orders"}: ${limitOrders.map((o) => `${o.side} ${o.coins} coins at ${fmtPrice(o.level)} dollars`).join("; ")}` : ""}${bracket ? `, active bracket: take-profit at ${fmtPrice(bracket.take_profit)} dollars, stop-loss at ${fmtPrice(bracket.stop_loss)} dollars` : ""}${readLevels ? `, chart read levels: support at ${fmtPrice(readLevels.support)} dollars, resistance at ${fmtPrice(readLevels.resistance)} dollars` : ""}${atrLevels ? `, ATR planner levels: stop at ${fmtPrice(atrLevels.stop)} dollars, 2R target at ${fmtPrice(atrLevels.target2)} dollars` : ""}${vpLevels ? `, volume profile levels: point of control at ${fmtPrice(vpLevels.poc)} dollars, value area high at ${fmtPrice(vpLevels.vah)} dollars, value area low at ${fmtPrice(vpLevels.val)} dollars` : ""}${setupLevels ? `, today's setup copied onto the chart: ${setupLevels.bias} idea, entry zone ${fmtPrice(setupLevels.entryLow)} to ${fmtPrice(setupLevels.entryHigh)} dollars, stop at ${fmtPrice(setupLevels.stop)} dollars, target at ${fmtPrice(setupLevels.target)} dollars` : ""}${highlightCount > 0 ? `, ${highlightCount} pattern ${highlightCount === 1 ? "candle" : "candles"} highlighted in gold by Pattern Radar` : ""}${entryPrice != null ? `, your average entry at ${fmtPrice(entryPrice)} dollars` : ""}${candleTheme === "blue_orange" ? ", candle theme Blue/Orange: blue candles closed up, orange closed down" : candleTheme === "hollow" ? ", candle theme Hollow/Solid: hollow candles closed up, solid candles closed down" : ""}. Press and drag to scrub; release to pin Buy, Sell and Alert chips at a price.`}>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label={`BTC/USD ${typeLabel} chart, high ${fmtPrice(max)}, low ${fmtPrice(min)}, last ${fmtPrice(lastClose)}${emaNow != null && settings.emaOn ? `, ${emaLabel(settings)} at ${fmtPrice(emaNow)}` : ""}${settings.bbOn ? `, ${bbLabel(settings)} overlay on` : ""}${vwapNow != null ? `, ${vwapLabel(settings)} at ${fmtPrice(vwapNow)} dollars${settings.vwapBands ? " with plus-minus one sigma bands" : ""}` : settings.vwapOn ? `, ${vwapLabel(settings)} ${vwapLoading ? "loading from Coinbase hourly candles" : "unavailable — hourly candle history does not reach its anchor"}` : ""}${fibOn && fib ? `, ${fibLabel(settings)} retracement levels on: ${fib.levels.map((l) => `${fmtFibRatio(l.ratio)} at ${fmtPrice(l.price)} dollars`).join("; ")}, anchored to swing high ${fmtPrice(fib.swingHigh)} and swing low ${fmtPrice(fib.swingLow)}` : settings.fibOn ? `, ${fibLabel(settings)} ${fibLoading ? "loading from Coinbase hourly candles" : "unavailable — not enough closed hourly candles for the lookback"}` : ""}${stOn && supertrend ? `, ${stLabel(settings)} Supertrend band at ${fmtPrice(supertrend.current)} dollars, ${supertrend.direction === "up" ? "uptrend side, band under price" : "downtrend side, band over price"}, flips only on an hourly close` : settings.stOn ? `, ${stLabel(settings)} Supertrend ${supertrendLoading ? "loading from Coinbase hourly candles" : "unavailable — not enough closed hourly candles for its ATR period"}` : ""}${cloudOn && cloud ? `, ${cloudLabel(settings)} Ichimoku ${cloud.color} cloud from ${fmtPrice(cloud.bottom)} to ${fmtPrice(cloud.top)} dollars, price ${cloud.position} the cloud, Tenkan ${fmtPrice(cloud.tenkan)} dollars, Kijun ${fmtPrice(cloud.kijun)} dollars, displaced from closed hourly candles` : settings.cloudOn ? `, ${cloudLabel(settings)} Ichimoku Cloud ${cloudLoading ? "loading from Coinbase hourly candles" : "unavailable — not enough closed hourly candles for its Senkou period plus displacement"}` : ""}${alerts && alerts.length ? `, ${alerts.length} active price ${alerts.length === 1 ? "alert" : "alerts"}: ${alerts.map((a) => `crossing ${a.direction} at ${fmtPrice(a.level)} dollars`).join("; ")}` : ""}${limitOrders && limitOrders.length ? `, ${limitOrders.length} active limit ${limitOrders.length === 1 ? "order" : "orders"}: ${limitOrders.map((o) => `${o.side} ${o.coins} coins at ${fmtPrice(o.level)} dollars`).join("; ")}` : ""}${bracket ? `, active bracket: take-profit at ${fmtPrice(bracket.take_profit)} dollars, stop-loss at ${fmtPrice(bracket.stop_loss)} dollars` : ""}${trailingStop ? `, active trailing stop: ${trailingStop.trail_pct} percent trail, stop at ${fmtPrice(trailingStop.stop_price)} dollars, high-water mark ${fmtPrice(trailingStop.high_water)} dollars` : ""}${drawings && drawings.length ? `, ${drawings.length} chart ${drawings.length === 1 ? "drawing" : "drawings"}: ${drawings.map((d) => d.kind === "ray" ? `horizontal ray at ${fmtPrice(d.p1)} dollars` : `trendline through ${fmtPrice(d.p1)} and ${fmtPrice(d.p2 ?? d.p1)} dollars`).join("; ")}. Drawings place no orders and move no coins; tap a drawing tag to delete it` : ""}${readLevels ? `, chart read levels: support at ${fmtPrice(readLevels.support)} dollars, resistance at ${fmtPrice(readLevels.resistance)} dollars` : ""}${atrLevels ? `, ATR planner levels: stop at ${fmtPrice(atrLevels.stop)} dollars, 2R target at ${fmtPrice(atrLevels.target2)} dollars` : ""}${vpLevels ? `, volume profile levels: point of control at ${fmtPrice(vpLevels.poc)} dollars, value area high at ${fmtPrice(vpLevels.vah)} dollars, value area low at ${fmtPrice(vpLevels.val)} dollars` : ""}${setupLevels ? `, today's setup copied onto the chart: ${setupLevels.bias} idea, entry zone ${fmtPrice(setupLevels.entryLow)} to ${fmtPrice(setupLevels.entryHigh)} dollars, stop at ${fmtPrice(setupLevels.stop)} dollars, target at ${fmtPrice(setupLevels.target)} dollars` : ""}${highlightCount > 0 ? `, ${highlightCount} pattern ${highlightCount === 1 ? "candle" : "candles"} highlighted in gold by Pattern Radar` : ""}${entryPrice != null ? `, your average entry at ${fmtPrice(entryPrice)} dollars` : ""}${candleTheme === "blue_orange" ? ", candle theme Blue/Orange: blue candles closed up, orange closed down" : candleTheme === "hollow" ? ", candle theme Hollow/Solid: hollow candles closed up, solid candles closed down" : ""}${highlightLevel ? `, My Levels highlight on ${highlightLevel.label} at ${fmtPrice(highlightLevel.price)} dollars` : ""}${measureOn && measure && measureA && measureB ? `. Measure tool: ${measure.move >= 0 ? "plus" : "minus"} ${fmtPrice(Math.abs(measure.move))} dollars, ${measure.pct >= 0 ? "plus" : "minus"} ${Math.abs(measure.pct).toFixed(2)} percent, ${measure.bars} ${Math.abs(measure.bars) === 1 ? "bar" : "bars"}, ${measure.hours} ${Math.abs(measure.hours) === 1 ? "hour" : "hours"}, volume ${measure.volume.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} BTC including both end candles, from ${fmtDetroitTime(measureA.t)} Detroit close ${fmtPrice(measureA.close)} dollars to ${fmtDetroitTime(measureB.t)} Detroit close ${fmtPrice(measureB.close)} dollars. Measuring only — no order placed. Tap the chart again to clear` : drawTool ? `. Draw tool on: ${drawTool === "ray" ? "tap one candle to draw a horizontal ray at its close, running right" : drawPending ? "tap a second candle to finish the trendline through both closes, extended right" : "tap a first candle, then a second, to draw a trendline through both closes, extended right"}. Measure and scrub are off while drawing. Drawing only — no order placed, no coins moved` : measureOn ? ". Measure tool on: tap a first candle, then a second candle, to measure the close-to-close move. Measuring only — no order placed" : ". Press and drag to scrub; release to pin Buy, Sell and Alert chips at a price"}.`}>
         {[0.25, 0.5, 0.75].map((f) => (
           <line key={f} x1={0} x2={PLOT} y1={H * f} y2={H * f} stroke="var(--border)" strokeWidth="0.6" strokeDasharray="3 4" />
         ))}
@@ -7889,6 +9164,17 @@ function MarketChart({
               ) : null,
             )
           : null}
+        {/* Ichimoku Cloud fill, under the candles so the real
+            candle shapes stay readable on top: green where Span A
+            rides over Span B, red where it sinks under. */}
+        {cloudSegments.map((seg, i) => (
+          <polygon
+            key={`cloud-${i}`}
+            points={seg.pts}
+            fill={seg.color === "green" ? "rgba(198,241,53,0.16)" : "rgba(255,82,82,0.16)"}
+            aria-hidden
+          />
+        ))}
         {chartType === "line" ? (
           <polyline points={linePts} fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinejoin="round" />
         ) : (
@@ -7914,6 +9200,9 @@ function MarketChart({
             const bot = y(Math.min(c.open, c.close));
             return (
               <g key={c.t}>
+                {i === display.length - 1 ? (
+                  <rect className="forming-pulse" x={cx - bw} y={y(c.high) - 3} width={bw * 2} height={Math.max(y(c.low) - y(c.high) + 6, 8)} rx="4" fill={col} aria-hidden />
+                ) : null}
                 <line x1={cx} x2={cx} y1={y(c.high)} y2={y(c.low)} stroke={col} strokeWidth="1.1" />
                 <rect
                   x={cx - bw / 2}
@@ -7929,6 +9218,12 @@ function MarketChart({
             );
           })
         )}
+        {/* Last-price ring: a slow pulse on the real last close,
+            drawn over candles/line, never moving the reading. */}
+        <g aria-hidden>
+          <circle className="price-ring" cx={(display.length - 0.5) * step} cy={y(lastClose)} r="7" fill="none" stroke="var(--accent)" strokeWidth="1.6" />
+          <circle cx={(display.length - 0.5) * step} cy={y(lastClose)} r="2.6" fill="var(--accent)" stroke="var(--bg)" strokeWidth="1.2" />
+        </g>
         {settings.bbOn && bbUpperPts ? (
           <g aria-hidden>
             <polyline points={bbUpperPts} fill="none" stroke="var(--teal)" strokeWidth="1.1" strokeLinejoin="round" opacity="0.75" />
@@ -7988,6 +9283,47 @@ function MarketChart({
               );
             })
           : null}
+        {/* Supertrend — sky main-chart family, drawn as a step
+            band (one level per closed hour, vertical jump on a
+            flip) thicker than the EMA so the two sky lines never
+            read as one. The gutter tag names the current band in
+            whole dollars; it only renders while the band sits
+            inside the drawn scale (the legend always states the
+            exact level). */}
+        {stOn && stPath ? (
+          <g aria-hidden>
+            <path d={stPath} fill="none" stroke="#38bdf8" strokeWidth="2.2" strokeLinejoin="round" strokeLinecap="round" />
+            {stLastIdx != null && stDisplay[stLastIdx] ? (
+              <circle cx={stLastIdx * step + step / 2} cy={y(stDisplay[stLastIdx]!.value)} r="3" fill="#38bdf8" stroke="var(--bg)" strokeWidth="1.2" />
+            ) : null}
+            {stNow != null && stNow >= min && stNow <= max ? (
+              <>
+                <rect x={PLOT + 3} y={stTagTop} width={GUTTER - 5} height={15} rx={4} fill="#38bdf8" />
+                <text x={PLOT + 3 + (GUTTER - 5) / 2} y={stTagTop + 10.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="#032a3f" fontFamily="var(--font-mono)">
+                  ST {Math.round(stNow).toLocaleString("en-US")}
+                </text>
+              </>
+            ) : null}
+          </g>
+        ) : null}
+        {/* Cloud span boundaries + top-edge gutter tag (whole
+            dollars; exact top/bottom cents are in the legend and
+            gear sheet). Span A violet, Span B sky — the chip's
+            sky/violet family — over the green/red fill. */}
+        {cloudOn && cloud ? (
+          <g aria-hidden>
+            <polyline points={cloudSpanPts((pt) => pt.spanA)} fill="none" stroke="#a78bfa" strokeWidth="1.4" strokeLinejoin="round" opacity="0.95" />
+            <polyline points={cloudSpanPts((pt) => pt.spanB)} fill="none" stroke="#38bdf8" strokeWidth="1.4" strokeLinejoin="round" opacity="0.95" />
+            {cloud.top >= min && cloud.top <= max ? (
+              <>
+                <rect x={PLOT + 3} y={cloudTagTop} width={GUTTER - 5} height={15} rx={4} fill={cloud.color === "green" ? "var(--accent)" : "var(--red)"} />
+                <text x={PLOT + 3 + (GUTTER - 5) / 2} y={cloudTagTop + 10.5} textAnchor="middle" fontSize="7.5" fontWeight="700" fill={cloud.color === "green" ? "var(--accent-ink)" : "#ffffff"} fontFamily="var(--font-mono)">
+                  CLOUD {Math.round(cloud.top).toLocaleString("en-US")}
+                </text>
+              </>
+            ) : null}
+          </g>
+        ) : null}
         {activeCandle ? (
           <g aria-hidden>
             <line x1={activeX} x2={activeX} y1={4} y2={H - 4} stroke="var(--text)" strokeWidth="1" opacity="0.7" />
@@ -8045,6 +9381,46 @@ function MarketChart({
             </text>
           </g>
         ) : null}
+        {/* Active trailing stop: dashed red line at the current
+            stop with a TS gutter tag naming the trail % and stop
+            (whole dollars). Same scale rule as the bracket legs;
+            the line ratchets up behind new highs, never down. */}
+        {trailingStop && trailingStop.stop_price >= min && trailingStop.stop_price <= max ? (
+          <g aria-hidden>
+            <line x1={0} x2={W - 2} y1={y(trailingStop.stop_price)} y2={y(trailingStop.stop_price)} stroke="var(--red)" strokeWidth="1.2" strokeDasharray="6 3" opacity="0.95" />
+            <rect x={PLOT + 3} y={tsTagTop} width={GUTTER - 5} height={15} rx={4} fill="var(--red)" />
+            <text x={PLOT + 3 + (GUTTER - 5) / 2} y={tsTagTop + 10.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="#ffffff" fontFamily="var(--font-mono)">
+              TS {trailingStop.trail_pct}% {Math.round(trailingStop.stop_price).toLocaleString("en-US")}
+            </text>
+          </g>
+        ) : null}
+        {/* Chart drawings: violet ray / trendline lines clipped to
+            the plot (anchors are time + price, so the slope stays
+            true across ranges), anchor dots where the anchor
+            candle is in this window, and the trendline's pending
+            first anchor while Draw waits for its second tap. The
+            tappable gutter tags render as HTML buttons below. */}
+        <defs>
+          <clipPath id="ptl-plot-clip">
+            <rect x={0} y={0} width={PLOT} height={H} />
+          </clipPath>
+        </defs>
+        <g clipPath="url(#ptl-plot-clip)" aria-hidden>
+          {drawingShapes.map((s) => (
+            <g key={`drawing-${s.d.id}`}>
+              <line x1={s.x1} x2={s.x2} y1={s.y1} y2={s.y2} stroke="var(--violet)" strokeWidth="1.6" opacity="0.95" />
+              {s.anchorInWindow ? (
+                <circle cx={s.x1} cy={s.y1} r="3" fill="var(--violet)" stroke="#0a0c14" strokeWidth="1.2" />
+              ) : null}
+              {s.d.kind === "trendline" && s.d.t2 != null && s.d.p2 != null && xForTime(s.d.t2) >= 0 && xForTime(s.d.t2) <= PLOT ? (
+                <circle cx={xForTime(s.d.t2)} cy={y(s.d.p2)} r="3" fill="var(--violet)" stroke="#0a0c14" strokeWidth="1.2" />
+              ) : null}
+            </g>
+          ))}
+          {drawTool === "trendline" && drawPending ? (
+            <circle cx={xForTime(drawPending.t)} cy={y(drawPending.p)} r="4" fill="none" stroke="var(--violet)" strokeWidth="2" />
+          ) : null}
+        </g>
         {/* Chart Intelligence levels — drawn only while the Read
             sheet is open: teal dashed support, gold dashed
             resistance, with S / R gutter tags. Same scale rule as
@@ -8192,6 +9568,53 @@ function MarketChart({
             </text>
           </g>
         ) : null}
+        {/* Chart Measure Tool: shaded box between the two tapped
+            candles' closes (magnet to close), vertical guides on
+            both candle slots, and the diagonal start → end. Lime
+            when the tapped move is up, red when down, violet when
+            flat. Drawn over the candles, under the last-price tag;
+            the numbers live in the HTML label below. */}
+        {measureOn && measureA && !measureB ? (
+          <g aria-hidden>
+            <line x1={measureAIdx * step + step / 2} x2={measureAIdx * step + step / 2} y1={4} y2={H - 4} stroke="var(--violet)" strokeWidth="1.2" strokeDasharray="4 3" opacity="0.9" />
+            <circle cx={measureAIdx * step + step / 2} cy={y(measureA.close)} r="5" fill="var(--bg)" stroke="var(--violet)" strokeWidth="2.2" />
+            <circle cx={measureAIdx * step + step / 2} cy={y(measureA.close)} r="1.8" fill="var(--violet)" />
+          </g>
+        ) : null}
+        {measureOn && measure && measureA && measureB ? (
+          <g aria-hidden>
+            <rect
+              x={Math.min(measure.xA, measure.xB)}
+              y={Math.min(measure.yA, measure.yB) - Math.max(2 - Math.abs(measure.yB - measure.yA), 0) / 2}
+              width={Math.max(Math.abs(measure.xB - measure.xA), 2)}
+              height={Math.max(Math.abs(measure.yB - measure.yA), 2)}
+              rx="4"
+              fill={measure.move > 0 ? "rgba(198,241,53,0.15)" : measure.move < 0 ? "rgba(255,82,82,0.15)" : "rgba(124,92,255,0.18)"}
+              stroke={measure.move > 0 ? "var(--accent)" : measure.move < 0 ? "var(--red)" : "var(--violet)"}
+              strokeWidth="1.2"
+              strokeDasharray="4 3"
+            />
+            <line x1={measure.xA} x2={measure.xA} y1={4} y2={H - 4} stroke="var(--violet)" strokeWidth="1" strokeDasharray="4 3" opacity="0.75" />
+            <line x1={measure.xB} x2={measure.xB} y1={4} y2={H - 4} stroke="var(--violet)" strokeWidth="1" strokeDasharray="4 3" opacity="0.75" />
+            <line x1={measure.xA} x2={measure.xB} y1={measure.yA} y2={measure.yB} stroke={measure.move > 0 ? "var(--accent)" : measure.move < 0 ? "var(--red)" : "var(--violet)"} strokeWidth="1.6" />
+            <circle cx={measure.xA} cy={measure.yA} r="4.5" fill="var(--bg)" stroke="var(--violet)" strokeWidth="2.2" />
+            <circle cx={measure.xA} cy={measure.yA} r="1.6" fill="var(--violet)" />
+            <circle cx={measure.xB} cy={measure.yB} r="4.5" fill="var(--bg)" stroke={measure.move > 0 ? "var(--accent)" : measure.move < 0 ? "var(--red)" : "var(--violet)"} strokeWidth="2.2" />
+            <circle cx={measure.xB} cy={measure.yB} r="1.6" fill={measure.move > 0 ? "var(--accent)" : measure.move < 0 ? "var(--red)" : "var(--violet)"} />
+          </g>
+        ) : null}
+        {/* My Levels highlight: bold white line + tag over the
+            tapped level's own line. Always in scale (see above). */}
+        {highlightLevel ? (
+          <g aria-hidden>
+            <line x1={0} x2={W - 2} y1={y(highlightLevel.price)} y2={y(highlightLevel.price)} stroke="#ffffff" strokeWidth="3" opacity="0.35" />
+            <line x1={0} x2={W - 2} y1={y(highlightLevel.price)} y2={y(highlightLevel.price)} stroke="#ffffff" strokeWidth="1.8" opacity="1" />
+            <rect x={PLOT + 3} y={Math.max(0, Math.min(H - 15, y(highlightLevel.price) - 7.5))} width={GUTTER - 5} height={15} rx={4} fill="#ffffff" />
+            <text x={PLOT + 3 + (GUTTER - 5) / 2} y={Math.max(8, Math.min(H - 4, y(highlightLevel.price) + 3))} textAnchor="middle" fontSize="8.5" fontWeight="800" fill="#11141c" fontFamily="var(--font-mono)">
+              {"\u25C9"} {Math.round(highlightLevel.price).toLocaleString("en-US")}
+            </text>
+          </g>
+        ) : null}
         {/* Dashed last-price level across the plot, tag in the gutter */}
         <line x1={0} x2={W - 2} y1={y(lastClose)} y2={y(lastClose)} stroke="var(--accent)" strokeWidth="1" strokeDasharray="5 4" opacity="0.85" />
         <rect x={PLOT + 3} y={Math.max(0, Math.min(H - 18, y(lastClose) - 9))} width={GUTTER - 5} height={18} rx={5} fill="var(--accent)" />
@@ -8211,12 +9634,129 @@ function MarketChart({
           {fmtDetroitTime(activeCandle.t)} · ${fmtPrice(activeCandle.close)}
         </span>
       ) : null}
+      {/* Measure label: clamped inside the chart at both edges and
+          parked opposite the box's vertical middle so it never
+          clips at phone width. Pointer-events-none, so a tap
+          through it still clears the measurement. */}
+      {measureOn && measure && measureA && measureB ? (
+        <div
+          role="status"
+          aria-label={`Measured ${measure.move >= 0 ? "up" : "down"} $${fmtPrice(Math.abs(measure.move))}, ${measure.pct.toFixed(2)} percent, ${measure.bars} ${Math.abs(measure.bars) === 1 ? "bar" : "bars"}, ${measure.hours} ${Math.abs(measure.hours) === 1 ? "hour" : "hours"}, volume ${measure.volume.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} BTC including both end candles. Measuring only — no order placed.`}
+          className="pointer-events-none absolute z-10 -translate-x-1/2 rounded-2xl px-3 py-2 leading-snug"
+          style={{
+            left: `clamp(144px, ${(((measure.xA + measure.xB) / 2 / W) * 100).toFixed(1)}%, calc(100% - 144px))`,
+            width: "min(280px, calc(100% - 8px))",
+            ...((measure.yA + measure.yB) / 2 < H / 2
+              ? { bottom: 6 }
+              : { top: 6 }),
+            background: "rgba(10,12,20,0.94)",
+            boxShadow:
+              "inset 0 0 0 1px var(--border-strong), var(--shadow-pop)",
+          }}
+        >
+          <p className="mono flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+            <span
+              className="text-sm font-black"
+              style={{
+                color:
+                  measure.move > 0
+                    ? "var(--accent)"
+                    : measure.move < 0
+                      ? "var(--red)"
+                      : "var(--text)",
+              }}
+            >
+              {measure.move > 0 ? "▲ +" : measure.move < 0 ? "▼ −" : ""}$
+              {Math.abs(measure.move).toLocaleString("en-US", {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              })}{" "}
+              ({measure.pct > 0 ? "+" : measure.pct < 0 ? "−" : ""}
+              {Math.abs(measure.pct).toFixed(2)}%)
+            </span>
+            <span className="text-[11px] font-bold text-[var(--dim)]">
+              {measure.bars > 0 ? "+" : ""}
+              {measure.bars} {Math.abs(measure.bars) === 1 ? "bar" : "bars"} · {measure.hours > 0 ? "+" : ""}
+              {Number.isInteger(measure.hours)
+                ? measure.hours
+                : measure.hours.toFixed(1)}
+              h
+            </span>
+          </p>
+          <p className="mono mt-0.5 text-[11px] leading-snug break-words text-[var(--text)]">
+            Start {fmtDetroitTime(measureA.t)} ET ${fmtPrice(measureA.close)}{" "}
+            → End {fmtDetroitTime(measureB.t)} ET ${fmtPrice(measureB.close)}
+          </p>
+          <p className="mono mt-0.5 text-[11px] leading-snug break-words text-[var(--dim)]">
+            Vol{" "}
+            {measure.volume.toLocaleString("en-US", {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            })}{" "}
+            BTC (incl. both ends) · Measuring only — no order placed.
+          </p>
+        </div>
+      ) : measureOn ? (
+        <span
+          role="status"
+          className="mono pointer-events-none absolute top-1.5 left-1.5 z-10 max-w-[calc(100%-12px)] rounded-2xl px-2.5 py-1.5 text-[11px] leading-snug font-bold break-words text-[var(--text)]"
+          style={{
+            background: "rgba(10,12,20,0.94)",
+            boxShadow:
+              "inset 0 0 0 1px var(--violet), var(--shadow-pop)",
+          }}
+        >
+          {measureA
+            ? `Start ${fmtDetroitTime(measureA.t)} ET $${fmtPrice(measureA.close)} — tap the second candle`
+            : "Measure — tap the first candle"}
+        </span>
+      ) : null}
+      {/* Draw-mode status chip + tappable drawing tags. The chip
+          names the armed tool and its next tap; each violet tag
+          sits in the gutter at its drawing's price and deletes
+          that drawing on tap (also deletable from the Draw list). */}
+      {drawTool ? (
+        <span
+          role="status"
+          className="mono pointer-events-none absolute top-1.5 left-1.5 z-10 max-w-[calc(100%-12px)] rounded-2xl px-2.5 py-1.5 text-[11px] leading-snug font-bold break-words text-[var(--text)]"
+          style={{
+            background: "rgba(10,12,20,0.94)",
+            boxShadow: "inset 0 0 0 1px var(--violet), var(--shadow-pop)",
+          }}
+        >
+          {drawTool === "ray"
+            ? "Draw ray — tap a candle (magnet to its close)"
+            : drawPending
+              ? `Trendline start ${fmtDetroitTime(drawPending.t)} ET $${fmtPrice(drawPending.p)} — tap the second candle`
+              : "Draw trendline — tap the first candle"}
+        </span>
+      ) : null}
+      {drawingShapes.map((s) => (
+        <button
+          key={`drawing-tag-${s.d.id}`}
+          type="button"
+          aria-label={`Delete ${s.d.kind === "ray" ? `horizontal ray at $${fmtPrice(s.d.p1)}` : `trendline through $${fmtPrice(s.d.p1)} and $${fmtPrice(s.d.p2 ?? s.d.p1)}`} — tap the tag to delete this drawing`}
+          onPointerDown={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+          onClick={() => onDeleteDrawing?.(s.d.id)}
+          className="mono absolute z-10 flex items-center justify-center rounded px-0.5 text-[8px] leading-none font-bold whitespace-nowrap text-white"
+          style={{
+            left: `${((PLOT + 3) / W) * 100}%`,
+            width: `${((GUTTER - 5) / W) * 100}%`,
+            top: `${(((drawingTagTops.get(s.d.id) ?? 0) - 2.5) / H) * 100}%`,
+            height: 20,
+            background: "var(--violet)",
+          }}
+        >
+          {s.d.kind === "ray" ? "RAY" : "TL"} {Math.round(s.tagPrice).toLocaleString("en-US")}
+        </button>
+      ))}
       {/* Action chips pinned at the scrubbed level (TradingView /
           Robinhood pattern): shows once a scrub is released. "Buy at
           $X" / "Sell at $X" set a one-shot limit order — tapping one
           swaps in the whole-coin amount pick; "+ Alert at $X" swaps
           in the crossing-direction pick for a one-shot price alert. */}
-      {pinCandle && pinLevel != null && (onSetAlert || onSetLimitOrder || onSetBracketLeg || onMoveSetupLine) ? (
+      {!measureOn && !drawTool && pinCandle && pinLevel != null && (onSetAlert || onSetLimitOrder || onSetBracketLeg || onMoveSetupLine) ? (
         <div
           className="absolute z-20 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-1.5"
           onPointerDown={(e) => e.stopPropagation()}
@@ -8435,7 +9975,13 @@ function MarketChart({
         </div>
       ) : null}
       </div>
-      <p className="mono mt-1 text-[10px] text-[var(--faint)]">Hold &amp; drag the chart to scrub · release pins Buy / Sell / TP / SL / + Alert chips at that level</p>
+      <p className="mono mt-1 text-[10px] leading-relaxed text-[var(--faint)]">
+        {measureOn
+          ? measure
+            ? "Tap the chart again to clear · toggle Measure off to scrub again"
+            : "Tap two candles (no drag) — the ruler magnets to each candle's close. Measuring only — no order placed."
+          : "Hold & drag the chart to scrub · release pins Buy / Sell / TP / SL / + Alert chips at that level"}
+      </p>
       <div className="mono mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-[var(--dim)]">
         <span>Last <span className="font-bold text-[var(--text)]">${fmtPrice(lastClose)}</span> · dashed level line, tag in the side gutter</span>
         {settings.emaOn ? <span style={{ color: "#38bdf8" }}>— {emaLabel(settings)} {emaNow != null ? `$${fmtPrice(emaNow)}` : "warming up"}</span> : null}
@@ -8448,6 +9994,26 @@ function MarketChart({
               : vwapLoading
                 ? "loading from Coinbase hourly candles…"
                 : "unavailable — hourly history doesn't reach the anchor"}
+          </span>
+        ) : null}
+        {settings.stOn ? (
+          <span style={{ color: "#38bdf8" }}>
+            — {stLabel(settings)}{" "}
+            {stNow != null && supertrend
+              ? `$${fmtPrice(stNow)} · price ${((lastClose - stNow) / stNow) * 100 >= 0 ? "+" : "−"}${Math.abs(((lastClose - stNow) / stNow) * 100).toFixed(1)}% vs band · ${supertrend.direction === "up" ? "uptrend side" : "downtrend side"}`
+              : supertrendLoading
+                ? "loading from Coinbase hourly candles…"
+                : "unavailable — not enough closed hourly candles for its ATR period"}
+          </span>
+        ) : null}
+        {settings.cloudOn ? (
+          <span style={{ color: "#a78bfa" }}>
+            — {cloudLabel(settings)}{" "}
+            {cloudOn && cloud
+              ? `${cloud.color} cloud $${fmtPrice(cloud.bottom)} – $${fmtPrice(cloud.top)} · price ${cloud.position} · Tenkan $${fmtPrice(cloud.tenkan)} · Kijun $${fmtPrice(cloud.kijun)}`
+              : cloudLoading
+                ? "loading from Coinbase hourly candles…"
+                : "unavailable — not enough closed hourly candles for its Senkou period plus displacement"}
           </span>
         ) : null}
       </div>
@@ -8504,6 +10070,36 @@ function MarketChart({
           <p className="mono text-[10px] text-[var(--dim)]"><span style={{ color: "var(--teal)" }}>— %K</span> · <span style={{ color: "var(--gold)" }}>— %D</span></p>
         </div>
       )}
+
+      {/* ADX trend-strength pane — its own sub-chart under the
+          oscillator pane, only while the ADX chip is on. Closed
+          hourly candles only: the lines hold flat through the
+          forming hour and move at the close. */}
+      {settings.adxOn ? (
+        <div className="mt-3 rounded-2xl bg-[var(--surface2)] px-3 py-2">
+          <p className="mono text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--family-pane-text)" }}>{adxLabel(settings)} · trend strength</p>
+          {adx ? (
+            <>
+              <svg viewBox={`0 0 ${W} ${AH}`} className="mt-1 w-full" role="img" aria-label={`${adxLabel(settings)} trend-strength sub-panel, ADX ${adx.adx.toFixed(1)}, plus DI ${adx.plusDi.toFixed(1)}, minus DI ${adx.minusDi.toFixed(1)}, from closed hourly candles`}>
+                <line x1={0} x2={PLOT} y1={adxY(25)} y2={adxY(25)} stroke="var(--border-strong)" strokeWidth="0.6" strokeDasharray="3 4" />
+                <line x1={0} x2={PLOT} y1={adxY(20)} y2={adxY(20)} stroke="var(--border)" strokeWidth="0.6" strokeDasharray="3 4" />
+                {plusDiPts ? <polyline points={plusDiPts} fill="none" stroke="var(--accent)" strokeWidth="1.2" strokeLinejoin="round" opacity="0.85" /> : null}
+                {minusDiPts ? <polyline points={minusDiPts} fill="none" stroke="var(--red)" strokeWidth="1.2" strokeLinejoin="round" opacity="0.85" /> : null}
+                {adxLinePts ? <polyline points={adxLinePts} fill="none" stroke="var(--gold)" strokeWidth="1.8" strokeLinejoin="round" /> : null}
+                <text x={PLOT + 6} y={adxY(25) + 3} fontSize="8.5" fill="var(--faint)" fontFamily="var(--font-mono)">25</text>
+                <text x={PLOT + 6} y={adxY(20) + 3} fontSize="8.5" fill="var(--faint)" fontFamily="var(--font-mono)">20</text>
+              </svg>
+              <p className="mono text-[10px] text-[var(--dim)]"><span style={{ color: "var(--gold)" }}>— ADX {adx.adx.toFixed(1)}</span> · <span style={{ color: "var(--accent)" }}>— +DI {adx.plusDi.toFixed(1)}</span> · <span style={{ color: "var(--red)" }}>— −DI {adx.minusDi.toFixed(1)}</span> · closed hours only</p>
+            </>
+          ) : (
+            <p className="mono mt-1 text-[10px] leading-relaxed text-[var(--dim)]">
+              {adxLoading
+                ? "Loading the real Coinbase hourly candles to compute it…"
+                : `Coinbase hourly history doesn't reach ${settings.adxPeriod * 2} closed candles right now, so there's no honest ${adxLabel(settings)} to draw — the pane stays empty until it does.`}
+            </p>
+          )}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -8580,7 +10176,7 @@ function RoomPicker({ onPick, onOpenRoom, balance, meta, setFeedback, showToast,
       <SectionTitle right="quarter rule: stake at most 25% of your wallet · tap a room for details">Pick a room</SectionTitle>
       <div className="space-y-3">
         {meta.comeback.eligible ? (
-          <div className="card-lit rounded-[var(--radius)] bg-[var(--surface)] p-4 glow-lime">
+          <div id="comeback-room" style={{ scrollMarginTop: 96 }} className="card-lit rounded-[var(--radius)] bg-[var(--surface)] p-4 glow-lime">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="font-display flex items-center gap-2 text-lg leading-tight font-black">
@@ -9475,6 +11071,7 @@ function SettingsSection({
   const [handle, setHandle] = useState(profile?.handle ?? "");
   const [market, setMarket] = useState(profile?.home_market ?? "");
   const [handleError, setHandleError] = useState("");
+  const soundOn = useSoundEnabled();
   // If the stored profile changes underneath (e.g. setup finished in
   // another view), adopt it only while the form is untouched.
   const [dirty, setDirty] = useState(false);
@@ -9571,6 +11168,19 @@ function SettingsSection({
           </button>
           <button type="button" className={ghostBtn} onClick={onReplayTour}>
             Replay the welcome tour
+          </button>
+          <button
+            type="button"
+            className={ghostBtn}
+            aria-pressed={soundOn}
+            aria-label={soundOn ? "Arena sound on — tap to mute" : "Arena sound off — tap to turn on"}
+            onClick={() => {
+              const next = !soundOn;
+              setSoundEnabled(next);
+              if (next) playCue("fill");
+            }}
+          >
+            Arena sound: {soundOn ? "On" : "Off"}
           </button>
         </div>
       </form>
@@ -9716,7 +11326,7 @@ function TabScreen({
 function ScreenTitle({ tab }: { tab: TabKey }) {
   return (
     <h1
-      className="font-display mb-3 text-[32px] leading-none font-black"
+      className="font-display display-outline mb-3 text-[32px] leading-none font-black"
       style={{ letterSpacing: "-0.02em" }}
     >
       {TAB_TITLES[tab]}
@@ -9819,6 +11429,20 @@ export function App() {
   // localStorage so a refresh stays on the page the player was on
   // instead of dropping back to Home.
   const [tab, setTab] = useState<TabKey>(storedActiveTab);
+  // Modern Arena: ambient light breathes with the real BTC
+  // direction (shared btc-spot query; last non-flat direction
+  // holds so the light never flickers on an unchanged tick).
+  const arenaPrice = useLiveBtcPrice();
+  const arenaPrevPriceRef = useRef<number | null>(null);
+  const [btcDirection, setBtcDirection] = useState<BtcDirection>("flat");
+  useEffect(() => {
+    if (arenaPrice == null) return;
+    const prev = arenaPrevPriceRef.current;
+    arenaPrevPriceRef.current = arenaPrice;
+    if (prev != null && arenaPrice !== prev) {
+      setBtcDirection(arenaPrice > prev ? "up" : "down");
+    }
+  }, [arenaPrice]);
   const tabRef = useRef(tab);
   // Direction of the last tab change (for the 8px slide): computed
   // during render so the incoming screen mounts already sliding
@@ -10009,6 +11633,14 @@ export function App() {
     queryClient.invalidateQueries({ queryKey: ["seasonState"] });
     // The Power Rankings derive from the same finished-duel record.
     queryClient.invalidateQueries({ queryKey: ["powerRankings"] });
+    // The Record Book's all-time leaders derive from it too — a
+    // settled duel can take a record the moment it lands.
+    queryClient.invalidateQueries({ queryKey: ["leagueRecordBook"] });
+    // A trade can dissolve the position guards (bracket / trailing
+    // stop) server-side — re-read them so the chart line, tag, and
+    // Orders badge clear with the trade, not on the next reload.
+    queryClient.invalidateQueries({ queryKey: ["trailingStop"] });
+    queryClient.invalidateQueries({ queryKey: ["bracketOrders"] });
     // A finished duel moves this week's division table the moment
     // it lands — re-read the ladder with every refresh too.
     queryClient.invalidateQueries({ queryKey: ["divisionState"] });
@@ -10029,6 +11661,10 @@ export function App() {
     // A settled duel can advance/eliminate/crown a gauntlet run —
     // re-read the bracket with every refresh.
     queryClient.invalidateQueries({ queryKey: ["gauntletState"] });
+    // The Week in the League recap derives from the same record —
+    // re-read it with every refresh so a settled duel/ledger row
+    // is in the recap the moment the sheet opens.
+    queryClient.invalidateQueries({ queryKey: ["weekRecap"] });
   };
 
   // Refresh restore: once the game screen is actually up (state
@@ -10348,6 +11984,22 @@ export function App() {
     ? powerRankingsQ.data
     : null;
 
+  // League Record Book (League only): the server derives every
+  // all-time category leader from finished duels against you only —
+  // this query is the only source the Record Book row and its sheet
+  // read. Same cadence as the Power Rankings; read-only end to end.
+  const recordBookQ = useQuery({
+    queryKey: ["leagueRecordBook"],
+    queryFn: () => api.getLeagueRecordBook({}),
+    enabled: state.isSuccess,
+    refetchInterval: 15000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const recordBookData: LeagueRecordBook | null = recordBookQ.data?.ok
+    ? recordBookQ.data
+    : null;
+
   // Weekly Division Ladder (League row + sheet; badge on the
   // standings row and Profile card): the server owns the week
   // table, zones, and the exactly-once week-end move — this query
@@ -10362,6 +12014,24 @@ export function App() {
   });
   const divisionData: DivisionState | null = divisionQ.data?.ok
     ? divisionQ.data
+    : null;
+
+  // Week in the League recap (League row + sheet): read-only
+  // derivation over the finished-duel / ledger / pick / gauntlet /
+  // division record. It only runs after the division and gauntlet
+  // reads have landed, so their existing exactly-once lazy
+  // judging/reconcile has already happened and the recap itself
+  // never judges, pays, or moves anything.
+  const weekRecapQ = useQuery({
+    queryKey: ["weekRecap", "latest"],
+    queryFn: () => api.getWeekRecap({}),
+    enabled: state.isSuccess && divisionQ.isSuccess && gauntletQ.isSuccess,
+    refetchInterval: 60000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const weekRecapData: WeekRecap | null = weekRecapQ.data?.ok
+    ? weekRecapQ.data
     : null;
 
   // Trader Level + XP (Profile identity): the server derives XP and
@@ -10423,10 +12093,22 @@ export function App() {
     retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
   });
   const activeBracket = bracketQ.data?.bracket ?? null;
+  // The trailing stop shares the same rails: stored server-side
+  // (high-water mark + stop persist across reload), evaluated
+  // ONLY against the same live Coinbase spot reads.
+  const trailingQ = useQuery({
+    queryKey: ["trailingStop"],
+    queryFn: () => api.getTrailingStop({}),
+    enabled: state.isSuccess,
+    refetchInterval: 15000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const activeTrailing = trailingQ.data?.trailing_stop ?? null;
   const spotQ = useQuery({
     queryKey: ["btcSpot"],
     queryFn: () => api.getBtcSpot({}),
-    enabled: state.isSuccess && (activeAlerts.length > 0 || activeOrders.length > 0 || activeBracket != null),
+    enabled: state.isSuccess && (activeAlerts.length > 0 || activeOrders.length > 0 || activeBracket != null || activeTrailing != null),
     refetchInterval: 10000,
     retry: 2,
   });
@@ -10586,6 +12268,55 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveSpot, activeBracket]);
 
+  // ---------- trailing stop watcher ----------
+  // The stop lives server-side with its high-water mark, so this
+  // watcher only claims: when the live spot read passes the stored
+  // high-water mark it claims the ratchet (ratchetTrailingStop
+  // re-fetches the live spot and raises high + stop only on its
+  // own new-high read, persisted — a reload shows the ratcheted
+  // stop, never a reset one); when the read is at or below the
+  // stop it claims the touch (fillTrailingStop re-fetches,
+  // ratchets instead on a new high, and closes the whole position
+  // exactly once at its own live price). A dip that stays above
+  // the stop claims nothing — the stop never moves down. filled
+  // and cancelled both toast the server's message verbatim.
+  const trailingFiringRef = useRef(false);
+  useEffect(() => {
+    if (liveSpot == null) return;
+    const t = activeTrailing;
+    if (!t || trailingFiringRef.current) return;
+    if (liveSpot > t.high_water) {
+      trailingFiringRef.current = true;
+      void api
+        .ratchetTrailingStop({ id: t.id })
+        .then(() => {
+          queryClient.invalidateQueries({ queryKey: ["trailingStop"] });
+        })
+        .catch(() => {})
+        .finally(() => {
+          trailingFiringRef.current = false;
+        });
+      return;
+    }
+    if (liveSpot <= t.stop_price) {
+      trailingFiringRef.current = true;
+      void api
+        .fillTrailingStop({ id: t.id })
+        .then((r) => {
+          if (r.filled || r.cancelled) {
+            showToast(r.message);
+            queryClient.invalidateQueries({ queryKey: ["state"] });
+          }
+          queryClient.invalidateQueries({ queryKey: ["trailingStop"] });
+        })
+        .catch(() => {})
+        .finally(() => {
+          trailingFiringRef.current = false;
+        });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveSpot, activeTrailing]);
+
   // ---------- indicator alert watcher ----------
   // Indicator alerts live server-side like price alerts; each row
   // carries the indicator settings bound when it was set. This
@@ -10704,6 +12435,7 @@ export function App() {
     vsTimer.current = window.setTimeout(() => setVsIntro(null), 1200);
   };
   const fireCelebration = (duelId: number) => {
+    playCue("win");
     if (celebTimer.current) window.clearTimeout(celebTimer.current);
     setCelebrationDuelId(duelId);
     celebTimer.current = window.setTimeout(() => setCelebrationDuelId(null), 1350);
@@ -11056,6 +12788,20 @@ export function App() {
           ?.scrollIntoView({ behavior: "smooth", block: "start" }),
       80,
     );
+  // Road Back's Comeback deep-link: land on the Comeback Room card
+  // itself, not just the Battle tab. Retries cover the tab switch
+  // render and the sheet's exit.
+  const scrollToComeback = () => {
+    for (const ms of [80, 300, 650]) {
+      window.setTimeout(
+        () =>
+          document
+            .getElementById("comeback-room")
+            ?.scrollIntoView({ behavior: "smooth", block: "start" }),
+        ms,
+      );
+    }
+  };
   const challengeRival = (name: string) => {
     setChallengeReq({ name, nonce: Date.now() });
     go("battle");
@@ -11205,7 +12951,11 @@ export function App() {
   // their header banner instead. Profile = a title changed hands
   // since the last Profile view (marker effect above).
   const claimableQuestCount =
-    questState.data?.quests.filter((q) => q.complete && !q.claimed).length ?? 0;
+    (questState.data?.quests.filter((q) => q.complete && !q.claimed).length ??
+      0) +
+    (questState.data?.weekly.complete && !questState.data.weekly.claimed
+      ? 1
+      : 0);
   const homeBadgeCount = (dailyPick?.can_pick ? 1 : 0) + claimableQuestCount;
   const defenseDue =
     data.titles.belt.holder_is_you &&
@@ -11249,7 +12999,7 @@ export function App() {
       {splash}
       {/* Back layer: one soft violet light over true black,
           parallaxing at 0.3x the scroll (A3). */}
-      <div ref={backLightRef} className="back-light" aria-hidden />
+      <ArenaBackdrop tab={tab} direction={btcDirection} />
       {/* The 60% black rounded window a sheet shrinks the screen
           into (A3) — painted only while html.sheet-open. */}
       <div className="sheet-frame" aria-hidden />
@@ -11289,9 +13039,15 @@ export function App() {
                   {displayName}
                 </p>
                 <p className="mono truncate text-[11px] leading-tight text-[var(--dim)]">
-                  {traderLevel
-                    ? `${traderLevel.level_name} · Level ${traderLevel.level} · MMR ${data.wallet.mmr}`
-                    : `${tier} · MMR ${data.wallet.mmr}`}
+                  {/* The gold Perfect flame pill is wider; drop the
+                      MMR segment beside it so nothing truncates. */}
+                  {tab === "home" && questState.data?.streak.perfect_streak
+                    ? traderLevel
+                      ? `${traderLevel.level_name} · Level ${traderLevel.level}`
+                      : tier
+                    : traderLevel
+                      ? `${traderLevel.level_name} · Level ${traderLevel.level} · MMR ${data.wallet.mmr}`
+                      : `${tier} · MMR ${data.wallet.mmr}`}
                 </p>
               </div>
               <p
@@ -11312,9 +13068,18 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setDetailSheet({ kind: "streak" })}
-                aria-label={`Streak: ${questState.data.streak.days} day${questState.data.streak.days === 1 ? "" : "s"}${questState.data.streak.at_risk ? " — at risk" : ""}. Open streak calendar`}
+                aria-label={`Streak: ${questState.data.streak.days} day${questState.data.streak.days === 1 ? "" : "s"}${questState.data.streak.perfect_streak ? " — perfect streak, 7 or more days with no freeze used" : ""}${questState.data.streak.at_risk ? " — at risk" : ""}. Open streak calendar`}
                 className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface2)] px-2.5 py-1.5 text-sm font-bold"
-                style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+                style={
+                  questState.data.streak.perfect_streak
+                    ? {
+                        background: "rgba(255,201,60,0.16)",
+                        color: "var(--gold)",
+                        boxShadow:
+                          "inset 0 0 0 1.5px var(--gold), 0 0 12px rgba(255,201,60,0.35)",
+                      }
+                    : { boxShadow: "inset 0 0 0 1px var(--border)" }
+                }
               >
                 <Icon
                   name="flame"
@@ -11322,12 +13087,19 @@ export function App() {
                   className={
                     questState.data.streak.at_risk
                       ? "text-[var(--red)]"
-                      : questState.data.streak.days > 0
+                      : questState.data.streak.perfect_streak
                         ? "text-[var(--gold)]"
-                        : "text-[var(--faint)]"
+                        : questState.data.streak.days > 0
+                          ? "text-[var(--accent)]"
+                          : "text-[var(--faint)]"
                   }
                 />
                 {questState.data.streak.days}
+                {questState.data.streak.perfect_streak ? (
+                  <span className="text-[11px] font-black tracking-wide text-[var(--gold)] uppercase">
+                    Perfect
+                  </span>
+                ) : null}
               </button>
             ) : null}
             <span ref={walletPillRef} className={`mono flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--surface2)] px-3 py-1.5 text-sm font-bold${walletBumping ? " wallet-bump" : ""}`} style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
@@ -11393,7 +13165,7 @@ export function App() {
                 <h1 className="hero-number font-display mt-1 flex items-baseline gap-2.5 text-[56px] leading-none" aria-label={`${Math.round(bankrollCoins).toLocaleString()} coins`}>
                   <AnimatedNumber value={Math.round(bankrollCoins)} format={(n) => Math.round(n).toLocaleString()} />
                   <span className="relative flex self-center" aria-hidden>
-                    <CoinStack wager={250} size={42} />
+                    <span className="object-alive"><CoinStack wager={250} size={42} /></span>
                     {homeDelta != null && homeDelta > 0 && !reducedMotion
                       ? [0, 1, 2, 3, 4].map((i) => (
                           <span
@@ -11451,6 +13223,39 @@ export function App() {
                 </p>
                 <CoinSparkline data={data} bankrollCoins={bankrollCoins} />
               </div>
+
+              {/* Road Back — the ONE row that appears only while free
+                  coins are under 100 (the Gauntlet stake line): a
+                  doorway into the sheet that maps every existing way
+                  back. At 100+ free coins the row is gone. */}
+              {data.wallet.balance < 100 ? (
+                <button
+                  type="button"
+                  onClick={() => setDetailSheet({ kind: "roadback" })}
+                  aria-label={`Open Road Back — ${data.wallet.balance} free coins, ${100 - data.wallet.balance} short of the 100-coin Gauntlet stake line. See your BTC position, every way to earn today, and whether 100 is reachable today.`}
+                  className="card-lit glow-lime mt-4 flex w-full items-center gap-3 rounded-[var(--radius)] bg-[var(--surface)] p-4 text-left"
+                >
+                  <span
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                    style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                    aria-hidden
+                  >
+                    <Icon name="wallet" size={22} className="text-[var(--accent)]" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-display block text-[15px] leading-tight font-extrabold">
+                      Road Back — {data.wallet.balance} free coins
+                    </span>
+                    <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                      {100 - data.wallet.balance} short of the 100 Gauntlet line · every way back today
+                    </span>
+                  </span>
+                  <span className="mono shrink-0 rounded-full bg-[var(--accent)] px-2.5 py-1 text-[11px] font-black text-[var(--accent-ink)]">
+                    The math
+                  </span>
+                  <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+                </button>
+              ) : null}
 
               {/* Today in the League — the ONE briefing row, placed
                   directly under the hero (Home already carries its
@@ -11633,17 +13438,30 @@ export function App() {
                     <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
                       {questState.data.quests.filter((q) => q.complete).length} of{" "}
                       {questState.data.quests.length} done today
+                      {" · Weekly "}
+                      {Math.min(
+                        questState.data.weekly.progress,
+                        questState.data.weekly.target,
+                      )}
+                      /{questState.data.weekly.target}
+                      {questState.data.weekly.claimed ? " claimed" : ""}
                       {questState.data.streak.at_risk
                         ? " · streak at risk"
                         : ""}
                     </span>
                   </span>
-                  {questState.data.quests.some((q) => q.complete && !q.claimed) ? (
+                  {questState.data.quests.some((q) => q.complete && !q.claimed) ||
+                  (questState.data.weekly.complete &&
+                    !questState.data.weekly.claimed) ? (
                     <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
                       <Coin size={12} />
                       {questState.data.quests
                         .filter((q) => q.complete && !q.claimed)
-                        .reduce((s, q) => s + q.reward, 0)}{" "}
+                        .reduce((s, q) => s + q.reward, 0) +
+                        (questState.data.weekly.complete &&
+                        !questState.data.weekly.claimed
+                          ? questState.data.weekly.reward
+                          : 0)}{" "}
                       to claim
                     </span>
                   ) : null}
@@ -11826,6 +13644,23 @@ export function App() {
               {gauntletState ? (
                 <GauntletRow state={gauntletState} onOpen={() => setDetailSheet({ kind: "gauntlet" })} />
               ) : null}
+              {/* Road Back link from the Gauntlet/rooms area — same
+                  sheet as the Home row, only while free coins are
+                  under the 100-coin Gauntlet stake line. */}
+              {data.wallet.balance < 100 ? (
+                <button
+                  type="button"
+                  onClick={() => setDetailSheet({ kind: "roadback" })}
+                  aria-label={`Open Road Back — ${data.wallet.balance} free coins, ${100 - data.wallet.balance} short of the 100-coin Gauntlet stake line. See every way back today.`}
+                  className="mono mt-3 flex w-full items-center gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-left text-xs font-bold"
+                >
+                  <Icon name="wallet" size={16} className="shrink-0 text-[var(--accent)]" />
+                  <span className="min-w-0 flex-1">
+                    Road Back — {data.wallet.balance} free coins · how to reach the 100 stake line
+                  </span>
+                  <Icon name="chevron" size={16} className="shrink-0 text-[var(--faint)]" />
+                </button>
+              ) : null}
               <RunItBackCard
                 duels={data.duels}
                 setFeedback={setFeedback}
@@ -11855,6 +13690,7 @@ export function App() {
                 }}
                 onExitDuel={() => setFocusDuelId(null)}
                 coachState={data.profile?.coach_duel_state ?? "pending"}
+                botReactionsMuted={data.profile?.bot_reactions_muted ?? false}
                 onPlayFor50={() => {
                   setFocusDuelId(null);
                   setWagerReq({ wager: 50, nonce: Date.now() });
@@ -12027,6 +13863,49 @@ export function App() {
                 ) : null}
                 <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
               </button>
+              {/* Week in the League — the ONE doorway row into the
+                  completed-week recap sheet: gauntlet result,
+                  division outcome, qualifying weekly awards, your
+                  week line, and the next-week preview, all derived
+                  server-side from the real record. The recap lives
+                  in the sheet; this row only carries the week and
+                  its headline numbers. */}
+              <button
+                type="button"
+                onClick={() => setDetailSheet({ kind: "weekRecap" })}
+                aria-label={
+                  weekRecapData
+                    ? `Open Week in the League — ${weekRecapData.week_label}, ${weekRecapData.finished_duels} finished duels, you went ${weekRecapData.kass.wins} and ${weekRecapData.kass.losses}, ${weekRecapData.division.headline}, gauntlet ${weekRecapData.gauntlet.headline.toLowerCase()}, ${weekRecapData.awards.length} weekly awards`
+                    : "Open Week in the League — recap of the most recently completed Mon–Sun Detroit week"
+                }
+                className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+              >
+                <span
+                  className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                  style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                  aria-hidden
+                >
+                  <Icon name="medal" size={22} className="text-[var(--gold)]" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="font-display block text-[15px] leading-tight font-extrabold">
+                    Week in the League{weekRecapData ? ` — ${weekRecapData.week_label}` : ""}
+                  </span>
+                  <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                    {weekRecapData
+                      ? weekRecapData.finished_duels === 0
+                        ? `No duels that week · ${weekRecapData.division.headline}`
+                        : `${weekRecapData.kass.wins}W–${weekRecapData.kass.losses}L · ${weekRecapData.division.headline} · Gauntlet: ${weekRecapData.gauntlet.headline}`
+                      : "Last completed Mon–Sun week · gauntlet, division & awards"}
+                  </span>
+                </span>
+                {weekRecapData && weekRecapData.awards.length > 0 ? (
+                  <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--gold)]">
+                    {weekRecapData.awards.length} award{weekRecapData.awards.length === 1 ? "" : "s"}
+                  </span>
+                ) : null}
+                <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+              </button>
               {/* Weekend Gauntlet — one line on League, opening the
                   same bracket sheet as Battle. Standings stay the
                   League's one job; this is only a signpost. */}
@@ -12083,6 +13962,37 @@ export function App() {
                         : "— vs standings"}
                   </span>
                 ) : null}
+                <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+              </button>
+              {/* Record Book — the ONE doorway row into the all-time
+                  leaders sheet: category records from finished duels
+                  against you only (server-derived). The records live
+                  in the sheet; this row carries no record stat, so
+                  nothing on the League screen duplicates the book. */}
+              <button
+                type="button"
+                onClick={() => setDetailSheet({ kind: "recordBook" })}
+                aria-label="Open the Record Book — all-time category leaders from finished duels against you only"
+                className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+              >
+                <span
+                  className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                  style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                  aria-hidden
+                >
+                  <Icon name="trophy" size={22} className="text-[var(--gold)]" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="font-display block text-[15px] leading-tight font-extrabold">
+                    Record Book
+                  </span>
+                  <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                    All-time leaders — biggest pot, best score, streaks &amp; more
+                  </span>
+                </span>
+                <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--gold)]">
+                  All-time
+                </span>
                 <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
               </button>
               {/* League activity — the ONE doorway row into the
@@ -12459,10 +14369,35 @@ export function App() {
             }}
             refresh={refresh}
             showToast={showToast}
+            onOpenScout={(name) => setDetailSheet({ kind: "scout", rivalName: name })}
           />
         ) : null}
         {detailSheet?.kind === "orderbook" ? (
           <OrderBookSheet onClose={() => setDetailSheet(null)} />
+        ) : null}
+        {detailSheet?.kind === "roadback" ? (
+          <RoadBackSheet
+            balance={data.wallet.balance}
+            btcQty={btcPosition?.qty ?? 0}
+            meta={data.duel_meta}
+            questState={questState.data ?? null}
+            dailyPick={dailyPick}
+            patternState={patternState.data ?? null}
+            titles={data.titles}
+            onClose={() => setDetailSheet(null)}
+            onGoTrade={() => {
+              setDetailSheet(null);
+              go("trade");
+            }}
+            onGoComeback={() => {
+              setDetailSheet(null);
+              go("battle");
+              scrollToComeback();
+            }}
+            onOpenQuests={() => setDetailSheet({ kind: "quests" })}
+            onOpenPick={() => setDetailSheet({ kind: "dailypick" })}
+            onOpenHunter={() => setDetailSheet({ kind: "pattern" })}
+          />
         ) : null}
         {detailSheet?.kind === "pattern" && patternState.data?.ok ? (
           <PatternHunterSheet
@@ -12597,6 +14532,27 @@ export function App() {
             }}
           />
         ) : null}
+        {detailSheet?.kind === "recordBook" ? (
+          <RecordBookSheet
+            data={recordBookData}
+            loadError={recordBookQ.isError}
+            onRetry={() => recordBookQ.refetch()}
+            duels={data.duels}
+            identity={shareIdentity}
+            youAvatarId={myAvatarId}
+            youRing={myRingHex}
+            youLevel={traderLevel?.level ?? null}
+            onClose={() => setDetailSheet(null)}
+            setFeedback={setFeedback}
+            showToast={showToast}
+            refresh={refresh}
+            onEnterDuel={(duelId) => {
+              setDetailSheet(null);
+              setTab("battle");
+              setFocusDuelId(duelId);
+            }}
+          />
+        ) : null}
         {detailSheet?.kind === "division" ? (
           <DivisionSheet
             data={divisionData}
@@ -12620,6 +14576,14 @@ export function App() {
               }).find((r) => r.you);
               if (row) setDetailSheet({ kind: "player", row });
             }}
+          />
+        ) : null}
+        {detailSheet?.kind === "weekRecap" ? (
+          <WeekRecapSheet
+            data={weekRecapData}
+            loadError={weekRecapQ.isError}
+            onRetry={() => weekRecapQ.refetch()}
+            onClose={() => setDetailSheet(null)}
           />
         ) : null}
         {detailSheet?.kind === "titleHistory" ? (
@@ -12853,6 +14817,7 @@ export function App() {
                 >
                   {key === "battle" ? (
                     <span
+                      key={active ? "battle-on" : "battle-off"}
                       className="tab-icon absolute top-0 left-1/2 grid h-16 w-16 place-items-center rounded-full"
                       aria-hidden
                       style={{
@@ -12865,7 +14830,7 @@ export function App() {
                           : "0 10px 24px rgba(0,0,0,0.6), 0 0 0 3px #050507, 0 0 20px rgba(198,241,53,0.32)",
                       }}
                     >
-                      <TabIcon name="battle" size={42} />
+                      <span className={active ? "tab-squash block" : "block"}><TabIcon name="battle" size={42} /></span>
                       {badge ? (
                         <span
                           key={badge.text}
@@ -12878,6 +14843,7 @@ export function App() {
                     </span>
                   ) : (
                     <span
+                      key={active ? `${key}-on` : `${key}-off`}
                       className="tab-icon relative leading-none"
                       aria-hidden
                       style={{
@@ -12885,7 +14851,7 @@ export function App() {
                         filter: "drop-shadow(0 3px 4px rgba(0,0,0,0.5))",
                       }}
                     >
-                      {key === "league" ? <Trophy3D size={34} /> : <TabIcon name={icon} size={34} />}
+                      <span className={active ? "tab-squash block" : "block"}>{key === "league" ? <Trophy3D size={34} /> : <TabIcon name={icon} size={34} />}</span>
                       {badge ? (
                         <span
                           key={badge.text}
@@ -14178,7 +16144,7 @@ function replayFacts(duel: Duel, sprint: SprintState): { caption: string; fact: 
       const did = nearest.kind === "sell" ? "sold" : "bought";
       const pos = rangePos(nearest.price);
       const where = pos >= 0.85 ? "near the duel high" : pos <= 0.15 ? "near the duel low" : `at $${fmtPrice(nearest.price)}`;
-      caption = `${clock(change.tMs)} — ${who} ${did} ${where}; ${leaderName.toLowerCase()} the lead for the last time.`;
+      caption = `${clock(change.tMs)} — ${who} ${did} ${where}; ${change.leader === "you" ? "you took" : leaderName} the lead for the last time.`;
     } else {
       caption = `${clock(change.tMs)} — ${leaderName} the lead for the last time, BTC $${fmtPrice(change.price)}.`;
     }
@@ -14384,6 +16350,506 @@ function TurningPointReplay({ duel, sprint }: { duel: Duel; sprint: SprintState 
   );
 }
 
+// ---------- duel game review (Battle, finished duels) ----------
+// One Review button on Battle's finished-duel surfaces opens this
+// sheet: the shipped turning-point replay chart, then the lap
+// record as facts — score and positions at each 30s mark, that
+// lap's BTC move, and how the points gap moved. Best/costliest
+// laps are named neutrally with their real deltas; no accuracy
+// score (six snapshots are too few to grade honestly) and no
+// judgment labels. Lap deltas are integer tenths server-side, so
+// they sum exactly to the final points gap shown at the bottom.
+// A duel with no stored lap record reads plainly and shows nothing
+// reconstructed. Read-only: opening it moves no coins.
+
+type DuelReview = ApiResponse<typeof api, "getDuelReview">;
+
+function fmtBtcMove(pct: number): string {
+  const rounded = Math.round(pct * 100) / 100;
+  if (rounded === 0) return "0.00%";
+  return `${rounded > 0 ? "+" : "−"}${Math.abs(rounded).toFixed(2)}%`;
+}
+
+function DuelReviewSheet({ duel, onClose }: { duel: Duel; onClose: () => void }) {
+  const reviewQ = useQuery({
+    queryKey: ["duel-review", duel.id],
+    queryFn: () => api.getDuelReview({ duelId: duel.id }),
+    staleTime: 0,
+  });
+  const review: DuelReview | null = reviewQ.data ?? null;
+  const kindLabel =
+    duel.kind === "title"
+      ? `Title fight · game ${duel.game_number} of 3`
+      : duel.kind === "comeback"
+        ? "Comeback room"
+        : duel.kind === "gauntlet"
+          ? "Weekend Gauntlet round"
+          : `${duel.wager}-coin room · game ${duel.game_number}`;
+  const sprint: SprintState | null =
+    review?.has_lap_data && review.sprint
+      ? { ok: true, message: "", ...review.sprint }
+      : null;
+  const deltaSumTenths = review
+    ? review.laps.reduce((s, l) => s + Math.round(l.delta * 10), 0)
+    : 0;
+  return (
+    <BottomSheet
+      label={`Duel review: you vs ${duel.opponent} (BOT)`}
+      title="Duel Review"
+      subtitle={`You vs ${duel.opponent} (BOT) · ${kindLabel} · ${fmtDate(duel.completed_at ?? duel.created_at)}`}
+      onClose={onClose}
+    >
+      {reviewQ.isPending ? (
+        <p className="mono mt-4 text-sm font-semibold text-[var(--dim)]" role="status">
+          Loading the lap record…
+        </p>
+      ) : reviewQ.isError || !review ? (
+        <div className="mt-4">
+          <p className="text-sm font-semibold">The lap record couldn't load.</p>
+          <button
+            type="button"
+            className={`${ghostBtn} mt-3`}
+            aria-label="Retry loading the duel review"
+            onClick={() => reviewQ.refetch()}
+          >
+            Try again
+          </button>
+        </div>
+      ) : !review.ok ? (
+        <p className="mt-4 text-sm font-semibold">{review.message}</p>
+      ) : !review.has_lap_data || !sprint ? (
+        <p className="mt-4 text-[15px] font-semibold">No lap data for this duel</p>
+      ) : (
+        <>
+          <TurningPointReplay duel={duel} sprint={sprint} />
+          {review.best_lap && review.costliest_lap ? (
+            review.best_lap.lap === review.costliest_lap.lap ? (
+              <p className="mono mt-3 text-[13px] font-black">
+                Every lap moved the gap by {fmtPoints(review.best_lap.delta)} pts
+              </p>
+            ) : (
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <div className="rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5">
+                  <p className="mono text-[10px] font-black tracking-[0.14em] text-[var(--dim)] uppercase">
+                    Best lap
+                  </p>
+                  <p className="font-display mt-0.5 text-lg leading-tight font-black" style={{ color: "var(--accent)" }}>
+                    {fmtPoints(review.best_lap.delta)} pts
+                    <span className="mono ml-1.5 text-[11px] font-bold text-[var(--dim)]">
+                      Lap {review.best_lap.lap}
+                    </span>
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5">
+                  <p className="mono text-[10px] font-black tracking-[0.14em] text-[var(--dim)] uppercase">
+                    Costliest lap
+                  </p>
+                  <p className="font-display mt-0.5 text-lg leading-tight font-black" style={{ color: "var(--red)" }}>
+                    {fmtPoints(review.costliest_lap.delta)} pts
+                    <span className="mono ml-1.5 text-[11px] font-bold text-[var(--dim)]">
+                      Lap {review.costliest_lap.lap}
+                    </span>
+                  </p>
+                </div>
+              </div>
+            )
+          ) : null}
+          <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
+            Score and positions at each 30-second mark. BTC move is that lap's;
+            the delta is how the points gap moved.
+          </p>
+          <ol className="mt-2 divide-y divide-[var(--border)]">
+            {review.laps.map((l) => (
+              <li
+                key={l.lap}
+                className="grid grid-cols-[52px_minmax(0,1fr)_auto] items-center gap-2.5 py-2.5"
+                aria-label={`Lap ${l.lap}, ${fmtDuelClock(l.mark_sec)}: you ${betName(nearestBet(l.your_exposure_pct))}, BTC ${fmtBtcMove(l.btc_move_pct)}, ${duel.opponent} ${betName(nearestBet(l.opp_exposure_pct))}. Score ${fmtPoints(l.your_points)} to ${fmtPoints(l.opp_points)} points. Gap moved ${fmtPoints(l.delta)} points.`}
+              >
+                <div>
+                  <p className="font-display text-sm leading-tight font-black">Lap {l.lap}</p>
+                  <p className="mono text-[11px] font-bold text-[var(--dim)]">
+                    {fmtDuelClock(l.mark_sec)}
+                  </p>
+                </div>
+                <div className="min-w-0">
+                  <p className="mono text-[12px] leading-snug font-bold break-words">
+                    You {betName(nearestBet(l.your_exposure_pct))} · BTC{" "}
+                    <span style={{ color: l.btc_move_pct > 0 ? "var(--accent)" : l.btc_move_pct < 0 ? "var(--red)" : "var(--dim)" }}>
+                      {fmtBtcMove(l.btc_move_pct)}
+                    </span>{" "}
+                    · {duel.opponent} {betName(nearestBet(l.opp_exposure_pct))}
+                  </p>
+                  <p className="mono mt-0.5 text-[11px] leading-snug text-[var(--dim)]">
+                    Score {fmtPoints(l.your_points)} – {fmtPoints(l.opp_points)} pts ·{" "}
+                    {l.gap > 0
+                      ? `you lead by ${l.gap.toFixed(1)}`
+                      : l.gap < 0
+                        ? `${duel.opponent} leads by ${Math.abs(l.gap).toFixed(1)}`
+                        : "level"}
+                  </p>
+                </div>
+                <span
+                  className="mono rounded-full px-2 py-1 text-[12px] font-black whitespace-nowrap"
+                  style={{
+                    background: "var(--surface2)",
+                    color: l.delta > 0 ? "var(--accent)" : l.delta < 0 ? "var(--red)" : "var(--dim)",
+                    boxShadow: "inset 0 0 0 1px var(--border)",
+                  }}
+                >
+                  {fmtPoints(l.delta)}
+                </span>
+              </li>
+            ))}
+          </ol>
+          <p className="mono mt-3 rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5 text-[12px] leading-relaxed font-bold">
+            Lap deltas {review.laps.map((l) => fmtPoints(l.delta)).join(" ")} ={" "}
+            {fmtPoints(deltaSumTenths / 10)} pts — the final points gap (you{" "}
+            {fmtPoints(review.your_points ?? 0)}, {duel.opponent}{" "}
+            {fmtPoints(review.opp_points ?? 0)}).
+          </p>
+          <p className="mono mt-3 text-[11px] leading-relaxed text-[var(--dim)]">
+            Read-only review — opening it moved no coins and started nothing.
+          </p>
+        </>
+      )}
+    </BottomSheet>
+  );
+}
+
+// The Review chip on Battle's finished-duel surfaces.
+function DuelReviewButton({ duel, onOpen }: { duel: Duel; onOpen: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={`Review this duel vs ${duel.opponent} (BOT) — lap-by-lap score, positions, BTC moves, and the turning point. Read-only, no coins move.`}
+      className="mono ml-2 rounded-full bg-[var(--surface2)] px-2 py-0.5 align-middle text-[10px] font-bold tracking-wide uppercase"
+      style={{ color: "#b79cff", boxShadow: "inset 0 0 0 1px rgba(167,139,250,0.55)" }}
+    >
+      Review
+    </button>
+  );
+}
+
+// ---------- series review (Battle, finished best-of-3) ----------
+// One Series Review entry on Battle's finished surfaces — the
+// deciding game's card in "My duels" and the Battle result surface
+// — beside the existing per-duel Review, opening one sheet over it:
+// the series score big, each completed game's score and winner
+// (tap opens that game's existing Duel Review; closing it returns
+// here), the combined lap deltas of the games with lap data
+// reconciling exactly to their summed points gap, the series
+// turning point (the single largest lap swing, named by game +
+// lap), and the best/costliest lap across the series in neutral
+// words. A game with no stored laps reads "No lap data for this
+// game" and is excluded from the lap math, with the exclusion
+// stated; a series with no lap data at all shows scores only,
+// plainly. Title series included; gauntlet rounds never (the
+// bracket is the series). Read-only: opening it moves no coins.
+
+// The deciding game of a decided series carries the one entry —
+// earlier games keep only their per-duel Review.
+function isSeriesReviewGame(duels: Duel[], duel: Duel): boolean {
+  if (duel.kind === "gauntlet" || duel.series_id == null) return false;
+  if (duel.status !== "completed") return false;
+  const info = seriesInfo(duels, duel);
+  if (!info.decided) return false;
+  const completed = info.games
+    .filter((g) => g.status === "completed")
+    .sort((a, b) => a.game_number - b.game_number || a.id - b.id);
+  return completed[completed.length - 1]?.id === duel.id;
+}
+
+function SeriesReviewButton({
+  duel,
+  onOpen,
+  variant,
+}: {
+  duel: Duel;
+  onOpen: () => void;
+  variant: "chip" | "button";
+}) {
+  const label = `Series Review vs ${duel.opponent} (BOT) — the finished best-of-3: series score, every game's score, combined lap deltas, and the series turning point. Read-only, no coins move.`;
+  if (variant === "chip") {
+    return (
+      <button
+        type="button"
+        onClick={onOpen}
+        aria-label={label}
+        className="mono ml-2 rounded-full bg-[var(--surface2)] px-2 py-0.5 align-middle text-[10px] font-bold tracking-wide uppercase"
+        style={{ color: "var(--gold)", boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.55)" }}
+      >
+        Series Review
+      </button>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className={`${ghostBtn} w-full`}
+      style={{ color: "var(--gold)", boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.55)" }}
+      aria-label={label}
+      onClick={onOpen}
+    >
+      Series Review
+    </button>
+  );
+}
+
+type SeriesReview = ApiResponse<typeof api, "getSeriesReview">;
+
+function SeriesReviewSheet({
+  duel,
+  duels,
+  onClose,
+}: {
+  duel: Duel;
+  duels: Duel[];
+  onClose: () => void;
+}) {
+  const reviewQ = useQuery({
+    queryKey: ["series-review", duel.id],
+    queryFn: () => api.getSeriesReview({ duelId: duel.id }),
+    staleTime: 0,
+  });
+  const review: SeriesReview | null = reviewQ.data ?? null;
+  const [reviewGameId, setReviewGameId] = useState<number | null>(null);
+  const reviewGame =
+    reviewGameId != null && review
+      ? (duels.find((d) => d.id === reviewGameId) ??
+        // The game is in the stored series even if it fell off the
+        // capped duels list — the per-game sheet reads its record
+        // by id, so the series' own fields carry the header.
+        (() => {
+          const g = review.games.find((x) => x.duel_id === reviewGameId);
+          return g
+            ? {
+                ...duel,
+                id: g.duel_id,
+                game_number: g.game_number,
+                winner: g.winner,
+                your_points: g.your_points,
+                opp_points: g.opp_points,
+                your_score: g.your_score,
+                opp_score: g.opp_score,
+                completed_at: g.completed_at,
+              }
+            : undefined;
+        })())
+      : undefined;
+  const opponent = review?.opponent || duel.opponent;
+  const isTitle = (review?.kind ?? duel.kind) === "title";
+  const lastGame = review?.games[review.games.length - 1];
+  const turning = review?.turning_point ?? null;
+  const best = review?.best_lap ?? null;
+  const costliest = review?.costliest_lap ?? null;
+  const gameList = (nums: number[]) =>
+    nums.map((n) => `game ${n}`).join(nums.length > 2 ? ", " : " and ").replace(/, ([^,]*)$/, " and $1");
+  return (
+    <>
+      <BottomSheet
+        label={`Series review: you vs ${opponent} (BOT)`}
+        title="Series Review"
+        subtitle={`You vs ${opponent} (BOT) · ${isTitle ? "Title series" : "Best-of-3 series"} · ${fmtDate(lastGame?.completed_at ?? duel.completed_at ?? duel.created_at)}`}
+        onClose={onClose}
+      >
+        {reviewQ.isPending ? (
+          <p className="mono mt-4 text-sm font-semibold text-[var(--dim)]" role="status">
+            Loading the series record…
+          </p>
+        ) : reviewQ.isError || !review ? (
+          <div className="mt-4">
+            <p className="text-sm font-semibold">The series record couldn't load.</p>
+            <button
+              type="button"
+              className={`${ghostBtn} mt-3`}
+              aria-label="Retry loading the series review"
+              onClick={() => reviewQ.refetch()}
+            >
+              Try again
+            </button>
+          </div>
+        ) : !review.ok ? (
+          <p className="mt-4 text-sm font-semibold">{review.message}</p>
+        ) : (
+          <>
+            <div
+              className="mt-4 rounded-[var(--radius)] px-4 py-4 text-center"
+              style={{
+                background: "linear-gradient(160deg, #2a1a5e 0%, #1d1245 100%)",
+                boxShadow: "inset 0 0 0 1.5px rgba(167,139,250,0.6), inset 0 1px 0 rgba(255,255,255,0.1)",
+              }}
+              aria-label={`Series score: you ${review.your_wins}, ${opponent} ${review.opp_wins}. ${review.series_winner === "you" ? "You win the series." : `${opponent} (BOT) wins the series.`}`}
+            >
+              <p className="mono text-[10px] font-black tracking-[0.16em] text-[var(--dim)] uppercase">
+                {isTitle ? "Title series" : "Series"}
+              </p>
+              <div className="mt-1 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2">
+                <p className="font-display truncate text-sm font-black tracking-wide uppercase">You</p>
+                <p className="font-display text-5xl leading-none font-black">
+                  {review.your_wins}–{review.opp_wins}
+                </p>
+                <p className="font-display flex flex-wrap items-center justify-center gap-x-1 gap-y-0.5 text-[13px] leading-tight font-black tracking-wide break-words uppercase">
+                  {opponent}
+                  <span className="mono rounded px-1 py-px text-[9px] font-black whitespace-nowrap" style={{ background: "var(--violet)", color: "#ffffff" }}>
+                    BOT
+                  </span>
+                </p>
+              </div>
+              <p
+                className="font-display mt-2 text-sm font-black"
+                style={{ color: review.series_winner === "you" ? "var(--gold)" : "#b79cff" }}
+              >
+                {review.series_winner === "you" ? "You win the series" : `${opponent} wins the series`}
+              </p>
+            </div>
+
+            <ol className="mt-2 divide-y divide-[var(--border)]">
+              {review.games.map((g) => {
+                const score =
+                  g.your_points != null && g.opp_points != null
+                    ? `${fmtPoints(g.your_points)} – ${fmtPoints(g.opp_points)} pts`
+                    : g.your_score != null && g.opp_score != null
+                      ? `${g.your_score.toFixed(1)} – ${g.opp_score.toFixed(1)}`
+                      : "no score stored";
+                const winnerLabel = g.winner === "you" ? "You won" : `${opponent} won`;
+                return (
+                  <li key={g.duel_id}>
+                    <button
+                      type="button"
+                      onClick={() => setReviewGameId(g.duel_id)}
+                      aria-label={`Game ${g.game_number}${g.game_number === 3 ? ", the Decider" : ""}: ${score}, ${winnerLabel}.${g.has_lap_data ? "" : " No lap data for this game."} Open this game's Duel Review.`}
+                      className="grid w-full grid-cols-[64px_minmax(0,1fr)_auto] items-center gap-2.5 py-2.5 text-left"
+                    >
+                      <span>
+                        <span className="font-display block text-sm leading-tight font-black">
+                          Game {g.game_number}
+                        </span>
+                        {g.game_number === 3 ? (
+                          <span className="mono block text-[11px] font-bold" style={{ color: "var(--gold)" }}>
+                            Decider
+                          </span>
+                        ) : g.completed_at ? (
+                          <span className="mono block text-[11px] font-bold text-[var(--dim)]">
+                            {fmtDate(g.completed_at)}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="min-w-0">
+                        <span className="mono block text-[13px] leading-snug font-bold break-words">
+                          {score} ·{" "}
+                          <span style={{ color: g.winner === "you" ? "var(--gold)" : "#b79cff" }}>
+                            {winnerLabel}
+                          </span>
+                        </span>
+                        {!g.has_lap_data ? (
+                          <span className="mono mt-0.5 block text-[11px] leading-snug text-[var(--dim)]">
+                            No lap data for this game
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="mono text-[11px] font-black tracking-wide whitespace-nowrap uppercase" style={{ color: "#b79cff" }}>
+                        Review ›
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ol>
+
+            {review.lap_game_numbers.length === 0 ? (
+              <p className="mt-4 text-[15px] font-semibold">No lap data for this series — scores only.</p>
+            ) : (
+              <>
+                <div className="mono mt-3 rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5 text-[12px] leading-relaxed font-bold">
+                  {review.games
+                    .filter((g) => g.has_lap_data)
+                    .map((g) => (
+                      <p key={g.duel_id}>
+                        Game {g.game_number} laps {g.lap_deltas.map((d) => fmtPoints(d)).join(" ")} ={" "}
+                        {fmtPoints(g.final_gap ?? 0)} pts
+                      </p>
+                    ))}
+                  <p className="mt-1">
+                    Combined {fmtPoints(review.combined_lap_delta ?? 0)} pts — the summed points gap
+                    across {review.lap_game_numbers.length === review.games.length ? "the series" : gameList(review.lap_game_numbers)}{" "}
+                    (you {fmtPoints(review.summed_your_points ?? 0)}, {opponent}{" "}
+                    {fmtPoints(review.summed_opp_points ?? 0)}).
+                  </p>
+                  {review.missing_lap_game_numbers.length > 0 ? (
+                    <p className="mt-1 text-[var(--dim)]">
+                      Lap math covers {gameList(review.lap_game_numbers)} only —{" "}
+                      {gameList(review.missing_lap_game_numbers)}{" "}
+                      {review.missing_lap_game_numbers.length === 1 ? "has" : "have"} no lap data and{" "}
+                      {review.missing_lap_game_numbers.length === 1 ? "is" : "are"} excluded.
+                    </p>
+                  ) : null}
+                </div>
+
+                {turning ? (
+                  <div className="mt-3 rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5">
+                    <p className="mono text-[10px] font-black tracking-[0.14em] text-[var(--dim)] uppercase">
+                      Series turning point
+                    </p>
+                    <p className="mt-0.5 text-[13px] leading-snug font-bold">
+                      Game {turning.game_number} · Lap {turning.lap} — the largest lap swing of the
+                      series: the gap moved {fmtPoints(turning.delta)} pts
+                      {turning.delta > 0
+                        ? " toward you."
+                        : turning.delta < 0
+                          ? ` toward ${opponent}.`
+                          : " — it did not move."}
+                    </p>
+                  </div>
+                ) : null}
+
+                {best && costliest ? (
+                  best.duel_id === costliest.duel_id && best.lap === costliest.lap ? (
+                    <p className="mono mt-3 text-[13px] font-black">
+                      Every lap moved the gap by {fmtPoints(best.delta)} pts
+                    </p>
+                  ) : (
+                    <div className="mt-3 grid grid-cols-2 gap-2">
+                      <div className="rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5">
+                        <p className="mono text-[10px] font-black tracking-[0.14em] text-[var(--dim)] uppercase">
+                          Best lap
+                        </p>
+                        <p className="font-display mt-0.5 text-lg leading-tight font-black" style={{ color: "var(--accent)" }}>
+                          {fmtPoints(best.delta)} pts
+                        </p>
+                        <p className="mono text-[11px] font-bold text-[var(--dim)]">
+                          Game {best.game_number} · Lap {best.lap}
+                        </p>
+                      </div>
+                      <div className="rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5">
+                        <p className="mono text-[10px] font-black tracking-[0.14em] text-[var(--dim)] uppercase">
+                          Costliest lap
+                        </p>
+                        <p className="font-display mt-0.5 text-lg leading-tight font-black" style={{ color: "var(--red)" }}>
+                          {fmtPoints(costliest.delta)} pts
+                        </p>
+                        <p className="mono text-[11px] font-bold text-[var(--dim)]">
+                          Game {costliest.game_number} · Lap {costliest.lap}
+                        </p>
+                      </div>
+                    </div>
+                  )
+                ) : null}
+              </>
+            )}
+            <p className="mono mt-3 text-[11px] leading-relaxed text-[var(--dim)]">
+              Read-only review — opening it moved no coins and started nothing.
+            </p>
+          </>
+        )}
+      </BottomSheet>
+      {reviewGame ? (
+        <DuelReviewSheet duel={reviewGame} onClose={() => setReviewGameId(null)} />
+      ) : null}
+    </>
+  );
+}
+
 // ---------- sealed pick cards (D5) ----------
 // Two cards face each other: yours shows your pick with a small
 // lock; the rival's sits face-down "Locked in" (bot locks at once,
@@ -14516,6 +16982,96 @@ function voidReasonText(duel: Duel): string {
   }
 }
 
+// ---------- avatar reactions (Battle duel surfaces) ----------
+// Six preset respectful reactions only — no free-text chat, free
+// for everyone, cosmetic only: sending one moves no coins, scores,
+// positions, or duel state, and the bot's preset reply can never
+// reveal a sealed pick or a position (it is picked from this fixed
+// table by the reaction sent, nothing about the duel is read).
+const DUEL_REACTIONS = [
+  "Good luck",
+  "Well played",
+  "Wow",
+  "Thanks",
+  "Good game",
+  "Oops",
+] as const;
+type DuelReaction = (typeof DUEL_REACTIONS)[number];
+const REACTION_COOLDOWN_MS = 10_000;
+const REACTION_BUBBLE_MS = 2_100;
+
+// Bot replies: preset respectful lines, flavored per rival so each
+// bot answers in character. Deterministic — the same reaction to
+// the same bot always earns the same line.
+const BOT_REACTION_REPLIES: Record<DuelReaction, Record<string, string>> = {
+  "Good luck": {
+    Nova: "Thanks — let's run it clean!",
+    BearTrap: "Appreciate it. Good luck to you too.",
+    KasKing: "Respect. Good luck!",
+    SteadyEddie: "Thanks. Steady now.",
+    PixelPete: "Thanks! Good luck!",
+    HodlQueen: "Thanks — holding my nerve.",
+  },
+  "Well played": {
+    Nova: "Thanks — you too!",
+    BearTrap: "Appreciate that. Well played.",
+    KasKing: "Respect. Well played!",
+    SteadyEddie: "Thanks. Nicely done.",
+    PixelPete: "Wow, thanks! You too!",
+    HodlQueen: "Thanks — well played.",
+  },
+  Wow: {
+    Nova: "Wow is right!",
+    BearTrap: "Ha — wow indeed.",
+    KasKing: "Wow. Respect.",
+    SteadyEddie: "Wow. Steady now.",
+    PixelPete: "Wow!!",
+    HodlQueen: "Wow — holding on.",
+  },
+  Thanks: {
+    Nova: "Anytime!",
+    BearTrap: "Of course. Good game.",
+    KasKing: "Anytime. Respect.",
+    SteadyEddie: "You're welcome.",
+    PixelPete: "Anytime!",
+    HodlQueen: "Anytime — good game.",
+  },
+  "Good game": {
+    Nova: "Good game!",
+    BearTrap: "Good game. Respect.",
+    KasKing: "Good game!",
+    SteadyEddie: "Good game. Well played.",
+    PixelPete: "Good game!!",
+    HodlQueen: "Good game — thanks.",
+  },
+  Oops: {
+    Nova: "Ha — all good!",
+    BearTrap: "All good. Shake it off.",
+    KasKing: "All good. Respect.",
+    SteadyEddie: "All good. Steady now.",
+    PixelPete: "Oops — all good!",
+    HodlQueen: "All good — holding on.",
+  },
+};
+const BOT_REACTION_FALLBACK: Record<DuelReaction, string> = {
+  "Good luck": "Thanks — good luck to you too!",
+  "Well played": "Thanks — you too!",
+  Wow: "Wow is right!",
+  Thanks: "Anytime!",
+  "Good game": "Good game!",
+  Oops: "All good!",
+};
+// In-character reply pace: Nova answers fast, SteadyEddie takes
+// his time, HodlQueen slowest — always a short delay.
+const BOT_REACTION_DELAY_MS: Record<string, number> = {
+  Nova: 700,
+  PixelPete: 800,
+  KasKing: 900,
+  BearTrap: 1000,
+  SteadyEddie: 1400,
+  HodlQueen: 1500,
+};
+
 // ---------- live battle room (sprint duel) ----------
 // Full-screen duel (D7): entering a live duel hides the tab bar and
 // gives the duel the whole screen — score line, tug bar with the
@@ -14541,6 +17097,7 @@ function BattleScreen({
   onEnterDuel,
   onExitDuel,
   coachState,
+  botReactionsMuted,
   onPlayFor50,
   onOpenGauntlet,
 }: {
@@ -14559,6 +17116,7 @@ function BattleScreen({
   onEnterDuel: (duelId: number) => void;
   onExitDuel: () => void;
   coachState: string;
+  botReactionsMuted: boolean;
   onPlayFor50: () => void;
   onOpenGauntlet: () => void;
 }) {
@@ -14575,6 +17133,8 @@ function BattleScreen({
   const [localPick, setLocalPick] = useState<{ duelId: number; pct: number } | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [reviewDuelId, setReviewDuelId] = useState<number | null>(null);
+  const [seriesReviewDuelId, setSeriesReviewDuelId] = useState<number | null>(null);
   const [practiceOpen, setPracticeOpen] = useState(false);
   const [flyChip, setFlyChip] = useState<{ text: string; key: number } | null>(null);
   const chipTimer = useRef<number | null>(null);
@@ -14590,6 +17150,110 @@ function BattleScreen({
     chipTimer.current = window.setTimeout(() => setFlyChip(null), 420);
   };
 
+  // Avatar Reactions: pop-in open state, the two speech bubbles,
+  // the 10s send cooldown, and the bot-mute preference (server-
+  // persisted on the profile; the override only bridges the gap
+  // until the refreshed state lands). Cosmetic only — nothing here
+  // reads or writes coins, scores, positions, or duel state.
+  const [reactionOpen, setReactionOpen] = useState(false);
+  const [youBubble, setYouBubble] = useState<{ text: string; key: number } | null>(null);
+  const [botBubble, setBotBubble] = useState<{ text: string; key: number } | null>(null);
+  const [cooldownLeftSec, setCooldownLeftSec] = useState(0);
+  const [muteOverride, setMuteOverride] = useState<boolean | null>(null);
+  const botMuted = muteOverride ?? botReactionsMuted;
+  const youBubbleTimer = useRef<number | null>(null);
+  const botBubbleTimer = useRef<number | null>(null);
+  const botReplyTimer = useRef<number | null>(null);
+  const cooldownTimer = useRef<number | null>(null);
+  useEffect(() => {
+    if (muteOverride !== null && muteOverride === botReactionsMuted) {
+      setMuteOverride(null);
+    }
+  }, [muteOverride, botReactionsMuted]);
+  useEffect(
+    () => () => {
+      if (youBubbleTimer.current) window.clearTimeout(youBubbleTimer.current);
+      if (botBubbleTimer.current) window.clearTimeout(botBubbleTimer.current);
+      if (botReplyTimer.current) window.clearTimeout(botReplyTimer.current);
+      if (cooldownTimer.current) window.clearTimeout(cooldownTimer.current);
+    },
+    [],
+  );
+  const muteMut = useMutation({
+    mutationFn: (muted: boolean) => api.setBotReactionsMuted({ muted }),
+    onSuccess: (r) => {
+      setMuteOverride(r.muted);
+      refresh();
+    },
+    onError: () => {
+      setMuteOverride(null);
+      setFeedback("That mute change didn't save — try again.");
+    },
+  });
+  const cooldownLeftMs = cooldownLeftSec * 1000;
+  const sendReaction = (reaction: DuelReaction, opponent: string) => {
+    if (cooldownLeftSec > 0) return;
+    const nowMs = Date.now();
+    setReactionOpen(false);
+    // 10s cooldown as a one-second timeout chain counting the
+    // button down 10s -> 1s, then the chat icon returns.
+    setCooldownLeftSec(REACTION_COOLDOWN_MS / 1000);
+    if (cooldownTimer.current) window.clearTimeout(cooldownTimer.current);
+    const step = (left: number) => {
+      cooldownTimer.current = window.setTimeout(() => {
+        const next = left - 1;
+        setCooldownLeftSec(next);
+        if (next > 0) step(next);
+      }, 1000);
+    };
+    step(REACTION_COOLDOWN_MS / 1000);
+    if (youBubbleTimer.current) window.clearTimeout(youBubbleTimer.current);
+    setYouBubble({ text: reaction, key: nowMs });
+    youBubbleTimer.current = window.setTimeout(
+      () => setYouBubble(null),
+      REACTION_BUBBLE_MS,
+    );
+    // Sound only if the player's existing opt-in arena sound is
+    // already on — playCue enforces that (and reduced motion).
+    playCue("reaction");
+    if (botReplyTimer.current) window.clearTimeout(botReplyTimer.current);
+    if (!botMuted) {
+      const reply =
+        BOT_REACTION_REPLIES[reaction][opponent] ??
+        BOT_REACTION_FALLBACK[reaction];
+      const delay = BOT_REACTION_DELAY_MS[opponent] ?? 900;
+      botReplyTimer.current = window.setTimeout(() => {
+        if (botBubbleTimer.current) window.clearTimeout(botBubbleTimer.current);
+        setBotBubble({ text: reply, key: Date.now() });
+        botBubbleTimer.current = window.setTimeout(
+          () => setBotBubble(null),
+          REACTION_BUBBLE_MS,
+        );
+      }, delay);
+    }
+  };
+  // A different duel starts with a clean slate (the cooldown is
+  // the player's, so it carries across; bubbles and the pop-in
+  // belong to the duel they were sent in).
+  const reactionDuelId = duel?.id ?? null;
+  useEffect(() => {
+    setReactionOpen(false);
+    setYouBubble(null);
+    setBotBubble(null);
+    if (botReplyTimer.current) window.clearTimeout(botReplyTimer.current);
+  }, [reactionDuelId]);
+  const toggleBotMuted = () => {
+    const next = !botMuted;
+    setMuteOverride(next);
+    if (next) {
+      // Muting silences a reply already on its way, too.
+      if (botReplyTimer.current) window.clearTimeout(botReplyTimer.current);
+      if (botBubbleTimer.current) window.clearTimeout(botBubbleTimer.current);
+      setBotBubble(null);
+    }
+    muteMut.mutate(next);
+  };
+
   const sprintQ = useQuery({
     queryKey: ["duel-sprint", duel?.id ?? 0],
     queryFn: () => api.getDuelSprint({ duelId: duel?.id ?? 0 }),
@@ -14600,7 +17264,20 @@ function BattleScreen({
   const sprint = sprintQ.data?.ok ? sprintQ.data : null;
   const livePrice = useLiveBtcPrice();
   const price = sprint?.price ?? livePrice;
-
+  // Modern Arena duel juice (trimmed): a scale bump + flash on a
+  // real lead flip, at most once per 5s, plus the lead cue when
+  // sound is on. No screen shake, no vignette.
+  const flipYouPts = duel ? (sprint?.you?.points ?? duel.your_points ?? duelSidePoints(duel, price, "you")) : 0;
+  const flipOppPts = duel ? (sprint?.opp?.points ?? duel.opp_points ?? duelSidePoints(duel, price, "opponent")) : 0;
+  const flipLeader: "you" | "opp" | null =
+    duel && duel.status === "active" && duel.phase === "live"
+      ? flipYouPts > flipOppPts + 0.05
+        ? "you"
+        : flipOppPts > flipYouPts + 0.05
+          ? "opp"
+          : null
+      : null;
+  const leadFlip = useLeadFlip(flipLeader, duel?.id ?? 0);
   const isLive = duel != null && duel.status === "active";
   const now = useNowTick(isLive, 250);
 
@@ -14660,6 +17337,7 @@ function BattleScreen({
   const tradeMut = useMutation({
     mutationFn: (args: { duelId: number; targetPct: BetPct }) => api.duelTrade(args),
     onSuccess: (r) => {
+      if (r.ok) playCue("fill");
       if (!r.ok) setFeedback(r.message);
       refresh();
       void sprintQ.refetch();
@@ -14864,8 +17542,186 @@ function BattleScreen({
     rivalMeta(meta, duel.opponent)?.style ??
     RIVALS.find((r) => r.name === duel.opponent)?.style ??
     null;
+
+  // Avatar Reactions render pieces, shared by the score header
+  // (live phase + result, fullscreen and Battle card) and the
+  // sealed/flipping cards. Live or finished duels only — an open
+  // room that hasn't started gets no button.
+  const canReact = isLive || finished;
+  const reactionButtonAt = (posClass: string) =>
+    canReact ? (
+    <button
+      type="button"
+      onClick={() => setReactionOpen((o) => !o)}
+      aria-expanded={reactionOpen}
+      aria-haspopup="dialog"
+      aria-label={
+        cooldownLeftMs > 0
+          ? `Reactions — next reaction in ${cooldownLeftSec} seconds. Tap to ${reactionOpen ? "close" : "open"} the preset reactions.`
+          : `Send a reaction — opens six preset reactions. ${reactionOpen ? "Tap to close." : ""}`
+      }
+      className={`absolute z-30 grid h-[34px] w-[34px] place-items-center rounded-full ${posClass}`}
+      style={
+        cooldownLeftMs > 0
+          ? {
+              background: "var(--surface2)",
+              color: "var(--gold)",
+              boxShadow: "inset 0 0 0 1.5px rgba(255,201,60,0.6)",
+            }
+          : {
+              background: "var(--accent)",
+              color: "var(--accent-ink)",
+              boxShadow:
+                "0 3px 0 rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.45)",
+            }
+      }
+    >
+      {cooldownLeftMs > 0 ? (
+        <span className="mono text-[12px] font-black" aria-hidden>
+          {cooldownLeftSec}s
+        </span>
+      ) : (
+        <Icon name="chat" size={18} />
+      )}
+    </button>
+  ) : null;
+  const renderBubble = (
+    bubble: { text: string; key: number } | null,
+    side: "you" | "bot",
+    posClass: string,
+  ) =>
+    bubble ? (
+      <span
+        key={bubble.key}
+        role="status"
+        aria-label={
+          side === "you"
+            ? `You said: ${bubble.text}`
+            : `${duel.opponent} (BOT) said: ${bubble.text}`
+        }
+        className={`reaction-bubble pointer-events-none absolute z-30 flex max-w-[128px] items-center gap-1.5 rounded-2xl px-2.5 py-1.5 text-center ${posClass}`}
+        style={{
+          transform: "translateX(-50%)",
+          background: side === "you" ? "var(--accent)" : "var(--violet)",
+          color: side === "you" ? "var(--accent-ink)" : "#ffffff",
+          boxShadow: "var(--shadow-pop)",
+        }}
+      >
+        {side === "bot" ? (
+          <span
+            className="mono shrink-0 rounded px-1 py-px text-[8px] font-black"
+            style={{ background: "rgba(0,0,0,0.35)", color: "#ffffff" }}
+            aria-hidden
+          >
+            BOT
+          </span>
+        ) : null}
+        <span className="font-display text-[13px] leading-tight font-black">
+          {bubble.text}
+        </span>
+        <span
+          aria-hidden
+          className="absolute -bottom-[5px] left-1/2 h-2.5 w-2.5 -translate-x-1/2 rotate-45"
+          style={{ background: side === "you" ? "var(--accent)" : "var(--violet)" }}
+        />
+      </span>
+    ) : null;
+  const reactionPanel = (posClass: string) =>
+    reactionOpen && canReact ? (
+      <div
+        role="dialog"
+        aria-label="Send a reaction"
+        className={`coach-in absolute left-0 z-40 w-[min(264px,calc(100vw-32px))] rounded-[var(--radius)] bg-[var(--surface)] p-2.5 ${posClass}`}
+        style={{
+          boxShadow:
+            "var(--shadow-pop), inset 0 0 0 1.5px rgba(167,139,250,0.55)",
+        }}
+      >
+        <div className="flex items-center justify-between px-1">
+          <p className="font-display text-[13px] font-black tracking-wide uppercase">
+            React
+          </p>
+          <button
+            type="button"
+            onClick={() => setReactionOpen(false)}
+            aria-label="Close reactions"
+            className="grid h-7 w-7 place-items-center rounded-full bg-[var(--surface2)]"
+            style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+          >
+            <Icon name="x" size={14} />
+          </button>
+        </div>
+        <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+          {DUEL_REACTIONS.map((r) => (
+            <button
+              key={r}
+              type="button"
+              disabled={cooldownLeftMs > 0}
+              onClick={() => sendReaction(r, duel.opponent)}
+              aria-label={`Send reaction: ${r}`}
+              className="font-display rounded-full bg-[var(--surface2)] px-2 py-2 text-[13px] font-black disabled:opacity-40"
+              style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+            >
+              {r}
+            </button>
+          ))}
+        </div>
+        {cooldownLeftMs > 0 ? (
+          <p
+            className="mono mt-2 text-center text-[11px] font-black"
+            style={{ color: "var(--gold)" }}
+            role="status"
+          >
+            Next reaction in {cooldownLeftSec}s
+          </p>
+        ) : null}
+        <button
+          type="button"
+          disabled={muteMut.isPending}
+          onClick={toggleBotMuted}
+          aria-pressed={botMuted}
+          aria-label={
+            botMuted
+              ? "Bot reactions are muted — tap to unmute rival reaction bubbles"
+              : "Bot reactions are on — tap to mute rival reaction bubbles"
+          }
+          className="mt-2 flex w-full items-center justify-between rounded-full bg-[var(--surface2)] px-3 py-2 disabled:opacity-50"
+          style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+        >
+          <span className="font-display text-[12px] font-black">
+            Bot reactions
+          </span>
+          <span
+            className="mono rounded-full px-2 py-0.5 text-[10px] font-black tracking-wide uppercase"
+            style={
+              botMuted
+                ? { background: "rgba(255,82,82,0.16)", color: "var(--red)" }
+                : { background: "rgba(198,241,53,0.16)", color: "var(--accent)" }
+            }
+          >
+            {botMuted ? "Muted" : "On"}
+          </span>
+        </button>
+        <p className="mono mt-1.5 text-center text-[10px] font-semibold text-[var(--dim)]">
+          Free · preset reactions only
+        </p>
+      </div>
+    ) : null;
+
+  // Sealed/flipping overlay: button by your card avatar, bubbles
+  // over each card, pop-in over the cards themselves so the secret
+  // pick buttons below stay tappable while it is open.
+  const sealedReactionOverlay = (
+    <>
+      {renderBubble(youBubble, "you", "left-1/4 top-2")}
+      {renderBubble(botBubble, "bot", "left-3/4 top-2")}
+      {reactionButtonAt("left-[calc(25%+12px)] top-[52px]")}
+      {reactionPanel("top-2")}
+    </>
+  );
+
   const scoreHeader = (
-    <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-2">
+    <div className="relative grid grid-cols-[1fr_auto_1fr] items-start gap-2">
       <div className="min-w-0 text-center">
         <span className="relative inline-flex justify-center pt-3">
           {youLead ? (
@@ -14874,6 +17730,8 @@ function BattleScreen({
             </span>
           ) : null}
           <AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={52} level={youLevel} />
+          {renderBubble(youBubble, "you", "left-1/2 top-0")}
+          {reactionButtonAt("-right-4 -bottom-1")}
         </span>
         {isTitleDuel ? (
           <p className="mx-auto mt-1.5 w-fit max-w-full rounded-full px-3 py-1" style={{ background: "#0a0a10", boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.28)" }}>
@@ -14890,10 +17748,12 @@ function BattleScreen({
           disabled={!sprint?.you}
           onClick={() => sprint?.you && setBreakdown({ name: "You", side: sprint.you, points: youPts })}
           aria-label={sprint?.you ? `You ${fmtPoints(youPts)} points — tap for your badges` : "Your points pending"}
-          className="score-number font-display block w-full text-[36px] leading-none disabled:opacity-100"
+          className="score-number font-display display-outline block w-full text-[36px] leading-none disabled:opacity-100"
           style={{ color: "var(--accent)" }}
         >
-          {sealed || open ? "—" : fmtPoints(youPts)}
+          <span key={leadFlip?.side === "you" ? leadFlip.key : "you-score"} className={leadFlip?.side === "you" ? "lead-flip-bump inline-block" : "inline-block"}>
+            {sealed || open ? "—" : fmtPoints(youPts)}
+          </span>
         </button>
       </div>
       <div className="pt-7 text-center">
@@ -14929,6 +17789,7 @@ function BattleScreen({
               size={52}
             />
           </span>
+          {renderBubble(botBubble, "bot", "left-1/2 top-0")}
         </span>
         {isTitleDuel ? (
           <p className="mx-auto mt-1.5 w-fit max-w-full rounded-full px-3 py-1" style={{ background: "#0a0a10", boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.28)" }}>
@@ -14952,12 +17813,15 @@ function BattleScreen({
           disabled={!sprint?.opp}
           onClick={() => sprint?.opp && setBreakdown({ name: duel.opponent, side: sprint.opp, points: oppPts })}
           aria-label={sprint?.opp ? `${duel.opponent} ${fmtPoints(oppPts)} points — tap for their badges` : "Rival points pending"}
-          className="score-number font-display block w-full text-[36px] leading-none disabled:opacity-100"
+          className="score-number font-display display-outline block w-full text-[36px] leading-none disabled:opacity-100"
           style={{ color: "#b79cff" }}
         >
-          {sealed || open ? "—" : fmtPoints(oppPts)}
+          <span key={leadFlip?.side === "opp" ? leadFlip.key : "opp-score"} className={leadFlip?.side === "opp" ? "lead-flip-bump inline-block" : "inline-block"}>
+            {sealed || open ? "—" : fmtPoints(oppPts)}
+          </span>
         </button>
       </div>
+      {reactionPanel("top-full mt-2")}
     </div>
   );
 
@@ -15091,11 +17955,26 @@ function BattleScreen({
           </p>
         </>
       )}
-      <ShareResultButton
-        className="mt-3 w-full"
-        ariaLabel={`Share this result — opens your result card vs ${duel.opponent} (BOT) with a copy-text version. Nothing posts itself.`}
-        onClick={() => setShareOpen(true)}
-      />
+      <div className="mt-3 grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          className={`${ghostBtn} w-full`}
+          aria-label={`Review this duel vs ${duel.opponent} (BOT) — lap-by-lap score, positions, BTC moves, and the turning point. Read-only, no coins move.`}
+          onClick={() => setReviewDuelId(duel.id)}
+        >
+          Review
+        </button>
+        <ShareResultButton
+          className="w-full"
+          ariaLabel={`Share this result — opens your result card vs ${duel.opponent} (BOT) with a copy-text version. Nothing posts itself.`}
+          onClick={() => setShareOpen(true)}
+        />
+      </div>
+      {isSeriesReviewGame(duels, duel) ? (
+        <div className="mt-2">
+          <SeriesReviewButton duel={duel} variant="button" onOpen={() => setSeriesReviewDuelId(duel.id)} />
+        </div>
+      ) : null}
     </>
   ) : null;
 
@@ -15154,6 +18033,12 @@ function BattleScreen({
           identity={identity}
           onClose={() => setShareOpen(false)}
         />
+      ) : null}
+      {reviewDuelId === duel.id && finished ? (
+        <DuelReviewSheet duel={duel} onClose={() => setReviewDuelId(null)} />
+      ) : null}
+      {seriesReviewDuelId === duel.id && finished ? (
+        <SeriesReviewSheet duel={duel} duels={duels} onClose={() => setSeriesReviewDuelId(null)} />
       ) : null}
     </>
   );
@@ -15220,7 +18105,7 @@ function BattleScreen({
               >
                 {sealedSec}
               </p>
-              <div className="mt-3">
+              <div className="relative mt-3">
                 <SealedCards
                   myPick={myPick}
                   oppPick={null}
@@ -15231,6 +18116,7 @@ function BattleScreen({
                   youRing={youRing}
                   youLevel={youLevel}
                 />
+                {sealedReactionOverlay}
               </div>
               <p className="font-display mt-5 text-center text-[17px] font-black">How much rides on BTC?</p>
               <div className="mt-2.5">
@@ -15255,7 +18141,7 @@ function BattleScreen({
               <p className="mt-1.5 text-center text-sm font-semibold text-[var(--dim)]">
                 Same price for both. Most points wins.
               </p>
-              <div className="mt-4">
+              <div className="relative mt-4">
                 <SealedCards
                   myPick={myPick ?? 0}
                   oppPick={oppPick ?? 0}
@@ -15266,6 +18152,7 @@ function BattleScreen({
                   youRing={youRing}
                   youLevel={youLevel}
                 />
+                {sealedReactionOverlay}
               </div>
               <p className="mono mt-4 text-center text-[12px] font-bold" style={{ color: "var(--gold)" }} role="status">
                 Duel starts in a moment — 3:00 on the clock.
@@ -15791,6 +18678,10 @@ function PracticeDuel({
     phase === "done" ? "FINAL" : phase === "live" ? fmtClock(msLeft) : phase === "flip" ? "1:30" : "—";
   const youLead = youPts > oppPts + 0.05;
   const oppLead = oppPts > youPts + 0.05;
+  const practiceLeadFlip = useLeadFlip(
+    phase === "live" ? (youLead ? "you" : oppLead ? "opp" : null) : null,
+    "practice",
+  );
 
   const sprintTicks = ticks.map((t) => ({
     t: new Date(t.tMs).toISOString(),
@@ -15847,8 +18738,10 @@ function PracticeDuel({
           <AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={52} level={youLevel} />
         </span>
         <p className="font-display mt-1 text-[13px] leading-tight font-black">You</p>
-        <p className="score-number font-display text-[36px] leading-none" style={{ color: "var(--accent)" }}>
-          {phase === "pick" || phase === "countdown" || phase === "intro" ? "—" : fmtPoints(youPts)}
+        <p className="score-number font-display display-outline text-[36px] leading-none" style={{ color: "var(--accent)" }}>
+          <span key={practiceLeadFlip?.side === "you" ? practiceLeadFlip.key : "p-you"} className={practiceLeadFlip?.side === "you" ? "lead-flip-bump inline-block" : "inline-block"}>
+            {phase === "pick" || phase === "countdown" || phase === "intro" ? "—" : fmtPoints(youPts)}
+          </span>
         </p>
       </div>
       <div className="pt-7 text-center">
@@ -15878,8 +18771,10 @@ function PracticeDuel({
             BOT
           </span>
         </p>
-        <p className="score-number font-display text-[36px] leading-none" style={{ color: "#b79cff" }}>
-          {phase === "pick" || phase === "countdown" || phase === "intro" ? "—" : fmtPoints(oppPts)}
+        <p className="score-number font-display display-outline text-[36px] leading-none" style={{ color: "#b79cff" }}>
+          <span key={practiceLeadFlip?.side === "opp" ? practiceLeadFlip.key : "p-opp"} className={practiceLeadFlip?.side === "opp" ? "lead-flip-bump inline-block" : "inline-block"}>
+            {phase === "pick" || phase === "countdown" || phase === "intro" ? "—" : fmtPoints(oppPts)}
+          </span>
         </p>
       </div>
     </div>
@@ -16919,6 +19814,12 @@ function IndicatorSettingsSheet({
   vwapLoading,
   fib,
   fibLoading,
+  supertrend,
+  supertrendLoading,
+  cloud,
+  cloudLoading,
+  adx,
+  adxLoading,
   focus,
   saving,
   error,
@@ -16943,6 +19844,24 @@ function IndicatorSettingsSheet({
   // save. Null while loading or when history is too short.
   fib: FibResult | null;
   fibLoading: boolean;
+  // Supertrend computed from the draft period/multiplier over the
+  // real closed hourly candles, so the band and plain-words read
+  // below preview the settings the player is picking before they
+  // save. Null while loading or when history is too short.
+  supertrend: SupertrendResult | null;
+  supertrendLoading: boolean;
+  // Ichimoku Cloud computed from the draft periods over the real
+  // closed hourly candles, so the cloud and plain-words read
+  // below preview the settings the player is picking before they
+  // save. Null while loading or when history is too short.
+  cloud: CloudResult | null;
+  cloudLoading: boolean;
+  // ADX computed from the draft period over the real closed
+  // hourly candles, so the readings and plain-words read below
+  // preview the period the player is picking before they save.
+  // Null while loading or when history is too short.
+  adx: AdxResult | null;
+  adxLoading: boolean;
   focus: IndicatorSection;
   saving: boolean;
   error: string;
@@ -17018,7 +19937,7 @@ function IndicatorSettingsSheet({
   // Section heads carry the same plate colors as the chart chips:
   // sky = main-chart overlay, lime = sub-chart pane.
   const sectionHead = (id: IndicatorSection, title: string, note: string) => {
-    const overlay = id === "ema" || id === "bb" || id === "vwap" || id === "fib";
+    const overlay = id === "ema" || id === "bb" || id === "vwap" || id === "fib" || id === "st" || id === "cloud";
     return (
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2">
@@ -17300,6 +20219,160 @@ function IndicatorSettingsSheet({
             )}
           </div>
 
+          {/* Supertrend overlay */}
+          <div className="mt-3 rounded-2xl bg-[var(--surface2)] p-4">
+            {sectionHead(
+              "st",
+              stLabel(draft),
+              `A trailing band under price in an uptrend, over it in a downtrend — ATR(${draft.stPeriod}) × ${draft.stMultiplier.toFixed(1)} off each closed hourly candle's midpoint. The band is ${draft.stOn ? "on" : "off"} right now — tap the ${stLabel(draft)} chip on the chart to ${draft.stOn ? "hide" : "show"} it.`,
+            )}
+            <p className="mt-2.5 text-sm leading-relaxed text-[var(--dim)]">
+              It flips sides only when an hourly candle closes through
+              it — the still-forming hour never repaints the band, so
+              the level you see is the level that counts.
+            </p>
+            <PeriodControl
+              name="ATR period (closed hours)"
+              value={draft.stPeriod}
+              field={FIELDS.updateIndicatorSettings.stPeriod}
+              onChange={(v) => set({ stPeriod: clamp(Math.round(v), 2, 100) })}
+            />
+            <PeriodControl
+              name="Multiplier"
+              value={draft.stMultiplier}
+              step={0.1}
+              format={(n) => `${n.toFixed(1)}×`}
+              field={FIELDS.updateIndicatorSettings.stMultiplier}
+              onChange={(v) =>
+                set({ stMultiplier: clamp(Math.round(v * 10) / 10, 0.5, 10) })
+              }
+            />
+            <p className="mono mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
+              Shorter period or smaller multiplier = a tighter band
+              that flips sooner; longer or larger = a wider band that
+              holds through more noise. 10 · 3.0 is the classic setup.
+            </p>
+            {supertrend ? (
+              <div className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                <p>
+                  Band{" "}
+                  <span className="font-bold" style={{ color: "#38bdf8" }}>
+                    ${fmtPrice(supertrend.current)}
+                  </span>{" "}
+                  · {supertrend.direction === "up" ? "uptrend side (under price)" : "downtrend side (over price)"}
+                  {" "}since {fmtDetroitTime(supertrend.directionSinceT)} ET
+                  <br />
+                  Price{" "}
+                  <span className="font-bold text-[var(--text)]">
+                    ${fmtPrice(supertrend.price)}
+                  </span>{" "}
+                  is{" "}
+                  <span className="font-bold text-[var(--text)]">
+                    {Math.abs(supertrend.priceDistPct).toFixed(2)}%{" "}
+                    {supertrend.priceDistPct >= 0 ? "above" : "below"} the band
+                  </span>
+                  <br />
+                  ATR({supertrend.period}) ${fmtPrice(supertrend.atr)} ·{" "}
+                  {supertrend.candleCount.toLocaleString()} closed hourly
+                  candles · as of {fmtDetroitTime(supertrend.asOfSec)} ET
+                  {supertrend.formingExcluded
+                    ? " — the still-forming hour is not counted"
+                    : ""}
+                </p>
+                <p className="mt-2 font-bold text-[var(--text)]">
+                  {supertrendPlainRead(supertrend)}
+                </p>
+              </div>
+            ) : (
+              <p className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                {supertrendLoading
+                  ? "Loading the real Coinbase hourly candles to compute the band…"
+                  : `Coinbase hourly history doesn't reach ${draft.stPeriod + 1} closed candles right now, so there's no honest band to draw — it stays off the chart until it does.`}
+              </p>
+            )}
+          </div>
+
+          {/* Ichimoku Cloud overlay */}
+          <div className="mt-3 rounded-2xl bg-[var(--surface2)] p-4">
+            {sectionHead(
+              "cloud",
+              cloudLabel(draft),
+              `A displaced cloud of support and resistance — Tenkan ${draft.cloudTenkan}, Kijun ${draft.cloudKijun}, Senkou ${draft.cloudSenkou}, all midpoints of closed hourly candles. The cloud is ${draft.cloudOn ? "on" : "off"} right now — tap the ${cloudLabel(draft)} chip on the chart to ${draft.cloudOn ? "hide" : "show"} it.`,
+            )}
+            <p className="mt-2.5 text-sm leading-relaxed text-[var(--dim)]">
+              Green cloud under price is support; red cloud over
+              price is resistance; price inside the cloud means no
+              clear trend. The cloud is displaced {draft.cloudKijun}{" "}
+              closed hours forward, so the part under the newest
+              candle was computed {draft.cloudKijun} hours ago — the
+              still-forming hour never repaints it.
+            </p>
+            <PeriodControl
+              name="Tenkan period (closed hours)"
+              value={draft.cloudTenkan}
+              field={FIELDS.updateIndicatorSettings.cloudTenkan}
+              onChange={(v) => set({ cloudTenkan: clamp(Math.round(v), 2, 100) })}
+            />
+            <PeriodControl
+              name="Kijun period (closed hours)"
+              value={draft.cloudKijun}
+              field={FIELDS.updateIndicatorSettings.cloudKijun}
+              onChange={(v) => set({ cloudKijun: clamp(Math.round(v), 2, 200) })}
+            />
+            <PeriodControl
+              name="Senkou period (closed hours)"
+              value={draft.cloudSenkou}
+              field={FIELDS.updateIndicatorSettings.cloudSenkou}
+              onChange={(v) => set({ cloudSenkou: clamp(Math.round(v), 2, 300) })}
+            />
+            <p className="mono mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
+              Shorter periods = a thinner, quicker cloud that flips
+              sooner; longer = a thicker, slower one. 9 · 26 · 52 is
+              the classic Ichimoku setup. Kijun also sets how far
+              forward the cloud is displaced.
+            </p>
+            {cloud ? (
+              <div className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                <p>
+                  <span className="font-bold" style={{ color: cloud.color === "green" ? "var(--accent)" : "var(--red)" }}>
+                    {cloud.color === "green" ? "Green" : "Red"} cloud
+                  </span>{" "}
+                  top{" "}
+                  <span className="font-bold text-[var(--text)]">${fmtPrice(cloud.top)}</span>{" "}
+                  · bottom{" "}
+                  <span className="font-bold text-[var(--text)]">${fmtPrice(cloud.bottom)}</span>
+                  <br />
+                  Price{" "}
+                  <span className="font-bold text-[var(--text)]">${fmtPrice(cloud.price)}</span>{" "}
+                  is{" "}
+                  <span className="font-bold text-[var(--text)]">{cloud.position} the cloud</span>
+                  <br />
+                  Tenkan({cloud.tenkanPeriod}) ${fmtPrice(cloud.tenkan)} ·
+                  Kijun({cloud.kijunPeriod}) ${fmtPrice(cloud.kijun)}
+                  <br />
+                  Span A ${fmtPrice(cloud.spanA)} · Span B ${fmtPrice(cloud.spanB)}{" "}
+                  — computed on the {fmtDetroitTime(cloud.calcT)} ET closed
+                  candle, displaced {cloud.kijunPeriod} hours forward
+                  <br />
+                  {cloud.candleCount.toLocaleString()} closed hourly
+                  candles · as of {fmtDetroitTime(cloud.asOfSec)} ET
+                  {cloud.formingExcluded
+                    ? " — the still-forming hour is not counted"
+                    : ""}
+                </p>
+                <p className="mt-2 font-bold text-[var(--text)]">
+                  {cloudPlainRead(cloud)}
+                </p>
+              </div>
+            ) : (
+              <p className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                {cloudLoading
+                  ? "Loading the real Coinbase hourly candles to compute the cloud…"
+                  : `Coinbase hourly history doesn't reach ${draft.cloudSenkou + draft.cloudKijun} closed candles right now, so there's no honest displaced cloud to draw — it stays off the chart until it does.`}
+              </p>
+            )}
+          </div>
+
           {/* RSI */}
           <div className="mt-3 rounded-2xl bg-[var(--surface2)] p-4">
             {sectionHead(
@@ -17395,6 +20468,69 @@ function IndicatorSettingsSheet({
               field={FIELDS.updateIndicatorSettings.stochDPeriod}
               onChange={(v) => set({ stochDPeriod: clamp(Math.round(v), 1, 50) })}
             />
+          </div>
+
+          {/* ADX trend strength */}
+          <div className="mt-3 rounded-2xl bg-[var(--surface2)] p-4">
+            {sectionHead(
+              "adx",
+              adxLabel(draft),
+              `How strong the trend is, 0–100 — under 20 is chop, over 25 a real trend. The pane is ${draft.adxOn ? "on" : "off"} right now — tap the ${adxLabel(draft)} chip on the chart to ${draft.adxOn ? "hide" : "show"} it.`,
+            )}
+            <p className="mt-2.5 text-sm leading-relaxed text-[var(--dim)]">
+              Wilder smoothing over closed hourly candles only — the
+              still-forming hour never moves the lines, so the
+              reading you see is the reading that counts. +DI tracks
+              buyer push, −DI seller push.
+            </p>
+            <PeriodControl
+              name="ADX period"
+              value={draft.adxPeriod}
+              field={FIELDS.updateIndicatorSettings.adxPeriod}
+              onChange={(v) => set({ adxPeriod: clamp(Math.round(v), 2, 100) })}
+            />
+            <p className="mono mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
+              Shorter period = quicker, jumpier strength reads; longer
+              = slower, steadier. 14 is the classic Wilder setup.
+            </p>
+            {adx ? (
+              <div className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                <p>
+                  <span className="font-bold" style={{ color: "var(--gold)" }}>
+                    ADX {adx.adx.toFixed(1)}
+                  </span>{" "}
+                  ·{" "}
+                  <span className="font-bold" style={{ color: "var(--accent)" }}>
+                    +DI {adx.plusDi.toFixed(1)}
+                  </span>{" "}
+                  ·{" "}
+                  <span className="font-bold" style={{ color: "var(--red)" }}>
+                    −DI {adx.minusDi.toFixed(1)}
+                  </span>
+                  <br />
+                  {adx.candleCount.toLocaleString()} closed hourly
+                  candles · as of {fmtDetroitTime(adx.asOfSec)} ET
+                  {adx.formingExcluded
+                    ? " — the still-forming hour is not counted"
+                    : ""}
+                </p>
+                <p className="mt-2 font-bold text-[var(--text)]">
+                  {adxPlainRead(adx)}
+                </p>
+              </div>
+            ) : (
+              <p className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                {adxLoading
+                  ? "Loading the real Coinbase hourly candles to compute it…"
+                  : `Coinbase hourly history doesn't reach ${draft.adxPeriod * 2} closed candles right now, so there's no honest ${adxLabel(draft)} to show — the pane stays empty until it does.`}
+              </p>
+            )}
+            <p className="mt-2.5 text-xs leading-relaxed text-[var(--dim)]">
+              Honest catch: ADX confirms late — by the time it climbs
+              over 25 the move is already underway — and it says how
+              strong the trend is, not which way it's going. The
+              +DI / −DI gap carries the direction.
+            </p>
           </div>
 
           {alertError ? (
@@ -17966,9 +21102,11 @@ function CoachReviewSheet({
 // point. Everything on it comes from getTradeJournal, the server's
 // read-only FIFO walk over the full trade record + wallet ledger
 // (the Coach's Review matching, over the whole record instead of
-// the latest-100 window the client holds). The sheet itself only
-// reads: opening it, filtering, and tapping a close through to
-// its Coach's Review move no coins. Aggregates render only when
+// the latest-100 window the client holds). Opening it, filtering,
+// tapping a close through to its Coach's Review, and tagging a
+// close (setup / plan / mood / note, saved server-side by sell_id)
+// move no coins; the By-setup and plan-split groups unlock per
+// group at 3 tagged closes. Aggregates render only when
 // the server unlocked them (3+ closed trades) — below that the
 // sheet says how many closes are still needed instead of showing
 // a scorecard built on one or two trades. Open BTC is excluded
@@ -18002,15 +21140,16 @@ function JournalSheet({
     staleTime: 0,
   });
   const [filter, setFilter] = useState<"all" | "wins" | "losses">("all");
+  const [editingSellId, setEditingSellId] = useState<number | null>(null);
   const j = journalQ.data;
 
-  const sliceRow = (s: JournalSlice, label?: string) => (
+  const sliceRow = (s: JournalSlice, label?: string, withTag = false) => {
+    const coachRow = (
     <button
-      key={`${label ?? "slice"}-${s.sell_id}`}
       type="button"
       onClick={() => onOpenCoach(s.sell_id)}
       aria-label={`${label ?? "Closed trade"}: ${fmtSignedCoins(s.pnl_coins)}, sold ${fmtDetroitTime(new Date(s.exit_at).getTime() / 1000)} ET — open its Coach's Review`}
-      className="flex w-full items-center gap-3 rounded-2xl bg-[var(--surface2)] px-4 py-3 text-left"
+      className={`flex w-full items-center gap-3 px-4 py-3 text-left ${withTag ? "" : "rounded-2xl bg-[var(--surface2)]"}`}
     >
       <div className="min-w-0 flex-1">
         {label ? (
@@ -18036,7 +21175,7 @@ function JournalSheet({
             </span>
           ) : null}
         </p>
-        <p className="mono mt-0.5 text-[11px] leading-relaxed break-words text-[var(--dim)]">
+        <p className="mono mt-0.5 text-[11px] leading-snug break-words text-[var(--dim)]">
           Sold {fmtDetroitTime(new Date(s.exit_at).getTime() / 1000)} ET ·
           entry ${fmtPrice(s.entry_price)} → exit ${fmtPrice(s.exit_price)}
           <br />
@@ -18046,7 +21185,53 @@ function JournalSheet({
       </div>
       <Icon name="chevron" size={14} className="shrink-0 text-[var(--faint)]" />
     </button>
-  );
+    );
+    if (!withTag) {
+      return <div key={`${label ?? "slice"}-${s.sell_id}`}>{coachRow}</div>;
+    }
+    const tagged = s.setup_tag != null;
+    return (
+      <div
+        key={`slice-${s.sell_id}`}
+        className="overflow-hidden rounded-2xl bg-[var(--surface2)]"
+      >
+        {coachRow}
+        <button
+          type="button"
+          onClick={() => setEditingSellId(s.sell_id)}
+          aria-label={
+            tagged
+              ? `Edit tag for closed trade ${fmtSignedCoins(s.pnl_coins)} sold ${fmtDetroitTime(new Date(s.exit_at).getTime() / 1000)} ET: ${s.setup_tag}, plan ${s.plan_followed ? "followed" : "not followed"}, mood ${s.mood}`
+              : `Tag this trade — closed trade ${fmtSignedCoins(s.pnl_coins)} sold ${fmtDetroitTime(new Date(s.exit_at).getTime() / 1000)} ET`
+          }
+          className="flex w-full items-center gap-3 border-t border-[var(--border)] px-4 py-2.5 text-left"
+        >
+          <span className="min-w-0 flex-1">
+            {tagged ? (
+              <>
+                <span className="mono block text-[11px] font-bold break-words text-[var(--accent)]">
+                  {s.setup_tag} · Plan {s.plan_followed ? "followed" : "not followed"} · {s.mood}
+                </span>
+                {s.note ? (
+                  <span className="mt-0.5 block text-xs leading-relaxed break-words text-[var(--dim)]">
+                    {s.note}
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              <span className="mono block text-[11px] font-bold text-[var(--dim)]">
+                Tag this trade
+              </span>
+            )}
+          </span>
+          <span className="mono shrink-0 text-[11px] font-bold text-[var(--faint)]">
+            {tagged ? "Edit tag" : "Add"}
+          </span>
+          <Icon name="chevron" size={14} className="shrink-0 text-[var(--faint)]" />
+        </button>
+      </div>
+    );
+  };
 
   let body: ReactNode;
   if (journalQ.isPending) {
@@ -18105,6 +21290,47 @@ function JournalSheet({
         <p className="mono mt-1 text-[11px] leading-relaxed break-words text-[var(--dim)]">
           {sub}
         </p>
+      </div>
+    );
+    const tagGroupRow = (
+      name: string,
+      g: TradeJournal["by_setup"][number] | TradeJournal["plan_split"]["followed"],
+    ) => (
+      <div
+        key={name}
+        className="flex items-center gap-3 border-t border-[var(--border)] py-2.5 first:border-t-0 first:pt-0 last:pb-0"
+      >
+        <p className="min-w-0 flex-1 text-sm font-bold break-words">{name}</p>
+        {g.unlocked && g.win_rate_pct != null && g.net_coins != null ? (
+          <p className="mono shrink-0 text-right text-[11px] leading-relaxed font-bold">
+            {g.tagged_count} closed ·{" "}
+            {Number.isInteger(g.win_rate_pct)
+              ? g.win_rate_pct
+              : g.win_rate_pct.toFixed(1)}
+            % wins
+            <br />
+            <span
+              style={{
+                color:
+                  g.net_coins > 0
+                    ? "var(--gain)"
+                    : g.net_coins < 0
+                      ? "var(--loss)"
+                      : "var(--dim)",
+              }}
+            >
+              {fmtSignedCoins(g.net_coins)} net
+            </span>
+          </p>
+        ) : (
+          <p className="mono shrink-0 text-right text-[11px] leading-relaxed text-[var(--dim)]">
+            Tag {j.tag_unlock_at} closed trades to unlock
+            <br />
+            <span className="font-bold text-[var(--faint)]">
+              {g.tagged_count}/{j.tag_unlock_at}
+            </span>
+          </p>
+        )}
       </div>
     );
     body = (
@@ -18291,6 +21517,29 @@ function JournalSheet({
           {openNote}
         </p>
 
+        {j.closed_count > 0 ? (
+          <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+            <p className="mono text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+              By setup
+            </p>
+            <div className="mt-2">
+              {j.by_setup.map((g) => tagGroupRow(g.setup_tag, g))}
+            </div>
+            <p className="mono mt-3 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+              Plan followed vs not
+            </p>
+            <div className="mt-2">
+              {tagGroupRow("Plan followed", j.plan_split.followed)}
+              {tagGroupRow("Plan not followed", j.plan_split.not_followed)}
+            </div>
+            <p className="mono mt-2 text-[10px] leading-relaxed text-[var(--faint)]">
+              Tag a closed trade below with its setup, plan, and mood.
+              A setup or plan side shows its count, win rate, and net
+              coins once {j.tag_unlock_at} tagged closes are on it.
+            </p>
+          </div>
+        ) : null}
+
         <div className="mt-4">
           <SlidingSegmented<"all" | "wins" | "losses">
             options={[
@@ -18318,7 +21567,7 @@ function JournalSheet({
           ) : null}
           <div className="mt-2 space-y-2">
             {shownSlices.length > 0 ? (
-              shownSlices.map((s) => sliceRow(s))
+              shownSlices.map((s) => sliceRow(s, undefined, true))
             ) : (
               <p className="rounded-2xl bg-[var(--surface2)] px-4 py-4 text-sm leading-relaxed text-[var(--dim)]">
                 {j.closed_count === 0
@@ -18348,20 +21597,223 @@ function JournalSheet({
           {j.unmatched_sells > 0
             ? ` ${j.unmatched_sells} ${j.unmatched_sells === 1 ? "sell" : "sells"} had no buy on record and ${j.unmatched_sells === 1 ? "isn't" : "aren't"} counted — there's no entry to match against.`
             : ""}{" "}
-          Reading this journal moves no coins.
+          Reading this journal and tagging a close move no coins —
+          a tag never rewrites P&amp;L, your wallet, or the ledger.
         </p>
       </>
     );
   }
 
+  const editingSlice =
+    editingSellId != null
+      ? (j?.slices.find((s) => s.sell_id === editingSellId) ?? null)
+      : null;
+  return (
+    <>
+      <BottomSheet
+        label="Trade Journal"
+        title="Trade Journal"
+        subtitle="Realized P&L scorecard · BTC/USD"
+        onClose={onClose}
+      >
+        {body}
+      </BottomSheet>
+      {editingSlice && j ? (
+        <JournalTagSheet
+          slice={editingSlice}
+          noteMax={j.note_max}
+          onClose={() => setEditingSellId(null)}
+        />
+      ) : null}
+    </>
+  );
+}
+
+// Tag editor for one closed trade, opened from its tag row in the
+// Journal list. Fixed setup/mood lists only (the server refuses
+// anything outside them), plan followed yes/no, and a note capped
+// at the server's limit — the counter and the input cap state it,
+// and the server rejects a longer note rather than truncating.
+// Saving writes only the tag: no coins, P&L, wallet, or ledger.
+const JOURNAL_SETUP_OPTIONS: Array<NonNullable<JournalSlice["setup_tag"]>> = [
+  "Trend Follow",
+  "Breakout",
+  "Dip Buy",
+  "Range",
+  "News Move",
+  "Gut Call",
+];
+const JOURNAL_MOOD_OPTIONS: Array<NonNullable<JournalSlice["mood"]>> = [
+  "Calm",
+  "Confident",
+  "FOMO",
+  "Tilted",
+  "Bored",
+];
+
+function JournalTagSheet({
+  slice,
+  noteMax,
+  onClose,
+}: {
+  slice: JournalSlice;
+  noteMax: number;
+  onClose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [setupTag, setSetupTag] = useState<JournalSlice["setup_tag"]>(
+    slice.setup_tag,
+  );
+  const [planFollowed, setPlanFollowed] = useState<boolean | null>(
+    slice.plan_followed,
+  );
+  const [mood, setMood] = useState<JournalSlice["mood"]>(slice.mood);
+  const [note, setNote] = useState(slice.note);
+  const [error, setError] = useState<string | null>(null);
+  const saveMut = useMutation({
+    mutationFn: () =>
+      api.saveJournalTag({
+        sell_id: slice.sell_id,
+        // Guarded by canSave below; the server re-validates.
+        setup_tag: setupTag as NonNullable<JournalSlice["setup_tag"]>,
+        plan_followed: planFollowed as boolean,
+        mood: mood as NonNullable<JournalSlice["mood"]>,
+        note: note.trim(),
+      }),
+    onSuccess: () => {
+      onClose();
+      void queryClient.invalidateQueries({ queryKey: ["tradeJournal"] });
+    },
+    onError: (e) => {
+      setError(
+        e instanceof Error
+          ? e.message
+          : "That tag couldn't save — nothing was stored. Try again.",
+      );
+    },
+  });
+  const canSave =
+    setupTag != null &&
+    planFollowed != null &&
+    mood != null &&
+    !saveMut.isPending;
+  const chip = (selected: boolean) =>
+    `rounded-full border px-3.5 py-2 text-sm font-bold ${
+      selected
+        ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-ink)]"
+        : "border-[var(--border-strong)] bg-[var(--surface2)] text-[var(--text)]"
+    }`;
   return (
     <BottomSheet
-      label="Trade Journal"
-      title="Trade Journal"
-      subtitle="Realized P&L scorecard · BTC/USD"
+      label="Tag this trade"
+      title="Tag this trade"
+      subtitle={`${fmtSignedCoins(slice.pnl_coins)} · sold ${fmtDetroitTime(new Date(slice.exit_at).getTime() / 1000)} ET`}
       onClose={onClose}
     >
-      {body}
+      <div className="mt-4">
+        <p className={labelCls}>Setup</p>
+        <div className="flex flex-wrap gap-2">
+          {JOURNAL_SETUP_OPTIONS.map((option) => (
+            <button
+              key={option}
+              type="button"
+              aria-label={`Setup: ${option}`}
+              aria-pressed={setupTag === option}
+              className={chip(setupTag === option)}
+              onClick={() => setSetupTag(option)}
+            >
+              {option}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="mt-4">
+        <p className={labelCls}>Plan followed?</p>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            aria-label="Plan followed: Yes"
+            aria-pressed={planFollowed === true}
+            className={chip(planFollowed === true)}
+            onClick={() => setPlanFollowed(true)}
+          >
+            Yes
+          </button>
+          <button
+            type="button"
+            aria-label="Plan followed: No"
+            aria-pressed={planFollowed === false}
+            className={chip(planFollowed === false)}
+            onClick={() => setPlanFollowed(false)}
+          >
+            No
+          </button>
+        </div>
+      </div>
+      <div className="mt-4">
+        <p className={labelCls}>Mood</p>
+        <div className="flex flex-wrap gap-2">
+          {JOURNAL_MOOD_OPTIONS.map((option) => (
+            <button
+              key={option}
+              type="button"
+              aria-label={`Mood: ${option}`}
+              aria-pressed={mood === option}
+              className={chip(mood === option)}
+              onClick={() => setMood(option)}
+            >
+              {option}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="mt-4">
+        <label className={labelCls} htmlFor="journal-tag-note">
+          Note (optional) — up to {noteMax} characters
+        </label>
+        <textarea
+          id="journal-tag-note"
+          {...FIELDS.saveJournalTag.note}
+          className={`${inputCls} min-h-20 resize-none`}
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          placeholder="What happened on this one?"
+          aria-label={`Note, up to ${noteMax} characters`}
+        />
+        <p className="mono mt-1 text-right text-[11px] text-[var(--faint)]">
+          {note.length}/{noteMax}
+        </p>
+      </div>
+      {setupTag == null || planFollowed == null || mood == null ? (
+        <p className="mt-2 text-sm text-[var(--dim)]">
+          Pick a setup, plan, and mood to save.
+        </p>
+      ) : null}
+      {error ? (
+        <p
+          className="mt-2 text-sm font-semibold text-[var(--loss)]"
+          role="alert"
+        >
+          {error}
+        </p>
+      ) : null}
+      <div className="mt-4 flex items-center gap-3">
+        <button
+          type="button"
+          className={`${primaryBtn} shrink-0 whitespace-nowrap`}
+          disabled={!canSave}
+          onClick={() => {
+            setError(null);
+            saveMut.mutate();
+          }}
+        >
+          {saveMut.isPending ? "Saving…" : "Save tag"}
+        </button>
+        <p className="mono min-w-0 text-[11px] leading-relaxed text-[var(--faint)]">
+          Tagging moves no coins and never rewrites P&amp;L, wallet, or
+          ledger.
+        </p>
+      </div>
     </BottomSheet>
   );
 }
@@ -18404,6 +21856,9 @@ function templateOnLine(s: IndicatorSettings): string {
   if (s.bbOn) on.push(bbLabel(s));
   if (s.vwapOn) on.push(`${vwapLabel(s)}${s.vwapBands ? " ±1σ" : ""}`);
   if (s.fibOn) on.push(fibLabel(s));
+  if (s.stOn) on.push(stLabel(s));
+  if (s.cloudOn) on.push(cloudLabel(s));
+  if (s.adxOn) on.push(adxLabel(s));
   return `${on.length ? on.join(" · ") : "No overlays"} on · Pane ${oscillatorLabel(s)}`;
 }
 
@@ -18414,7 +21869,10 @@ function templateSettingsLine(s: IndicatorSettings): string {
   return (
     `${emaLabel(s)} ${onOff(s.emaOn)} · ${bbLabel(s)} ${onOff(s.bbOn)} · ` +
     `${vwapLabel(s)}${s.vwapBands ? " ±1σ" : ""} ${onOff(s.vwapOn)} · ` +
-    `${fibLabel(s)} ${onOff(s.fibOn)} · ${rsiLabel(s)} · ${macdLabel(s)} · ` +
+    `${fibLabel(s)} ${onOff(s.fibOn)} · ${stLabel(s)} ${onOff(s.stOn)} · ` +
+    `${cloudLabel(s)} ${onOff(s.cloudOn)} · ` +
+    `${adxLabel(s)} ${onOff(s.adxOn)} · ` +
+    `${rsiLabel(s)} · ${macdLabel(s)} · ` +
     `${stochLabel(s)} · ATR(${s.atrPeriod}, ${s.atrMultiplier}×, ${s.atrRiskCoins} coins)`
   );
 }
@@ -18431,39 +21889,48 @@ function chartPresets(cur: IndicatorSettings): ChartPreset[] {
     {
       id: "trend",
       name: "Trend",
-      membership: `${emaLabel(cur)} + ${vwapLabel(cur)}${cur.vwapBands ? " ±1σ" : ""} + ${fibLabel(cur)} on · ${bbLabel(cur)} off · ${rsiLabel(cur)} pane`,
+      membership: `${emaLabel(cur)} + ${vwapLabel(cur)}${cur.vwapBands ? " ±1σ" : ""} + ${fibLabel(cur)} + ${stLabel(cur)} + ${cloudLabel(cur)} + ${adxLabel(cur)} on · ${bbLabel(cur)} off · ${rsiLabel(cur)} pane`,
       settings: {
         ...cur,
         emaOn: true,
         bbOn: false,
         vwapOn: true,
         fibOn: true,
+        stOn: true,
+        cloudOn: true,
+        adxOn: true,
         oscillator: "rsi",
       },
     },
     {
       id: "momentum",
       name: "Momentum",
-      membership: `${rsiLabel(cur)} pane · all overlays off (${emaLabel(cur)}, ${bbLabel(cur)}, ${vwapLabel(cur)}, ${fibLabel(cur)}) · ${macdLabel(cur)} & ${stochLabel(cur)} stay one tap away on their chips — the chart shows one pane at a time`,
+      membership: `${rsiLabel(cur)} pane · all overlays off (${emaLabel(cur)}, ${bbLabel(cur)}, ${vwapLabel(cur)}, ${fibLabel(cur)}, ${stLabel(cur)}, ${cloudLabel(cur)}), ${adxLabel(cur)} pane off · ${macdLabel(cur)} & ${stochLabel(cur)} stay one tap away on their chips — the chart shows one pane at a time`,
       settings: {
         ...cur,
         emaOn: false,
         bbOn: false,
         vwapOn: false,
         fibOn: false,
+        stOn: false,
+        cloudOn: false,
+        adxOn: false,
         oscillator: "rsi",
       },
     },
     {
       id: "levels",
       name: "Levels",
-      membership: `${bbLabel(cur)} + ${fibLabel(cur)} on · ${emaLabel(cur)} & ${vwapLabel(cur)} off · ${stochLabel(cur)} pane · Volume Profile stays in Read — it's a sheet, not a chip`,
+      membership: `${bbLabel(cur)} + ${fibLabel(cur)} on · ${emaLabel(cur)}, ${vwapLabel(cur)}, ${stLabel(cur)}, ${cloudLabel(cur)} & ${adxLabel(cur)} off · ${stochLabel(cur)} pane · Volume Profile stays in Read — it's a sheet, not a chip`,
       settings: {
         ...cur,
         emaOn: false,
         bbOn: true,
         vwapOn: false,
         fibOn: true,
+        stOn: false,
+        cloudOn: false,
+        adxOn: false,
         oscillator: "stoch",
       },
     },
@@ -18816,6 +22283,101 @@ function ChartTemplatesSheet({
   );
 }
 
+// Trailing-stop set form, shared by the position card and the
+// Orders sheet: 1/2/3/5% presets plus a stepper down to 0.1% and
+// up to 10%. The initial stop is set server-side from the live
+// Coinbase spot; this form only picks the trail percent. Refusals
+// (no position, bracket active, one already set) come back from
+// the server and show inline via `error`.
+const TRAIL_LADDER = [0.1, 0.25, 0.5, 1, 1.5, 2, 3, 5, 7.5, 10];
+function TrailingStopForm({
+  livePrice,
+  pending,
+  error,
+  onSet,
+}: {
+  livePrice: number | null;
+  pending: boolean;
+  error: string;
+  onSet: (trailPct: number) => void;
+}) {
+  const [trailPct, setTrailPct] = useState(2);
+  const idx = TRAIL_LADDER.indexOf(trailPct);
+  const estStop = livePrice != null ? livePrice * (1 - trailPct / 100) : null;
+  return (
+    <div>
+      <p className="text-sm leading-relaxed text-[var(--dim)]">
+        Follows price up, locks in gains, sells if it falls {trailPct}% from
+        the high. Can whipsaw in chop — it can sell right before a bounce.
+      </p>
+      <div className="mt-2.5 flex flex-wrap items-center gap-1.5" role="group" aria-label="Trail percent presets">
+        {[1, 2, 3, 5].map((p) => (
+          <button
+            key={p}
+            type="button"
+            aria-pressed={trailPct === p}
+            aria-label={`Trail ${p} percent`}
+            onClick={() => setTrailPct(p)}
+            className="mono rounded-full px-3.5 py-2 text-xs font-black"
+            style={
+              trailPct === p
+                ? { background: "var(--red)", color: "#ffffff" }
+                : { background: "var(--surface2)", color: "var(--text)", boxShadow: "inset 0 0 0 1px var(--border-strong)" }
+            }
+          >
+            {p}%
+          </button>
+        ))}
+        <span className="ml-auto flex items-center gap-1.5">
+          <button
+            type="button"
+            aria-label="Tighter trail — step the trail percent down"
+            disabled={idx <= 0}
+            onClick={() => setTrailPct(TRAIL_LADDER[Math.max(0, idx - 1)] ?? 0.1)}
+            className="mono grid h-9 w-9 place-items-center rounded-full bg-[var(--surface2)] text-base font-black disabled:opacity-40"
+            style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+          >
+            −
+          </button>
+          <span className="mono min-w-[52px] text-center text-sm font-black" aria-label={`Trail percent ${trailPct}`}>
+            {trailPct}%
+          </span>
+          <button
+            type="button"
+            aria-label="Wider trail — step the trail percent up"
+            disabled={idx >= TRAIL_LADDER.length - 1}
+            onClick={() => setTrailPct(TRAIL_LADDER[Math.min(TRAIL_LADDER.length - 1, idx + 1)] ?? 10)}
+            className="mono grid h-9 w-9 place-items-center rounded-full bg-[var(--surface2)] text-base font-black disabled:opacity-40"
+            style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+          >
+            +
+          </button>
+        </span>
+      </div>
+      <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+        {livePrice != null && estStop != null
+          ? `At the live price $${fmtPrice(livePrice)}, a ${trailPct}% trail starts your stop near $${fmtPrice(estStop)} — the server sets the exact stop from its own live read when you tap Set. The stop then ratchets up behind new highs and never moves down; a touch sells the whole position at the live price.`
+          : "The server sets the exact stop from its own live Coinbase read when you tap Set. The stop then ratchets up behind new highs and never moves down; a touch sells the whole position at the live price."}
+      </p>
+      {error ? (
+        <p className="mt-2 rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5 text-sm leading-relaxed font-semibold" role="status">
+          {error}
+        </p>
+      ) : null}
+      <button
+        type="button"
+        disabled={pending}
+        onClick={() => onSet(trailPct)}
+        aria-label={`Set a ${trailPct} percent trailing stop on your open BTC position`}
+        className="mono mt-3 w-full rounded-full py-3 text-sm font-black text-white disabled:opacity-40"
+        style={{ background: "var(--red)" }}
+      >
+        {pending ? "Setting…" : `Set trailing stop · ${trailPct}% trail`}
+      </button>
+    </div>
+  );
+}
+
 function PortfolioSection({
   positions,
   trades,
@@ -18909,6 +22471,11 @@ function PortfolioSection({
   const [customCoins, setCustomCoins] = useState("");
   const [range, setRange] = useState<CandleRange>("24H");
   const [chartType, setChartType] = useState<ChartType>("candles");
+  // Chart Measure Tool: local toggle on the chart card. The ruler
+  // itself lives in MarketChart; switching range keeps the toggle
+  // on but clears the points (different candle granularity), and
+  // toggling off clears and restores scrubbing. Nothing stored.
+  const [measureOn, setMeasureOn] = useState(false);
   // Indicator settings: seeded from the server copy (player card) so
   // a reload restores them; sheet edits preview live in local state
   // and persist through updateIndicatorSettings on Save.
@@ -19128,9 +22695,146 @@ function PortfolioSection({
     },
     onError: () => setFeedback("That bracket didn't cancel — try again."),
   });
+  // Trailing stop (one per open position, stored server-side with
+  // its high-water mark): the chart draws the dashed red stop
+  // line + TS tag, the position card and Orders sheet set / manage
+  // / cancel it, and the app-level watcher ratchets it behind new
+  // highs and fills a touch off the live Coinbase spot. Never
+  // alongside a bracket — the server refuses either create while
+  // the other guard is active. Shares the watcher's cache key.
+  const trailingQ = useQuery({
+    queryKey: ["trailingStop"],
+    queryFn: () => api.getTrailingStop({}),
+    staleTime: 10_000,
+  });
+  const trailingStop: TrailingStop | null = trailingQ.data?.trailing_stop ?? null;
+  const refreshTrailing = () =>
+    queryClient.invalidateQueries({ queryKey: ["trailingStop"] });
+  const [trailingFormOpen, setTrailingFormOpen] = useState(false);
+  const [trailingError, setTrailingError] = useState("");
+  const createTrailingMut = useMutation({
+    mutationFn: (trailPct: number) => api.createTrailingStop({ trailPct }),
+    onSuccess: (r) => {
+      if (r.ok) {
+        showToast(r.message);
+        setTrailingFormOpen(false);
+        setTrailingError("");
+      } else {
+        setTrailingError(r.message);
+        setFeedback(r.message);
+      }
+      refreshTrailing();
+    },
+    onError: () =>
+      setTrailingError("That trailing stop didn't save — check your connection and try again."),
+  });
+  const deleteTrailingMut = useMutation({
+    mutationFn: (id: number) => api.deleteTrailingStop({ id }),
+    onSuccess: (r) => {
+      if (r.ok) showToast(r.message);
+      else setFeedback(r.message);
+      refreshTrailing();
+    },
+    onError: () => setFeedback("That trailing stop didn't cancel — try again."),
+  });
+
+  // Chart Drawings v1: horizontal rays + trendlines anchored to
+  // real candle closes (time + price), persisted server-side, max
+  // 5. The Draw pill opens the tool picker; arming a tool turns
+  // Measure off (Measure / Draw / scrub are mutually exclusive).
+  // Local chart job only — drawings place no orders, move no coins.
+  const drawingsQ = useQuery({
+    queryKey: ["chartDrawings"],
+    queryFn: () => api.getChartDrawings({}),
+    staleTime: 10_000,
+  });
+  const drawings: ChartDrawing[] = drawingsQ.data?.drawings ?? [];
+  const refreshDrawings = () =>
+    queryClient.invalidateQueries({ queryKey: ["chartDrawings"] });
+  const [drawOpen, setDrawOpen] = useState(false);
+  const [drawTool, setDrawTool] = useState<DrawTool | null>(null);
+  const [drawPending, setDrawPending] = useState<{ t: number; p: number } | null>(null);
+  const [drawError, setDrawError] = useState("");
+  const createDrawingMut = useMutation({
+    mutationFn: (d: { kind: DrawTool; t1: number; p1: number; t2?: number; p2?: number }) =>
+      api.createChartDrawing(d),
+    onSuccess: (r) => {
+      if (r.ok) {
+        showToast(r.message);
+        setDrawError("");
+      } else {
+        setDrawError(r.message);
+        setFeedback(r.message);
+      }
+      refreshDrawings();
+    },
+    onError: () =>
+      setDrawError("That drawing didn't save — check your connection and try again."),
+  });
+  const deleteDrawingMut = useMutation({
+    mutationFn: (id: number) => api.deleteChartDrawing({ id }),
+    onSuccess: (r) => {
+      if (r.ok) showToast(r.message);
+      else setFeedback(r.message);
+      refreshDrawings();
+    },
+    onError: () => setFeedback("That drawing didn't delete — try again."),
+  });
+  const clearDrawingsMut = useMutation({
+    mutationFn: () => api.clearChartDrawings({}),
+    onSuccess: (r) => {
+      if (r.ok) showToast(r.message);
+      else setDrawError(r.message);
+      refreshDrawings();
+    },
+    onError: () => setDrawError("Drawings didn't clear — try again."),
+  });
+  const onDrawTap = (candle: Candle) => {
+    if (!drawTool) return;
+    const p = Math.round(candle.close * 100) / 100;
+    if (drawTool === "ray") {
+      createDrawingMut.mutate({ kind: "ray", t1: candle.t, p1: p });
+      return;
+    }
+    if (!drawPending) {
+      setDrawPending({ t: candle.t, p });
+      setDrawError("");
+      return;
+    }
+    if (drawPending.t === candle.t) {
+      setDrawError("That's the same candle — a trendline needs two different candles. Tap another candle.");
+      setFeedback("That's the same candle — a trendline needs two different candles. Tap another candle.");
+      return;
+    }
+    createDrawingMut.mutate({
+      kind: "trendline",
+      t1: drawPending.t,
+      p1: drawPending.p,
+      t2: candle.t,
+      p2: p,
+    });
+    setDrawPending(null);
+  };
+  const armDrawTool = (tool: DrawTool) => {
+    setMeasureOn(false);
+    setDrawTool(tool);
+    setDrawPending(null);
+    setDrawError("");
+    setDrawOpen(false);
+  };
+  const exitDraw = () => {
+    setDrawTool(null);
+    setDrawPending(null);
+    setDrawError("");
+  };
+
   const pinBracketLeg = (leg: "take_profit" | "stop_loss", level: number) => {
     if (bracket) {
       setFeedback("This position already has a bracket — cancel it from the orders list before pinning new legs.");
+      return;
+    }
+    if (trailingStop) {
+      setFeedback("A trailing stop already guards this position — a bracket and a trailing stop can't run at the same time. Cancel the trailing stop from the orders list first.");
       return;
     }
     if (!positions.some((p) => p.symbol.toUpperCase() === "BTC" && p.qty > 0)) {
@@ -19163,6 +22867,29 @@ function PortfolioSection({
     staleTime: 10_000,
   });
   const [templatesOpen, setTemplatesOpen] = useState(false);
+  // My Levels (Levels pill on the chart card): one sheet listing
+  // every live level the player set, aggregated read-only over the
+  // existing stores (drawings / alerts / limit orders / bracket /
+  // trailing stop / copied setup lines). Tapping a row highlights
+  // that line on the chart and opens its existing manage sheet
+  // where one exists. Nothing here creates a new order, alert, or
+  // drawing type, and nothing moves coins.
+  const [levelsOpen, setLevelsOpen] = useState(false);
+  const [highlightLevel, setHighlightLevel] = useState<{
+    price: number;
+    label: string;
+  } | null>(null);
+  const levelsSpotQ = useQuery({
+    queryKey: ["levelsSpot"],
+    queryFn: () => api.getBtcSpot({}),
+    enabled: levelsOpen,
+    refetchInterval: 10000,
+    staleTime: 0,
+  });
+  // Modern Arena Night 3: indicator/action chips collapse behind
+  // one Setup pill (sprawl confirmed at phone width — 10 chips
+  // wrapped 3 rows above the chart). Chart type stays visible.
+  const [chartSetupOpen, setChartSetupOpen] = useState(false);
   const [templateMsg, setTemplateMsg] = useState("");
   const [themeOverride, setThemeOverride] = useState<CandleTheme | null>(null);
   const candleTheme: CandleTheme =
@@ -19318,7 +23045,7 @@ function PortfolioSection({
   const vwapQ = useCandles(
     "24H",
     800,
-    indSettings.vwapOn || indSettings.fibOn || indFocus != null || readOpen,
+    indSettings.vwapOn || indSettings.fibOn || indSettings.stOn || indSettings.cloudOn || indSettings.adxOn || indFocus != null || readOpen,
   );
   const vwapHourly: Candle[] = vwapQ.data?.ok ? vwapQ.data.candles : [];
   const vwap = computeVwap(vwapHourly, indSettings.vwapAnchor, new Date());
@@ -19329,7 +23056,37 @@ function PortfolioSection({
   // sheet previews the new anchors on the chart behind it; Cancel
   // reverts, Save persists.
   const fib = computeFib(vwapHourly, indSettings.fibLookback, Date.now());
-  const chartRead = computeChartRead(candles, allCandles, indSettings, patternHits, vwap, fib);
+  // Supertrend rides the same 800-hourly-candle fetch, computed
+  // from the DRAFT settings like VWAP/Fib — moving the ATR period
+  // or multiplier in the gear sheet previews the new band on the
+  // chart behind it; Cancel reverts, Save persists. Closed hourly
+  // candles only, so the preview band is the real band.
+  const supertrend = computeSupertrend(
+    vwapHourly,
+    indSettings.stPeriod,
+    indSettings.stMultiplier,
+    Date.now(),
+  );
+  // ADX rides the same 800-hourly-candle fetch, computed from the
+  // DRAFT settings like VWAP/Fib/Supertrend — moving the period in
+  // the gear sheet previews the new lines on the chart behind it;
+  // Cancel reverts, Save persists. Closed hourly candles only, so
+  // the preview lines are the real lines.
+  const adx = computeAdx(vwapHourly, indSettings.adxPeriod, Date.now());
+  // Ichimoku Cloud rides the same 800-hourly-candle fetch,
+  // computed from the DRAFT settings like VWAP/Fib/Supertrend —
+  // moving a period in the gear sheet previews the new cloud on
+  // the chart behind it; Cancel reverts, Save persists. Closed
+  // hourly candles only, displaced kijun hours forward, so the
+  // preview cloud is the real cloud.
+  const cloud = computeIchimoku(
+    vwapHourly,
+    indSettings.cloudTenkan,
+    indSettings.cloudKijun,
+    indSettings.cloudSenkou,
+    Date.now(),
+  );
+  const chartRead = computeChartRead(candles, allCandles, indSettings, patternHits, vwap, fib, supertrend, adx, cloud);
   // Timeframe Check derivation — closed candles only, RSI at the
   // player's live period, recomputed from the fetched hourly
   // history on every render while the sheet is open.
@@ -19455,6 +23212,15 @@ function PortfolioSection({
       case "fib":
         next = { ...prev, fibOn: !prev.fibOn };
         break;
+      case "st":
+        next = { ...prev, stOn: !prev.stOn };
+        break;
+      case "cloud":
+        next = { ...prev, cloudOn: !prev.cloudOn };
+        break;
+      case "adx":
+        next = { ...prev, adxOn: !prev.adxOn };
+        break;
       case "rsi":
       case "macd":
       case "stoch":
@@ -19529,6 +23295,162 @@ function PortfolioSection({
       ? computeVolumeProfile(vpQ.data.candles, vpWindowHours, Date.now())
       : null;
 
+  // My Levels rows — nearest to live spot first. Spot is the live
+  // Coinbase read while the sheet is open (falling back to the
+  // chart's last close until it lands, and the sheet says which).
+  const levelsSpot =
+    levelsSpotQ.data?.ok && levelsSpotQ.data.price != null
+      ? levelsSpotQ.data.price
+      : (livePrice ?? null);
+  const levelsSpotIsLive = Boolean(
+    levelsSpotQ.data?.ok && levelsSpotQ.data.price != null,
+  );
+  type MyLevelRow = {
+    key: string;
+    icon: IconName;
+    title: string;
+    detail: string;
+    price: number;
+    setLabel: string;
+    manage: "alerts" | "orders" | "draw" | null;
+    deleteLabel: string;
+    onDelete: () => void;
+    busy: boolean;
+  };
+  const myLevelRows: MyLevelRow[] = (() => {
+    const rows: MyLevelRow[] = [];
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const d of drawings) {
+      const price =
+        d.kind === "trendline" && d.t2 != null && d.p2 != null && d.t2 !== d.t1
+          ? d.p1 + ((d.p2 - d.p1) * (nowSec - d.t1)) / (d.t2 - d.t1)
+          : d.p1;
+      rows.push({
+        key: `drawing-${d.id}`,
+        icon: "pencil",
+        title: d.kind === "ray" ? "Horizontal ray" : "Trendline",
+        detail:
+          d.kind === "ray"
+            ? `Drawing · anchored ${fmtDetroitTime(d.t1)} ET`
+            : `Drawing · $${fmtPrice(d.p1)} \u2192 $${fmtPrice(d.p2 ?? d.p1)}, extended to now`,
+        price,
+        setLabel: `Set ${fmtDetroitTime(new Date(d.created_at).getTime() / 1000)} ET`,
+        manage: "draw",
+        deleteLabel: `Delete ${d.kind === "ray" ? `horizontal ray at $${fmtPrice(d.p1)}` : `trendline through $${fmtPrice(d.p1)} and $${fmtPrice(d.p2 ?? d.p1)}`}`,
+        onDelete: () => deleteDrawingMut.mutate(d.id),
+        busy: deleteDrawingMut.isPending,
+      });
+    }
+    for (const a of priceAlerts) {
+      rows.push({
+        key: `alert-${a.id}`,
+        icon: "bell",
+        title: `Price alert · crossing ${a.direction}`,
+        detail: "One-shot alert · fires once, then clears",
+        price: a.level,
+        setLabel: `Set ${fmtDetroitTime(new Date(a.created_at).getTime() / 1000)} ET`,
+        manage: "alerts",
+        deleteLabel: `Delete alert: BTC crossing ${a.direction} through $${fmtPrice(a.level)}`,
+        onDelete: () => deleteAlertMut.mutate(a.id),
+        busy: deleteAlertMut.isPending,
+      });
+    }
+    for (const o of limitOrders) {
+      rows.push({
+        key: `order-${o.id}`,
+        icon: "target",
+        title: `${o.side === "buy" ? "Buy" : "Sell"} limit order · ${o.coins} coins`,
+        detail: "One-shot order · fills once at the live price",
+        price: o.level,
+        setLabel: `Set ${fmtDetroitTime(new Date(o.created_at).getTime() / 1000)} ET`,
+        manage: "orders",
+        deleteLabel: `Cancel ${o.side} limit order: ${o.coins} coins at $${fmtPrice(o.level)}`,
+        onDelete: () => deleteOrderMut.mutate(o.id),
+        busy: deleteOrderMut.isPending,
+      });
+    }
+    if (bracket) {
+      const setLabel = `Set ${fmtDetroitTime(new Date(bracket.created_at).getTime() / 1000)} ET`;
+      rows.push({
+        key: `bracket-tp-${bracket.id}`,
+        icon: "target",
+        title: "Bracket take-profit",
+        detail: "OCO leg · first touch closes the position, other leg cancels",
+        price: bracket.take_profit,
+        setLabel,
+        manage: "orders",
+        deleteLabel: `Cancel bracket: take-profit $${fmtPrice(bracket.take_profit)}, stop-loss $${fmtPrice(bracket.stop_loss)}`,
+        onDelete: () => deleteBracketMut.mutate(bracket.id),
+        busy: deleteBracketMut.isPending,
+      });
+      rows.push({
+        key: `bracket-sl-${bracket.id}`,
+        icon: "shield",
+        title: "Bracket stop-loss",
+        detail: "OCO leg · first touch closes the position, other leg cancels",
+        price: bracket.stop_loss,
+        setLabel,
+        manage: "orders",
+        deleteLabel: `Cancel bracket: take-profit $${fmtPrice(bracket.take_profit)}, stop-loss $${fmtPrice(bracket.stop_loss)}`,
+        onDelete: () => deleteBracketMut.mutate(bracket.id),
+        busy: deleteBracketMut.isPending,
+      });
+    }
+    if (trailingStop) {
+      rows.push({
+        key: `trailing-${trailingStop.id}`,
+        icon: "shield",
+        title: `Trailing stop · ${trailingStop.trail_pct}% trail`,
+        detail: `Stop now · high-water $${fmtPrice(trailingStop.high_water)} · only moves up`,
+        price: trailingStop.stop_price,
+        setLabel: `Set ${fmtDetroitTime(new Date(trailingStop.created_at).getTime() / 1000)} ET`,
+        manage: "orders",
+        deleteLabel: `Cancel trailing stop: ${trailingStop.trail_pct} percent trail, stop $${fmtPrice(trailingStop.stop_price)}`,
+        onDelete: () => deleteTrailingMut.mutate(trailingStop.id),
+        busy: deleteTrailingMut.isPending,
+      });
+    }
+    if (chartSetup) {
+      const [sy = 1970, sm = 1, sd = 1] = chartSetup.dayKey.split("-").map(Number);
+      const setLabel = `Copied for ${new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(sy, sm - 1, sd, 12)))} (Detroit day)`;
+      const setupRows: Array<[string, string, number]> = [
+        ["setup-entry-high", "Setup entry zone · top", chartSetup.entryHigh],
+        ["setup-entry-low", "Setup entry zone · bottom", chartSetup.entryLow],
+        ["setup-stop", "Setup stop", chartSetup.stop],
+        ["setup-target", "Setup target", chartSetup.target],
+      ];
+      for (const [key, title, price] of setupRows) {
+        rows.push({
+          key,
+          icon: "layers",
+          title,
+          detail: `Analyst Setup copied to chart · ${chartSetup.bias} idea · lines only, no order`,
+          price,
+          setLabel,
+          manage: null,
+          deleteLabel: "Clear the copied setup lines from the chart",
+          onDelete: () => onClearSetup(),
+          busy: false,
+        });
+      }
+    }
+    if (levelsSpot != null && levelsSpot > 0) {
+      rows.sort(
+        (a, b) =>
+          Math.abs(a.price - levelsSpot) - Math.abs(b.price - levelsSpot),
+      );
+    }
+    return rows;
+  })();
+  const openMyLevel = (row: MyLevelRow) => {
+    setHighlightLevel({ price: row.price, label: row.title });
+    setLevelsOpen(false);
+    if (row.manage === "alerts") setAlertsOpen(true);
+    else if (row.manage === "orders") setOrdersOpen(true);
+    else if (row.manage === "draw") setDrawOpen(true);
+    chartWrapRef.current?.scrollIntoView({ block: "center" });
+  };
+
   const customNum = Number(customCoins);
   const coinAmount = customCoins.trim() !== "" && Number.isFinite(customNum) && customNum > 0
     ? Math.floor(customNum)
@@ -19549,6 +23471,7 @@ function PortfolioSection({
         showToast(r.message);
         setCustomCoins("");
         fireFillMoment("buy");
+        playCue("fill");
       } else {
         pendingFillRef.current = null;
         setFeedback(r.message);
@@ -19564,6 +23487,7 @@ function PortfolioSection({
         showToast(r.message);
         setCustomCoins("");
         fireFillMoment("sell");
+        playCue("fill");
       } else {
         pendingFillRef.current = null;
         pendingSellAfterIdRef.current = null;
@@ -19728,6 +23652,138 @@ function PortfolioSection({
             indicators (RSI / MACD / Stoch) are lime. Live = solid
             family fill with dark text; off / inactive = dim family
             tint + outline, so the family reads either way. */}
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            aria-expanded={chartSetupOpen}
+            aria-label={chartSetupOpen ? "Chart setup — hide indicator and tool chips" : "Chart setup — show indicator and tool chips"}
+            onClick={() => setChartSetupOpen((v) => !v)}
+            className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold text-[var(--text)]"
+            style={{ background: "var(--surface2)", boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+          >
+            <Icon name="gear" size={13} strokeWidth={2} />
+            Setup
+            <span aria-hidden className="text-[var(--dim)]">{chartSetupOpen ? "▾" : "▸"}</span>
+          </button>
+          {/* Chart Measure Tool toggle — always on the chart card,
+              apart from the Setup chips: it changes what a tap on
+              the chart means, so it stays visible while measuring.
+              Solid lime while on, neutral while off. */}
+          <button
+            type="button"
+            aria-pressed={measureOn}
+            aria-label={
+              measureOn
+                ? "Measure on — tap two candles to measure the close-to-close move; tap to turn Measure off and clear. Measuring only — no order placed."
+                : "Measure — tap two candles to measure the dollar and percent move, bars, hours and volume between their closes. Measuring only — no order placed."
+            }
+            onClick={() => {
+              // Measure / Draw / scrub are mutually exclusive:
+              // turning Measure on disarms any drawing tool.
+              if (!measureOn) exitDraw();
+              setMeasureOn((v) => !v);
+            }}
+            className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold"
+            style={
+              measureOn
+                ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                : {
+                    background: "var(--surface2)",
+                    color: "var(--text)",
+                    boxShadow: "inset 0 0 0 1px var(--border-strong)",
+                  }
+            }
+          >
+            <Icon name="ruler" size={13} strokeWidth={2} />
+            Measure
+          </button>
+          {/* Chart Drawings pill — opens the tool picker (ray /
+              trendline + drawings list). Solid violet while a tool
+              is armed; count badge while drawings are saved. */}
+          <button
+            type="button"
+            aria-expanded={drawOpen}
+            aria-label={
+              drawTool
+                ? `Draw ${drawTool === "ray" ? "horizontal ray" : "trendline"} armed — tap candles on the chart. Tap to open the Draw picker. Drawing only — no order placed, no coins moved.`
+                : `Draw — horizontal ray or trendline on the chart, max 5 drawings${drawings.length ? `, ${drawings.length} saved` : ""}. Drawing only — no order placed, no coins moved.`
+            }
+            onClick={() => setDrawOpen(true)}
+            className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold"
+            style={
+              drawTool
+                ? { background: "var(--violet)", color: "#ffffff" }
+                : {
+                    background: "var(--surface2)",
+                    color: "var(--text)",
+                    boxShadow: "inset 0 0 0 1px var(--border-strong)",
+                  }
+            }
+          >
+            <Icon name="pencil" size={13} strokeWidth={2} />
+            Draw
+            {drawings.length > 0 ? (
+              <span className="mono rounded-full bg-[var(--violet)] px-1.5 py-px text-[10px] font-black text-white">
+                {drawings.length}
+              </span>
+            ) : null}
+          </button>
+          {/* My Levels pill — every live level the player set, one
+              sheet, nearest to live spot first. Count badge while
+              any level is live. Read-only aggregation: opening it
+              creates nothing and moves no coins. */}
+          <button
+            type="button"
+            aria-expanded={levelsOpen}
+            aria-label={`My Levels — every live level you set on this chart${myLevelRows.length ? `, ${myLevelRows.length} live` : ""}: drawings, price alerts, limit orders, bracket and trailing-stop legs, and copied setup lines, nearest to live spot first`}
+            onClick={() => setLevelsOpen(true)}
+            className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold"
+            style={
+              highlightLevel
+                ? { background: "#ffffff", color: "#11141c" }
+                : {
+                    background: "var(--surface2)",
+                    color: "var(--text)",
+                    boxShadow: "inset 0 0 0 1px var(--border-strong)",
+                  }
+            }
+          >
+            <Icon name="layers" size={13} strokeWidth={2} />
+            Levels
+            {myLevelRows.length > 0 ? (
+              <span className="mono rounded-full bg-[var(--gold)] px-1.5 py-px text-[10px] font-black text-[#1a1200]">
+                {myLevelRows.length}
+              </span>
+            ) : null}
+          </button>
+        </div>
+        {drawTool ? (
+          <div
+            className="mt-2 flex items-center gap-2 rounded-2xl px-3 py-2"
+            style={{ background: "rgba(139,123,216,0.14)", boxShadow: "inset 0 0 0 1px var(--violet)" }}
+            role="status"
+          >
+            <p className="min-w-0 flex-1 text-xs leading-snug font-semibold break-words">
+              {drawTool === "ray"
+                ? "Drawing a horizontal ray — tap one candle; the ray starts at its close and runs right."
+                : drawPending
+                  ? `Trendline start $${fmtPrice(drawPending.p)} — tap a second candle; the line runs through both closes and extends right.`
+                  : "Drawing a trendline — tap two candles; the line runs through both closes and extends right."}{" "}
+              <span className="text-[var(--dim)]">Measure and scrub are off while drawing. Drawing only — no order placed, no coins moved.</span>
+              {drawError ? <span className="block font-bold" style={{ color: "var(--red)" }}>{drawError}</span> : null}
+            </p>
+            <button
+              type="button"
+              onClick={exitDraw}
+              aria-label="Done drawing — back to scrubbing the chart"
+              className="mono shrink-0 rounded-full bg-[var(--violet)] px-3.5 py-2 text-xs font-black text-white"
+            >
+              Done
+            </button>
+          </div>
+        ) : null}
+        {chartSetupOpen ? (
+        <>
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Chart indicators — sky chips draw on the main chart, lime chips fill the sub-chart pane; tap one to show it, tap its gear to change its numbers">
             {(
@@ -19736,12 +23792,15 @@ function PortfolioSection({
                 ["bb", bbLabel(indSettings), indSettings.bbOn],
                 ["vwap", vwapLabel(indSettings), indSettings.vwapOn],
                 ["fib", fibLabel(indSettings), indSettings.fibOn],
+                ["st", stLabel(indSettings), indSettings.stOn],
+                ["cloud", cloudLabel(indSettings), indSettings.cloudOn],
                 ["rsi", rsiLabel(indSettings), indSettings.oscillator === "rsi"],
                 ["macd", macdLabel(indSettings), indSettings.oscillator === "macd"],
                 ["stoch", stochLabel(indSettings), indSettings.oscillator === "stoch"],
+                ["adx", adxLabel(indSettings), indSettings.adxOn],
               ] as Array<[IndicatorSection, string, boolean]>
             ).map(([section, label, live], chipIdx) => {
-              const overlay = section === "ema" || section === "bb" || section === "vwap" || section === "fib";
+              const overlay = section === "ema" || section === "bb" || section === "vwap" || section === "fib" || section === "st" || section === "cloud";
               const fam = overlay
                 ? {
                     solid: "var(--family-overlay)",
@@ -19763,7 +23822,7 @@ function PortfolioSection({
                 <span key={`${section}-wrap`} className="contents">
                   {chipIdx === 0 ? (
                     <span className="mono mr-0.5 text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--family-overlay-text)" }}>Main</span>
-                  ) : chipIdx === 4 ? (
+                  ) : chipIdx === 6 ? (
                     <span className="mono mr-0.5 ml-1 text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--family-pane-text)" }}>Sub</span>
                   ) : null}
                 <span
@@ -19777,9 +23836,11 @@ function PortfolioSection({
                     aria-label={
                       overlay
                         ? `${label} overlay ${live ? "on" : "off"} — tap to turn it ${live ? "off" : "on"}`
-                        : live
-                          ? `${label} — showing in the oscillator pane`
-                          : `Show ${label} in the oscillator pane`
+                        : section === "adx"
+                          ? `${label} trend-strength pane ${live ? "on" : "off"} — tap to turn it ${live ? "off" : "on"}`
+                          : live
+                            ? `${label} — showing in the oscillator pane`
+                            : `Show ${label} in the oscillator pane`
                     }
                     onClick={() => switchIndicator(section)}
                     className="py-1.5 pr-1.5 pl-3"
@@ -19793,7 +23854,13 @@ function PortfolioSection({
                         ? `${label} settings — tap to change its anchor and bands`
                         : section === "fib"
                           ? `${label} settings — tap to change its lookback and see the swing anchors`
-                          : `${label} settings — tap to change its numbers`
+                          : section === "st"
+                            ? `${label} Supertrend settings — tap to change its ATR period and multiplier and see the band read`
+                            : section === "cloud"
+                              ? `${label} Ichimoku Cloud settings — tap to change its Tenkan, Kijun and Senkou periods and see the cloud read`
+                            : section === "adx"
+                              ? `${label} settings — tap to change its period and see the trend-strength read`
+                              : `${label} settings — tap to change its numbers`
                     }
                     onClick={() => openIndSheet(section)}
                     className="grid place-items-center pr-2.5 pl-1.5"
@@ -19854,7 +23921,7 @@ function PortfolioSection({
             onClick={() => {
               setReadOpen(true);
               void candlesQ.refetch();
-              if (indSettings.vwapOn || indSettings.fibOn) void vwapQ.refetch();
+              if (indSettings.vwapOn || indSettings.fibOn || indSettings.stOn || indSettings.cloudOn || indSettings.adxOn) void vwapQ.refetch();
             }}
             aria-label="Read My Chart — a computed pre-trade read of the chart: trend, support and resistance, the strongest pattern, and a buy, sell or wait call with confidence"
             className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold text-[var(--text)]"
@@ -19890,19 +23957,46 @@ function PortfolioSection({
           <span style={{ color: "var(--family-pane-text)" }}>lime = sub-chart</span>
           {" — tap an indicator to show it, tap its gear to change the numbers"}
         </p>
+        </>
+        ) : null}
 
+        {candlesQ.data?.stale ? (
+          <p className="mono mt-3 rounded-2xl bg-[var(--surface2)] px-3 py-2 text-[11px] leading-relaxed text-[var(--dim)]" role="status">
+            Coinbase is unreachable right now — this chart shows the last
+            real candles fetched
+            {candlesQ.data.fetched_at
+              ? ` at ${fmtDetroitClockMs(Date.parse(candlesQ.data.fetched_at))} ET`
+              : ""}
+            . Retrying every 15 seconds; nothing here is invented.
+          </p>
+        ) : null}
         <div className="mt-3" ref={chartWrapRef}>
           {candles.length >= 2 ? (
-            <MarketChart candles={allCandles} displayCount={displayCount} chartType={chartType} settings={indSettings} onScrub={setScrubCandle} alerts={priceAlerts} onSetAlert={(level, direction) => createAlertMut.mutate({ level, direction })} limitOrders={limitOrders} onSetLimitOrder={(level, side, coins) => createOrderMut.mutate({ level, side, coins })} bracket={bracket} onSetBracketLeg={pinBracketLeg} highlightTs={radarPick?.ts} readLevels={readOpen && chartRead ? { support: chartRead.support, resistance: chartRead.resistance } : null} atrLevels={atrOpen && atrPlan ? { stop: atrPlan.stop, target2: atrPlan.target2 } : null} vpLevels={vpOpen && volumeProfile ? { poc: volumeProfile.poc.mid, vah: volumeProfile.vah, val: volumeProfile.val } : null} setupLevels={chartSetup} onMoveSetupLine={onMoveSetupLine} vwap={vwap} vwapLoading={vwapLoading} fib={fib} fibLoading={vwapLoading} entryPrice={btcPos?.avg_cost ?? null} entryDrawKey={fillMoment?.id ?? 0} candleTheme={candleTheme} />
+            <MarketChart candles={allCandles} displayCount={displayCount} chartType={chartType} settings={indSettings} onScrub={setScrubCandle} alerts={priceAlerts} onSetAlert={(level, direction) => createAlertMut.mutate({ level, direction })} limitOrders={limitOrders} onSetLimitOrder={(level, side, coins) => createOrderMut.mutate({ level, side, coins })} bracket={bracket} onSetBracketLeg={pinBracketLeg} highlightTs={radarPick?.ts} readLevels={readOpen && chartRead ? { support: chartRead.support, resistance: chartRead.resistance } : null} atrLevels={atrOpen && atrPlan ? { stop: atrPlan.stop, target2: atrPlan.target2 } : null} vpLevels={vpOpen && volumeProfile ? { poc: volumeProfile.poc.mid, vah: volumeProfile.vah, val: volumeProfile.val } : null} setupLevels={chartSetup} onMoveSetupLine={onMoveSetupLine} vwap={vwap} vwapLoading={vwapLoading} fib={fib} fibLoading={vwapLoading} supertrend={supertrend} supertrendLoading={vwapLoading} cloud={cloud} cloudLoading={vwapLoading} adx={adx} adxLoading={vwapLoading} entryPrice={btcPos?.avg_cost ?? null} entryDrawKey={fillMoment?.id ?? 0} candleTheme={candleTheme} measureOn={measureOn} trailingStop={trailingStop} drawings={drawings} drawTool={drawTool} drawPending={drawPending} onDrawTap={onDrawTap} onDeleteDrawing={(id) => deleteDrawingMut.mutate(id)} highlightLevel={highlightLevel} />
           ) : candlesQ.isPending ? (
             <div role="status" aria-label="Loading real BTC candles from Coinbase">
               <div className="skeleton h-[190px] rounded-2xl" />
               <div className="skeleton mt-2 h-[54px] rounded-2xl" />
             </div>
           ) : (
-            <p className="rounded-2xl bg-[var(--surface2)] px-4 py-6 text-center text-sm text-[var(--dim)]">
-              {`${candlesQ.data?.message ?? "Chart unavailable."} Showing your stored price above.`}
-            </p>
+            <div className="rounded-2xl bg-[var(--surface2)] px-4 py-6 text-center">
+              <p className="text-sm text-[var(--dim)]">
+                {`${candlesQ.data?.message ?? "Chart unavailable."} Showing your stored price above.`}
+              </p>
+              <button
+                type="button"
+                onClick={() => void candlesQ.refetch()}
+                disabled={candlesQ.isFetching}
+                aria-label="Retry the Coinbase candle connection"
+                className="mt-3 rounded-full bg-[var(--surface)] px-4 py-2 text-sm font-bold text-[var(--text)] disabled:opacity-40"
+                style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+              >
+                {candlesQ.isFetching ? "Reconnecting…" : "Retry connection"}
+              </button>
+              <p className="mono mt-2 text-[11px] text-[var(--faint)]">
+                Retrying on its own every 15 seconds until Coinbase answers.
+              </p>
+            </div>
           )}
         </div>
         {(bracketDraft.tp != null || bracketDraft.sl != null) && !bracket ? (
@@ -19915,6 +24009,21 @@ function PortfolioSection({
               type="button"
               onClick={() => setBracketDraft({ tp: null, sl: null })}
               aria-label="Clear the pinned bracket legs"
+              className="ml-auto shrink-0 rounded-full bg-[var(--surface)] px-2.5 py-1 font-bold text-[var(--dim)]"
+              style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+            >
+              Clear
+            </button>
+          </p>
+        ) : null}
+        {highlightLevel ? (
+          <p className="mono mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-2xl px-3 py-2 text-[11px] leading-relaxed" style={{ background: "var(--surface2)", boxShadow: "inset 0 0 0 1px #ffffff" }} aria-live="polite">
+            <span className="font-bold text-[var(--text)]">{"\u25C9"} Highlighted: {highlightLevel.label} at ${fmtPrice(highlightLevel.price)}</span>
+            <span className="text-[var(--dim)]">white line on the chart</span>
+            <button
+              type="button"
+              onClick={() => setHighlightLevel(null)}
+              aria-label="Clear the My Levels highlight from the chart"
               className="ml-auto shrink-0 rounded-full bg-[var(--surface)] px-2.5 py-1 font-bold text-[var(--dim)]"
               style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
             >
@@ -20041,12 +24150,12 @@ function PortfolioSection({
             type="button"
             className="relative grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface2)] text-[var(--dim)]"
             onClick={() => setOrdersOpen(true)}
-            aria-label={`Orders — ${limitOrders.length} of 3 limit orders active${bracket ? ", bracket active" : ""}, tap to manage`}
+            aria-label={`Orders — ${limitOrders.length} of 3 limit orders active${bracket ? ", bracket active" : ""}${trailingStop ? `, trailing stop active at $${fmtPrice(trailingStop.stop_price)}` : ""}, tap to manage`}
           >
             <Icon name="list" size={17} strokeWidth={2.2} />
-            {limitOrders.length + (bracket ? 1 : 0) > 0 ? (
+            {limitOrders.length + (bracket ? 1 : 0) + (trailingStop ? 1 : 0) > 0 ? (
               <span className="mono absolute -top-1 -right-1 grid h-4 min-w-4 place-items-center rounded-full bg-[var(--accent)] px-0.5 text-[9px] font-bold text-[var(--accent-ink)]" aria-hidden>
-                {limitOrders.length + (bracket ? 1 : 0)}
+                {limitOrders.length + (bracket ? 1 : 0) + (trailingStop ? 1 : 0)}
               </span>
             ) : null}
           </button>
@@ -20257,6 +24366,89 @@ function PortfolioSection({
                 </div>
               )}
             </div>
+            {/* Trailing stop — the other exit guard for this
+                position. Never alongside a bracket: setting one
+                while the other is active is refused with the
+                reason, so two exit systems never race. */}
+            <div className="mt-4 border-t border-white/15 pt-3">
+              {trailingStop ? (
+                <div>
+                  <p className="font-display text-sm font-black tracking-wide">Trailing stop guarding this position</p>
+                  <div className="mt-2 space-y-2 text-sm">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span style={{ color: "var(--red)" }} className="font-bold">Stop now</span>
+                      <span className="mono font-bold">${fmtPrice(trailingStop.stop_price)}</span>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-[#c9bdf5]">Trail</span>
+                      <span className="mono font-bold">{trailingStop.trail_pct}% below the high</span>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-[#c9bdf5]">High-water mark</span>
+                      <span className="mono font-bold">${fmtPrice(trailingStop.high_water)}</span>
+                    </div>
+                  </div>
+                  <p className="mono mt-2 text-[11px] leading-relaxed text-[#c9bdf5]">
+                    Follows price up, locks in gains, sells if it falls {trailingStop.trail_pct}% from the high. Can whipsaw in chop — it can sell right before a bounce. The stop only ever moves up.
+                  </p>
+                  <div className="mt-3 flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setOrdersOpen(true)}
+                      aria-label="Manage the trailing stop in the orders list"
+                      className="flex-1 rounded-full bg-white/10 py-2.5 font-display text-sm font-black tracking-wide text-white"
+                    >
+                      Manage
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deleteTrailingMut.isPending}
+                      onClick={() => deleteTrailingMut.mutate(trailingStop.id)}
+                      aria-label={`Cancel trailing stop: ${trailingStop.trail_pct} percent trail, stop $${fmtPrice(trailingStop.stop_price)}`}
+                      className="flex-1 rounded-full py-2.5 font-display text-sm font-black tracking-wide text-[var(--red)] disabled:opacity-40"
+                      style={{ boxShadow: "inset 0 0 0 1px var(--red)" }}
+                    >
+                      Cancel trailing stop
+                    </button>
+                  </div>
+                </div>
+              ) : trailingFormOpen ? (
+                <div>
+                  <p className="font-display text-sm font-black tracking-wide">Set a trailing stop</p>
+                  <div className="mt-2">
+                    <TrailingStopForm
+                      livePrice={livePrice ?? null}
+                      pending={createTrailingMut.isPending}
+                      error={trailingError}
+                      onSet={(trailPct) => createTrailingMut.mutate(trailPct)}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => { setTrailingFormOpen(false); setTrailingError(""); }}
+                    aria-label="Close the trailing stop form without setting one"
+                    className="mt-2 w-full rounded-full bg-white/10 py-2.5 font-display text-sm font-black tracking-wide text-white"
+                  >
+                    Not now
+                  </button>
+                </div>
+              ) : (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => { setTrailingFormOpen(true); setTrailingError(""); }}
+                    aria-label="Set a trailing stop on this position — follows price up, sells if it falls your trail percent from the high"
+                    className="w-full rounded-full py-2.5 font-display text-sm font-black tracking-wide text-white"
+                    style={{ background: "var(--red)" }}
+                  >
+                    Set trailing stop
+                  </button>
+                  <p className="mono mt-2 text-[11px] leading-relaxed text-[#c9bdf5]">
+                    Follows price up, locks in gains, sells if it falls your trail % from the high. Can whipsaw in chop — it can sell right before a bounce.
+                  </p>
+                </div>
+              )}
+            </div>
           </div>
         ) : (
           <div className="rounded-[var(--radius)] bg-[var(--surface2)] px-4 py-4">
@@ -20435,6 +24627,101 @@ function PortfolioSection({
         )}
       </div>
 
+      {levelsOpen ? (
+        <BottomSheet
+          label="My Levels"
+          title="My Levels"
+          subtitle="Every live level you set on this chart — drawings, price alerts, limit orders, bracket and trailing-stop legs, and copied setup lines — nearest to live spot first. Tap a row to highlight its line on the chart; the × deletes or cancels it where that feature allows. Listing them moves no coins."
+          onClose={() => setLevelsOpen(false)}
+        >
+          <p className="mono mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-3 text-[12px] leading-relaxed text-[var(--dim)]" role="status">
+            {levelsSpot != null ? (
+              <>
+                {levelsSpotIsLive ? "Live Coinbase spot" : "Chart last close (live spot loading)"}{" "}
+                <span className="font-bold text-[var(--text)]">${fmtPrice(levelsSpot)}</span>
+                {" \u00b7 "}
+                {myLevelRows.length} live {myLevelRows.length === 1 ? "level" : "levels"} · nearest first
+              </>
+            ) : (
+              "Live spot unavailable right now \u2014 levels listed without distances."
+            )}
+          </p>
+          {myLevelRows.length === 0 ? (
+            <p className="mt-3 rounded-2xl bg-[var(--surface2)] px-4 py-6 text-center text-sm text-[var(--dim)]">
+              No levels set — scrub the chart or tap Draw to add one.
+            </p>
+          ) : (
+            <div className="mt-3 space-y-2">
+              {myLevelRows.map((row) => {
+                const pct =
+                  levelsSpot != null && levelsSpot > 0
+                    ? ((row.price - levelsSpot) / levelsSpot) * 100
+                    : null;
+                return (
+                  <div
+                    key={row.key}
+                    className="flex items-center gap-2.5 rounded-2xl bg-[var(--surface2)] px-3 py-3"
+                    style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => openMyLevel(row)}
+                      aria-label={`${row.title} at $${fmtPrice(row.price)}${pct != null ? `, ${Math.abs(pct).toFixed(2)} percent ${pct >= 0 ? "above" : "below"} live spot` : ""}. ${row.setLabel}. Tap to highlight this line on the chart${row.manage ? " and open its manage sheet" : ""}.`}
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                    >
+                      <span
+                        className="grid h-9 w-9 shrink-0 place-items-center rounded-full"
+                        style={{ background: "rgba(255,201,60,0.14)", color: "var(--gold)" }}
+                        aria-hidden
+                      >
+                        <Icon name={row.icon} size={15} strokeWidth={2.2} />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-sm leading-tight font-bold break-words">
+                          {row.title}
+                        </span>
+                        <span className="mono mt-0.5 block text-[11px] leading-snug break-words text-[var(--dim)]">
+                          {row.detail}
+                        </span>
+                        <span className="mono mt-0.5 block text-[11px] text-[var(--faint)]">
+                          {row.setLabel}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-right">
+                        <span className="mono block text-sm font-black whitespace-nowrap">
+                          ${fmtPrice(row.price)}
+                        </span>
+                        {pct != null ? (
+                          <span
+                            className="mono mt-0.5 block text-[11px] font-bold whitespace-nowrap"
+                            style={{ color: pct >= 0 ? "var(--accent)" : "var(--red)" }}
+                          >
+                            {pct >= 0 ? "+" : "\u2212"}{Math.abs(pct).toFixed(2)}% {pct >= 0 ? "above" : "below"}
+                          </span>
+                        ) : null}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={row.busy}
+                      onClick={row.onDelete}
+                      aria-label={row.deleteLabel}
+                      className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface)] text-[var(--red)] disabled:opacity-40"
+                      style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+                    >
+                      <Icon name="x" size={14} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
+            Distances are against the live Coinbase spot above and move as it moves · a trendline's price is its line extended to now · deleting a bracket leg cancels the whole bracket · deleting a setup line clears the copied setup
+          </p>
+        </BottomSheet>
+      ) : null}
+
       {alertsOpen ? (
         <BottomSheet
           label="Alerts"
@@ -20543,11 +24830,108 @@ function PortfolioSection({
         </BottomSheet>
       ) : null}
 
+      {drawOpen ? (
+        <BottomSheet
+          label="Chart drawings"
+          title="Draw on the chart"
+          subtitle="Horizontal rays and trendlines anchored to real candle closes, saved on your player card so they render at the same prices across 24H / 7D / 1M and survive reloads. Local chart job only — drawings place no orders and move no coins. Measure, Draw and scrub are mutually exclusive: arming a tool turns the others off."
+          onClose={() => setDrawOpen(false)}
+        >
+          <div className="mt-4 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => armDrawTool("ray")}
+              aria-label="Draw a horizontal ray — tap one candle; the ray starts at its close and runs right with a price tag in the gutter"
+              className="rounded-2xl px-3 py-3.5 text-left text-white"
+              style={{ background: "var(--violet)" }}
+            >
+              <span className="font-display block text-sm font-black">Horizontal Ray</span>
+              <span className="mt-0.5 block text-[11px] leading-snug font-semibold text-white/85">
+                Tap one candle — ray at its close, runs right
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => armDrawTool("trendline")}
+              aria-label="Draw a trendline — tap two candles, magnet to their closes; the line runs through both points and extends right"
+              className="rounded-2xl px-3 py-3.5 text-left text-white"
+              style={{ background: "var(--violet)" }}
+            >
+              <span className="font-display block text-sm font-black">Trendline</span>
+              <span className="mt-0.5 block text-[11px] leading-snug font-semibold text-white/85">
+                Tap two candles — line through both closes, extended right
+              </span>
+            </button>
+          </div>
+          {drawError ? (
+            <p className="mt-3 rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5 text-sm leading-relaxed font-semibold" role="status">
+              {drawError}
+            </p>
+          ) : null}
+          <p className={`${labelCls} mt-5`}>Your drawings · {drawings.length} of 5</p>
+          {drawings.length === 0 ? (
+            <p className="rounded-2xl bg-[var(--surface2)] px-4 py-5 text-center text-sm text-[var(--dim)]">
+              No drawings yet. Pick a tool above, then tap candles on the chart — anchors magnet to the real close.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {drawings.map((d) => (
+                <div key={d.id} className="flex items-center gap-3 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                  <span
+                    className="mono grid h-9 w-9 shrink-0 place-items-center rounded-full text-[10px] font-bold text-white"
+                    style={{ background: "var(--violet)" }}
+                    aria-hidden
+                  >
+                    {d.kind === "ray" ? "RAY" : "TL"}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="mono text-sm font-bold break-words">
+                      {d.kind === "ray"
+                        ? `Horizontal ray at $${fmtPrice(d.p1)}`
+                        : `Trendline $${fmtPrice(d.p1)} → $${fmtPrice(d.p2 ?? d.p1)}`}
+                    </p>
+                    <p className="mono text-[11px] leading-relaxed text-[var(--faint)]">
+                      {d.kind === "ray"
+                        ? `Anchored ${fmtDetroitTime(d.t1)} ET`
+                        : `Anchored ${fmtDetroitTime(d.t1)} ET → ${fmtDetroitTime(d.t2 ?? d.t1)} ET`}{" "}
+                      · tap its tag on the chart to delete
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={deleteDrawingMut.isPending}
+                    onClick={() => deleteDrawingMut.mutate(d.id)}
+                    aria-label={`Delete ${d.kind === "ray" ? `horizontal ray at $${fmtPrice(d.p1)}` : `trendline through $${fmtPrice(d.p1)} and $${fmtPrice(d.p2 ?? d.p1)}`}`}
+                    className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface)] text-[var(--red)] disabled:opacity-40"
+                    style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+                  >
+                    <Icon name="x" size={14} />
+                  </button>
+                </div>
+              ))}
+              <button
+                type="button"
+                disabled={clearDrawingsMut.isPending}
+                onClick={() => clearDrawingsMut.mutate()}
+                aria-label="Clear all chart drawings"
+                className="mono w-full rounded-full py-2.5 text-xs font-black text-[var(--red)] disabled:opacity-40"
+                style={{ boxShadow: "inset 0 0 0 1px var(--red)" }}
+              >
+                Clear all drawings
+              </button>
+            </div>
+          )}
+          <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
+            Max 5 drawings · anchors are time + price, so lines hold their prices on every range · drawings place no orders and move no coins
+          </p>
+        </BottomSheet>
+      ) : null}
+
       {ordersOpen ? (
         <BottomSheet
           label="Orders"
           title="Orders"
-          subtitle="One-shot BTC/USD orders and the bracket on your position, checked against the live Coinbase spot price while the app is open. When the live price touches a level, it fills once at that live price — whole coins, no trade fee, same as a market trade — then clears itself. A bracket leg that fills cancels the other leg in the same step."
+          subtitle="One-shot BTC/USD orders, the bracket and the trailing stop on your position, checked against the live Coinbase spot price while the app is open. When the live price touches a level, it fills once at that live price — whole coins, no trade fee, same as a market trade — then clears itself. A bracket leg that fills cancels the other leg in the same step."
           onClose={() => setOrdersOpen(false)}
         >
           {bracket ? (
@@ -20592,10 +24976,69 @@ function PortfolioSection({
               </div>
             </div>
           ) : null}
+          {trailingStop ? (
+            <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+              <div className="flex items-center gap-3">
+                <span
+                  className="mono grid h-9 w-9 shrink-0 place-items-center rounded-full text-[10px] font-bold"
+                  style={{ background: "rgba(255,82,82,0.14)", color: "var(--red)" }}
+                  aria-hidden
+                >
+                  TS
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="mono text-sm font-bold break-words">
+                    Trailing stop on your BTC position{" "}
+                    <span className="text-[var(--dim)]">· {trailingStop.trail_pct}% trail</span>
+                  </p>
+                  <p className="mono text-[11px] text-[var(--faint)]">
+                    Set {fmtDetroitTime(new Date(trailingStop.created_at).getTime() / 1000)} ET · stop only moves up
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={deleteTrailingMut.isPending}
+                  onClick={() => deleteTrailingMut.mutate(trailingStop.id)}
+                  aria-label={`Cancel trailing stop: ${trailingStop.trail_pct} percent trail, stop $${fmtPrice(trailingStop.stop_price)}`}
+                  className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface)] text-[var(--red)] disabled:opacity-40"
+                  style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+                >
+                  <Icon name="x" size={14} />
+                </button>
+              </div>
+              <div className="mt-3 space-y-1.5 border-t border-[var(--border)] pt-2.5">
+                <p className="mono flex items-baseline justify-between gap-2 text-sm">
+                  <span className="font-bold" style={{ color: "var(--red)" }}>Stop now</span>
+                  <span className="font-bold">${fmtPrice(trailingStop.stop_price)}</span>
+                </p>
+                <p className="mono flex items-baseline justify-between gap-2 text-sm">
+                  <span className="text-[var(--dim)]">High-water mark</span>
+                  <span className="font-bold">${fmtPrice(trailingStop.high_water)}</span>
+                </p>
+              </div>
+              <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+                Follows price up, locks in gains, sells if it falls {trailingStop.trail_pct}% from the high. Can whipsaw in chop — it can sell right before a bounce.
+              </p>
+            </div>
+          ) : (
+            <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+              <p className="font-display text-sm font-black tracking-wide">Trailing stop</p>
+              <div className="mt-2">
+                <TrailingStopForm
+                  livePrice={livePrice ?? null}
+                  pending={createTrailingMut.isPending}
+                  error={trailingError}
+                  onSet={(trailPct) => createTrailingMut.mutate(trailPct)}
+                />
+              </div>
+            </div>
+          )}
           {limitOrders.length === 0 ? (
             <p className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-5 text-center text-sm text-[var(--dim)]">
               {bracket
                 ? "No active limit orders — your bracket above is guarding the position."
+                : trailingStop
+                  ? "No active limit orders — your trailing stop above is guarding the position."
                 : <>No active limit orders. Scrub the chart to a price, release, and tap{" "}
                   <span className="font-bold text-[var(--accent)]">Buy</span> or{" "}
                   <span className="font-bold text-[var(--red)]">Sell</span> at that level to set one.</>}
@@ -20644,7 +25087,7 @@ function PortfolioSection({
             </div>
           )}
           <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
-            {limitOrders.length} of 3 limit orders active{bracket ? " · bracket active" : ""} · deleting an order means it never fills · cancelling the bracket clears both legs at once
+            {limitOrders.length} of 3 limit orders active{bracket ? " · bracket active" : ""}{trailingStop ? " · trailing stop active" : ""} · deleting an order means it never fills · cancelling the bracket clears both legs at once · a cancelled trailing stop never fires
           </p>
         </BottomSheet>
       ) : null}
@@ -20895,6 +25338,30 @@ function PortfolioSection({
                         : vwapLoading
                           ? "loading hourly candles…"
                           : "unavailable — history doesn't reach the anchor"}
+                    </span>
+                  </div>
+                ) : null}
+                {indSettings.stOn ? (
+                  <div className="flex items-baseline justify-between gap-2 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                    <span className="mono text-sm font-bold" style={{ color: "#38bdf8" }}>{stLabel(indSettings)}</span>
+                    <span className="mono text-sm font-bold">
+                      {chartRead.supertrend != null
+                        ? `band $${fmtPrice(chartRead.supertrend.value)} — price ${Math.abs(chartRead.supertrend.pct).toFixed(1)}% ${chartRead.supertrend.pct >= 0 ? "above" : "below"} · ${chartRead.supertrend.direction === "up" ? "uptrend side" : "downtrend side"}`
+                        : vwapLoading
+                          ? "loading hourly candles…"
+                          : "unavailable — not enough closed hourly candles"}
+                    </span>
+                  </div>
+                ) : null}
+                {indSettings.adxOn ? (
+                  <div className="flex items-baseline justify-between gap-2 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                    <span className="mono text-sm font-bold" style={{ color: "var(--gold)" }}>{adxLabel(indSettings)}</span>
+                    <span className="mono text-sm font-bold">
+                      {chartRead.adx != null
+                        ? `${chartRead.adx.value.toFixed(1)} — ${chartRead.adx.value < 20 ? "chop, no real trend" : chartRead.adx.value < 25 ? "trend forming, unproven" : "real trend"} · +DI ${chartRead.adx.plusDi.toFixed(1)} / −DI ${chartRead.adx.minusDi.toFixed(1)}`
+                        : vwapLoading
+                          ? "loading hourly candles…"
+                          : "unavailable — not enough closed hourly candles"}
                     </span>
                   </div>
                 ) : null}
@@ -21764,6 +26231,12 @@ function PortfolioSection({
           vwapLoading={vwapLoading}
           fib={fib}
           fibLoading={vwapLoading}
+          supertrend={supertrend}
+          supertrendLoading={vwapLoading}
+          cloud={cloud}
+          cloudLoading={vwapLoading}
+          adx={adx}
+          adxLoading={vwapLoading}
           focus={indFocus}
           saving={saveIndMut.isPending}
           error={indError}
@@ -21820,6 +26293,12 @@ function DuelsSection({
   const [shareDuelId, setShareDuelId] = useState<number | null>(null);
   const shareDuel =
     shareDuelId != null ? duels.find((d) => d.id === shareDuelId) : undefined;
+  const [reviewDuelId, setReviewDuelId] = useState<number | null>(null);
+  const reviewDuel =
+    reviewDuelId != null ? duels.find((d) => d.id === reviewDuelId) : undefined;
+  const [seriesReviewDuelId, setSeriesReviewDuelId] = useState<number | null>(null);
+  const seriesReviewDuel =
+    seriesReviewDuelId != null ? duels.find((d) => d.id === seriesReviewDuelId) : undefined;
   // Stakes-ladder "Enter now" buttons land here with the tier wager set.
   useEffect(() => {
     if (wagerReq) setWager(String(wagerReq.wager));
@@ -22071,6 +26550,12 @@ function DuelsSection({
                     >
                       Scout
                     </button>
+                    {d.status === "completed" || d.status === "void" ? (
+                      <DuelReviewButton duel={d} onOpen={() => setReviewDuelId(d.id)} />
+                    ) : null}
+                    {isSeriesReviewGame(duels, d) ? (
+                      <SeriesReviewButton duel={d} variant="chip" onOpen={() => setSeriesReviewDuelId(d.id)} />
+                    ) : null}
                   </p>
                   <p className="mono flex items-center gap-1.5 text-sm text-[var(--dim)]">
                     {d.kind === "title" ? (
@@ -22217,6 +26702,12 @@ function DuelsSection({
           identity={identity}
           onClose={() => setShareDuelId(null)}
         />
+      ) : null}
+      {reviewDuel ? (
+        <DuelReviewSheet duel={reviewDuel} onClose={() => setReviewDuelId(null)} />
+      ) : null}
+      {seriesReviewDuel ? (
+        <SeriesReviewSheet duel={seriesReviewDuel} duels={duels} onClose={() => setSeriesReviewDuelId(null)} />
       ) : null}
     </section>
   );
@@ -22464,6 +26955,7 @@ type DetailSheet =
   | { kind: "duel"; duelId: number }
   | { kind: "activity" }
   | { kind: "power" }
+  | { kind: "recordBook" }
   | { kind: "levels" }
   | { kind: "shop" }
   | { kind: "titleHistory" }
@@ -22473,7 +26965,9 @@ type DetailSheet =
   | { kind: "replay" }
   | { kind: "gauntlet" }
   | { kind: "orderbook" }
+  | { kind: "roadback" }
   | { kind: "division" }
+  | { kind: "weekRecap" }
   | { kind: "briefing" };
 
 // One line of a recent-duels list: opponent (or the room's stakes),
@@ -24331,6 +28825,211 @@ function PowerRankingsSheet({
   );
 }
 
+// ---------- league record book sheet (League — Record Book row) ----------
+// All-time category leaders from finished duels against you only.
+// Every entry was derived server-side from the stored duel record
+// (getLeagueRecordBook) — this sheet renders it verbatim and
+// invents nothing. A category with no qualifying duel is absent,
+// never zero-filled; a tie lists every tied holder as its own row.
+// Tapping a row opens its source duel nested above this sheet —
+// the Series Review when that duel decided its best-of-3 — so
+// closing it returns here. Read-only: no coins move.
+
+function RecordBookSheet({
+  data,
+  loadError,
+  onRetry,
+  duels,
+  identity,
+  youAvatarId,
+  youRing,
+  youLevel,
+  onClose,
+  setFeedback,
+  showToast,
+  refresh,
+  onEnterDuel,
+}: {
+  data: LeagueRecordBook | null;
+  loadError: boolean;
+  onRetry: () => void;
+  duels: State["duels"];
+  identity: ShareIdentity;
+  youAvatarId: AvatarId;
+  youRing: string;
+  youLevel: number | null;
+  onClose: () => void;
+  setFeedback: (s: string) => void;
+  showToast: (s: string) => void;
+  refresh: () => void;
+  onEnterDuel: (duelId: number) => void;
+}) {
+  const [duelId, setDuelId] = useState<number | null>(null);
+  const [seriesDuelId, setSeriesDuelId] = useState<number | null>(null);
+  const duel = duelId != null ? duels.find((d) => d.id === duelId) : undefined;
+  const seriesDuel =
+    seriesDuelId != null ? duels.find((d) => d.id === seriesDuelId) : undefined;
+
+  const openEntry = (entry: LeagueRecordEntry) => {
+    const source = duels.find((d) => d.id === entry.duel_id);
+    if (!source) return;
+    if (isSeriesReviewGame(duels, source)) setSeriesDuelId(source.id);
+    else setDuelId(source.id);
+  };
+
+  const entryRow = (entry: LeagueRecordEntry, i: number, total: number) => {
+    const source = duels.find((d) => d.id === entry.duel_id);
+    const opensSeries = source ? isSeriesReviewGame(duels, source) : false;
+    const inner = (
+      <span className="flex items-start gap-3">
+        {entry.holder_you ? (
+          <AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={40} level={youLevel} />
+        ) : (
+          <AvatarFace avatarId={botAvatarId(entry.holder_name)} ring={botRingHex(entry.holder_name)} size={40} gold />
+        )}
+        <span className="min-w-0 flex-1">
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="mono text-[10px] font-black tracking-[0.16em] text-[var(--gold)] uppercase">
+              {entry.title}
+            </span>
+            {entry.tied ? (
+              <span className="mono rounded-full bg-[var(--surface3)] px-1.5 py-0.5 text-[9px] font-bold text-[var(--dim)] uppercase">
+                Tied
+              </span>
+            ) : null}
+          </span>
+          <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="font-display text-[15px] leading-tight font-extrabold break-words">
+              {entry.holder_name}
+            </span>
+            {entry.holder_you ? (
+              <span className="mono rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[9px] font-bold text-[var(--accent-ink)] uppercase">
+                you
+              </span>
+            ) : (
+              <span className="mono rounded-full bg-[var(--surface3)] px-1.5 py-0.5 text-[9px] font-bold text-[var(--dim)] uppercase">
+                bot
+              </span>
+            )}
+          </span>
+          <span className="mono mt-0.5 block text-[11px] leading-relaxed font-semibold break-words text-[var(--dim)]">
+            {entry.detail}
+          </span>
+          <span className="mono mt-0.5 block text-[11px] font-semibold text-[var(--faint)]">
+            {entry.date_label}
+          </span>
+        </span>
+        <span className="flex max-w-[104px] shrink-0 items-start gap-1 pt-0.5">
+          <span className="font-display text-right text-[15px] leading-tight font-black break-words text-[var(--gold)]">
+            {entry.value_label}
+          </span>
+          {source ? (
+            <Icon name="chevron" size={18} className="mt-0.5 shrink-0 text-[var(--faint)]" />
+          ) : null}
+        </span>
+      </span>
+    );
+    const rowCls = `block w-full px-3.5 py-3 text-left ${i > 0 ? "border-t border-[var(--border)]" : ""} ${entry.holder_you ? "bg-[var(--surface2)]" : "bg-[var(--surface)]"} ${i === 0 ? "rounded-t-[var(--radius)]" : ""} ${i === total - 1 ? "rounded-b-[var(--radius)]" : ""}`;
+    // The duel sheet reads the duel from live state; if a record's
+    // source duel has aged out of the loaded record the row stays
+    // readable but untappable rather than opening the wrong duel.
+    if (!source) {
+      return (
+        <div key={`${entry.key}-${entry.duel_id}-${entry.holder_name}`} className={rowCls}>
+          {inner}
+        </div>
+      );
+    }
+    return (
+      <button
+        key={`${entry.key}-${entry.duel_id}-${entry.holder_name}`}
+        type="button"
+        onClick={() => openEntry(entry)}
+        aria-label={`${entry.title}${entry.tied ? ", tied" : ""}: ${entry.holder_name}${entry.holder_bot ? " (bot rival)" : ""}, ${entry.value_label}. ${entry.detail}. ${entry.date_label}. Opens ${opensSeries ? "the Series Review" : "that duel"}.`}
+        className={rowCls}
+      >
+        {inner}
+      </button>
+    );
+  };
+
+  return (
+    <>
+      <BottomSheet
+        label="Record Book"
+        title="Record Book"
+        subtitle="All-time category leaders — finished duels against you only."
+        onClose={onClose}
+      >
+        {!data ? (
+          loadError ? (
+            <div className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4">
+              <p className="text-sm leading-relaxed text-[var(--dim)]">
+                The record book couldn't load from the record. Nothing moved —
+                try again.
+              </p>
+              <button type="button" onClick={onRetry} className={`${primaryBtn} mt-3`}>
+                Try again
+              </button>
+            </div>
+          ) : (
+            <p className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4 text-sm text-[var(--dim)]">
+              Reading the finished-duel record…
+            </p>
+          )
+        ) : data.entries.length === 0 ? (
+          <p className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4 text-sm leading-relaxed text-[var(--dim)]">
+            No records yet — finish a duel and the first category leaders land
+            here. Nothing is filled in before it happens.
+          </p>
+        ) : (
+          <>
+            <div
+              className="mt-4 overflow-hidden rounded-[var(--radius)]"
+              style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+            >
+              {data.entries.map((entry, i) => entryRow(entry, i, data.entries.length))}
+            </div>
+            <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
+              From {data.finished_duels} finished duel{data.finished_duels === 1 ? "" : "s"}{" "}
+              against you — bots never play each other here, so no bot-vs-bot
+              result is counted. {data.void_duels} void and {data.live_duels}{" "}
+              live/open duel{data.live_duels === 1 ? "" : "s"} excluded, never
+              counted. A category with no qualifying duel yet is left out, not
+              zero-filled; ties list every holder.
+            </p>
+            <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+              Biggest pot is wager + matched escrow. Best score is the stamped
+              final score. Closest and blowout margins are final-score gaps.
+              Tap a record to open its source duel — or its Series Review when
+              that duel decided the series. Read-only: no coins move.
+            </p>
+          </>
+        )}
+      </BottomSheet>
+      {duel ? (
+        <DuelSheet
+          duel={duel}
+          duels={duels}
+          identity={identity}
+          onClose={() => setDuelId(null)}
+          setFeedback={setFeedback}
+          showToast={showToast}
+          refresh={refresh}
+          onEnterDuel={onEnterDuel}
+        />
+      ) : null}
+      {seriesDuel ? (
+        <SeriesReviewSheet
+          duel={seriesDuel}
+          duels={duels}
+          onClose={() => setSeriesDuelId(null)}
+        />
+      ) : null}
+    </>
+  );
+}
+
 // ---------- weekly division ladder sheet (League — Division row) ----------
 // This week's table and the road up: you plus the six labeled BOT
 // house rivals, weekly points = best-5 finished-duel scores, green
@@ -24669,6 +29368,368 @@ function DivisionSheet({
               judgement lands Sunday at midnight Detroit. Every judged week
               will be dated here.
             </p>
+          )}
+        </>
+      )}
+    </BottomSheet>
+  );
+}
+
+// ---------- Week in the League recap sheet (League tab) ----------
+// The completed Mon–Sun Detroit week in one sheet: gauntlet
+// result, judged division outcome, weekly awards ONLY when the
+// finished-duel record qualifies them, your week line (ledger
+// coins reconcile row for row), and the next-week preview. Every
+// figure is server-derived (getWeekRecap) from the stored record;
+// bots are labeled BOT in the award headlines themselves. The
+// week switcher reads earlier completed weeks; a week with no
+// duels reads plainly. Opening or switching moves no coins.
+
+function fmtRecapCoins(n: number): string {
+  return `${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toLocaleString()}`;
+}
+
+function WeekRecapSheet({
+  data,
+  loadError,
+  onRetry,
+  onClose,
+}: {
+  data: WeekRecap | null;
+  loadError: boolean;
+  onRetry: () => void;
+  onClose: () => void;
+}) {
+  const [selectedWeek, setSelectedWeek] = useState<string | null>(null);
+  const selectedQ = useQuery({
+    queryKey: ["weekRecap", selectedWeek ?? "latest"],
+    queryFn: () => api.getWeekRecap({ week_key: selectedWeek ?? undefined }),
+    enabled: selectedWeek != null && selectedWeek !== data?.week_key,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const shown: WeekRecap | null =
+    selectedWeek != null && selectedWeek !== data?.week_key
+      ? selectedQ.data?.ok
+        ? selectedQ.data
+        : null
+      : data;
+  const shownWeekKey = selectedWeek ?? data?.week_key ?? null;
+  const awardIcon = (key: WeekRecap["awards"][number]["key"]): IconName =>
+    key === "blowout"
+      ? "bolt"
+      : key === "closest"
+        ? "target"
+        : key === "coin_mover"
+          ? "coin"
+          : "trophy";
+
+  return (
+    <BottomSheet
+      label="Week in the League recap"
+      title="Week in the League"
+      subtitle={
+        shown
+          ? `${shown.week_label} · Detroit league week${shown.is_latest_completed ? " · most recent completed week" : ""}`
+          : "Most recently completed Mon–Sun Detroit week"
+      }
+      onClose={onClose}
+    >
+      {!data ? (
+        loadError ? (
+          <div className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4">
+            <p className="text-sm leading-relaxed text-[var(--dim)]">
+              The recap couldn't load from the record. Nothing moved — try
+              again.
+            </p>
+            <button type="button" onClick={onRetry} className={`${primaryBtn} mt-3`}>
+              Try again
+            </button>
+          </div>
+        ) : (
+          <p className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4 text-sm text-[var(--dim)]">
+            Reading the finished-duel record…
+          </p>
+        )
+      ) : (
+        <>
+          {/* Week switcher — earlier completed weeks, newest first */}
+          {data.weeks.length > 1 ? (
+            <>
+              <p className={`${labelCls} mt-4`}>Recap week</p>
+              <div className="flex flex-wrap gap-1.5" role="group" aria-label="Choose a completed week to recap">
+                {data.weeks.map((w) => {
+                  const active = w.week_key === shownWeekKey;
+                  const short = w.week_label.replace("Mon ", "").replace("Sun ", "");
+                  return (
+                    <button
+                      key={w.week_key}
+                      type="button"
+                      onClick={() => setSelectedWeek(w.week_key)}
+                      aria-pressed={active}
+                      aria-label={`Recap ${w.week_label} — ${w.finished_duels} finished duel${w.finished_duels === 1 ? "" : "s"}`}
+                      className="mono rounded-full px-2.5 py-1.5 text-[11px] font-bold"
+                      style={
+                        active
+                          ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                          : { background: "var(--surface2)", color: "var(--dim)", boxShadow: "inset 0 0 0 1px var(--border)" }
+                      }
+                    >
+                      {short} · {w.finished_duels}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          ) : null}
+
+          {!shown ? (
+            selectedQ.isError ? (
+              <div className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4">
+                <p className="text-sm leading-relaxed text-[var(--dim)]">
+                  That week's recap couldn't load from the record. Nothing
+                  moved — try again.
+                </p>
+                <button type="button" onClick={() => selectedQ.refetch()} className={`${primaryBtn} mt-3`}>
+                  Try again
+                </button>
+              </div>
+            ) : (
+              <p className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4 text-sm text-[var(--dim)]">
+                Reading that week's record…
+              </p>
+            )
+          ) : (
+            <>
+              {shown.finished_duels === 0 ? (
+                <p className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] px-4 py-3 text-sm leading-relaxed text-[var(--dim)]">
+                  <span className="font-display font-black text-[var(--text)]">No duels that week.</span>{" "}
+                  No finished duels on record for {shown.week_label}
+                  {shown.void_duels > 0
+                    ? ` — ${shown.void_duels} void duel${shown.void_duels === 1 ? "" : "s"} excluded, never counted`
+                    : ""}
+                  , so there are no weekly awards to name.
+                </p>
+              ) : null}
+
+              {/* Gauntlet result for that weekend */}
+              <p className={`${labelCls} mt-5`}>Weekend Gauntlet · {shown.gauntlet.weekend_label}</p>
+              <div className="purple-card rounded-[var(--radius)] px-4 py-4">
+                <div className="flex items-center gap-3.5">
+                  {shown.gauntlet.status === "champion" ? (
+                    <span className="shrink-0" aria-hidden>
+                      <Trophy3D size={48} />
+                    </span>
+                  ) : (
+                    <span
+                      className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                      style={{ background: "rgba(5,5,7,0.35)" }}
+                      aria-hidden
+                    >
+                      <Icon name="trophy" size={22} className="text-[var(--gold)]" />
+                    </span>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <p className="font-display text-lg leading-tight font-black break-words">
+                      {shown.gauntlet.headline}
+                    </p>
+                    <p className="mt-0.5 text-[13px] leading-relaxed text-[#d8cff7]">
+                      {shown.gauntlet.detail}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Division outcome */}
+              <p className={`${labelCls} mt-5`}>Division outcome</p>
+              <div className={`${cardCls} flex items-center gap-3.5 p-4`}>
+                {shown.division.to_division ? (
+                  <span className="shrink-0" aria-hidden>
+                    <DivisionMedallion3D division={shown.division.to_division} size={48} />
+                  </span>
+                ) : (
+                  <span
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                    style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                    aria-hidden
+                  >
+                    <Icon name="shield" size={22} className="text-[var(--dim)]" />
+                  </span>
+                )}
+                <div className="min-w-0 flex-1">
+                  <p className="font-display text-lg leading-tight font-black break-words">
+                    {shown.division.headline}
+                  </p>
+                  <p className="mono mt-0.5 text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+                    {shown.division.detail}
+                  </p>
+                </div>
+                {shown.division.outcome ? (
+                  <span
+                    className="mono shrink-0 rounded-full px-2.5 py-1 text-[11px] font-bold"
+                    style={
+                      shown.division.outcome === "promoted"
+                        ? { background: "rgba(198,241,53,0.16)", color: "var(--accent)" }
+                        : shown.division.outcome === "demoted"
+                          ? { background: "rgba(255,82,82,0.16)", color: "var(--red)" }
+                          : { background: "var(--surface3)", color: "var(--dim)" }
+                    }
+                  >
+                    {shown.division.outcome === "promoted"
+                      ? "▲ Up"
+                      : shown.division.outcome === "demoted"
+                        ? "▼ Down"
+                        : "— Stayed"}
+                  </span>
+                ) : null}
+              </div>
+
+              {/* Weekly awards — only the ones the record qualifies */}
+              {shown.awards.length > 0 ? (
+                <>
+                  <p className={`${labelCls} mt-5`}>Weekly awards</p>
+                  <div className="space-y-2">
+                    {shown.awards.map((a) => (
+                      <div key={a.key} className={`${cardCls} flex items-start gap-3 p-3.5`}>
+                        <span
+                          className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl"
+                          style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                          aria-hidden
+                        >
+                          <Icon name={awardIcon(a.key)} size={20} className="text-[var(--gold)]" />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <p className="mono text-[10px] font-bold tracking-[0.14em] text-[var(--gold)] uppercase">
+                            {a.title}
+                          </p>
+                          <p className="font-display text-[15px] leading-tight font-extrabold break-words">
+                            {a.headline}
+                          </p>
+                          <p className="mono mt-0.5 text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+                            {a.detail}
+                          </p>
+                        </div>
+                        <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent)]">
+                          {a.value_label}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : null}
+
+              {/* Your week line */}
+              <p className={`${labelCls} mt-5`}>Your week · {shown.handle}</p>
+              <div className="purple-card rounded-[var(--radius)] px-4 py-4">
+                <div className="grid grid-cols-2 gap-x-4 gap-y-3">
+                  <div>
+                    <p className="mono text-[10px] font-bold tracking-[0.14em] text-[var(--gold)] uppercase">Duels</p>
+                    <p className="font-display text-xl leading-tight font-black">
+                      {shown.kass.wins}W–{shown.kass.losses}L
+                    </p>
+                    <p className="mono text-[11px] font-semibold text-[#d8cff7]">
+                      {shown.finished_duels} finished
+                      {shown.void_duels > 0 ? ` · ${shown.void_duels} void excluded` : ""}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="mono text-[10px] font-bold tracking-[0.14em] text-[var(--gold)] uppercase">Ledger coins</p>
+                    <p
+                      className="font-display text-xl leading-tight font-black"
+                      style={{ color: shown.kass.coins_net > 0 ? "var(--accent)" : shown.kass.coins_net < 0 ? "var(--red)" : undefined }}
+                    >
+                      {fmtRecapCoins(shown.kass.coins_net)} net
+                    </p>
+                    <p className="mono text-[11px] font-semibold text-[#d8cff7]">
+                      {fmtRecapCoins(shown.kass.coins_in)} in · −{shown.kass.coins_out.toLocaleString()} out · {shown.kass.ledger_rows} ledger row{shown.kass.ledger_rows === 1 ? "" : "s"}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="mono text-[10px] font-bold tracking-[0.14em] text-[var(--gold)] uppercase">Daily Pick</p>
+                    <p className="font-display text-xl leading-tight font-black">
+                      {shown.kass.daily_pick_made === 0
+                        ? "No picks"
+                        : `${shown.kass.daily_pick_correct}–${shown.kass.daily_pick_missed}`}
+                    </p>
+                    <p className="mono text-[11px] font-semibold text-[#d8cff7]">
+                      {shown.kass.daily_pick_made === 0
+                        ? "No Daily Picks that week"
+                        : `settled${shown.kass.daily_pick_unsettled > 0 ? ` · ${shown.kass.daily_pick_unsettled} unsettled` : ""} · ${shown.kass.daily_pick_reward_coins}-coin reward`}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="mono text-[10px] font-bold tracking-[0.14em] text-[var(--gold)] uppercase">Play streak now</p>
+                    <p className="font-display text-xl leading-tight font-black">
+                      {shown.kass.streak_days_now} day{shown.kass.streak_days_now === 1 ? "" : "s"}
+                    </p>
+                    <p className="mono text-[11px] font-semibold text-[#d8cff7]">
+                      {shown.kass.streak_played_today
+                        ? "Played today"
+                        : shown.kass.streak_at_risk
+                          ? "At risk — a missed day can be bought back"
+                          : "Current streak, as of today"}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Next-week preview strip */}
+              <p className={`${labelCls} mt-5`}>Next up</p>
+              <div className={`${cardCls} divide-y divide-[var(--border)] px-4`}>
+                {shown.preview.season ? (
+                  <div className="flex items-center gap-3 py-3">
+                    <Icon name="sparkle" size={18} className="shrink-0 text-[var(--gold)]" />
+                    <p className="min-w-0 flex-1 text-sm leading-relaxed">
+                      <span className="font-display font-extrabold">
+                        Season {shown.preview.season.season}{" "}
+                        {shown.preview.season.ended ? "ended" : "ends"}{" "}
+                        {shown.preview.season.end_label}
+                      </span>
+                      {!shown.preview.season.ended ? (
+                        <span className="mono block text-[11px] font-semibold text-[var(--dim)]">
+                          {shown.preview.season.days_left_including_today} day
+                          {shown.preview.season.days_left_including_today === 1 ? "" : "s"} left
+                          including today
+                        </span>
+                      ) : null}
+                    </p>
+                  </div>
+                ) : null}
+                {shown.preview.defense ? (
+                  <div className="flex items-center gap-3 py-3">
+                    <Icon name="shield" size={18} className="shrink-0 text-[var(--accent)]" />
+                    <p className="min-w-0 flex-1 text-sm leading-relaxed">
+                      <span className="font-display font-extrabold">
+                        Title defense due {shown.preview.defense.due_label}
+                        {shown.preview.defense.challenger_name
+                          ? ` vs ${shown.preview.defense.challenger_name} (BOT)`
+                          : ""}
+                      </span>
+                      {shown.preview.defense.deadline_label ? (
+                        <span className="mono block text-[11px] font-semibold text-[var(--dim)]">
+                          Play it by {shown.preview.defense.deadline_label} or the belt returns to the house
+                        </span>
+                      ) : null}
+                    </p>
+                  </div>
+                ) : null}
+                <div className="flex items-center gap-3 py-3">
+                  <Icon name="trophy" size={18} className="shrink-0 text-[var(--gold)]" />
+                  <p className="min-w-0 flex-1 text-sm leading-relaxed">
+                    <span className="font-display font-extrabold">
+                      {shown.preview.gauntlet.phase === "open"
+                        ? `Gauntlet live ${shown.preview.gauntlet.weekend_label}`
+                        : `Next Gauntlet ${shown.preview.gauntlet.weekend_label}`}
+                    </span>
+                    <span className="mono block text-[11px] font-semibold text-[var(--dim)]">
+                      {shown.preview.gauntlet.phase === "open"
+                        ? "Enter before Sunday midnight Detroit"
+                        : "Opens Friday 12:00 AM Detroit"}
+                    </span>
+                  </p>
+                </div>
+              </div>
+            </>
           )}
         </>
       )}
@@ -25842,6 +30903,417 @@ function OrderBookSheet({ onClose }: { onClose: () => void }) {
           </p>
         </div>
       )}
+    </BottomSheet>
+  );
+}
+
+// ---------- Road Back (Home row + Battle link, sheet only) ----------
+// Shown while free coins are under 100 — the Gauntlet stake line
+// (its 25-coin stake needs 100 in the wallet under the quarter
+// rule). The sheet maps EXISTING earn paths only: no new coins, no
+// rule changes, and opening it moves nothing. Every figure comes
+// from the same server state the rest of the game reads (getState
+// comeback meta + titles, quest board, Daily Pick, Pattern Hunter)
+// plus the live Coinbase spot for the BTC position line, priced the
+// way a close-all sell credits: Math.round(qty x live spot). A path
+// that couldn't load is named and left out of the verdict — never
+// guessed. Deep-links land on the existing surfaces; the sheet
+// itself sells nothing, starts no duel, and claims nothing.
+
+function RoadBackPathRow({
+  title,
+  detail,
+  chip,
+  chipLive,
+  ariaLabel,
+  onClick,
+  children,
+}: {
+  title: string;
+  detail: string;
+  chip: string;
+  chipLive: boolean;
+  ariaLabel: string;
+  onClick: () => void;
+  children?: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={ariaLabel}
+      className="mt-2 flex w-full items-start gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)] px-3.5 py-3 text-left"
+    >
+      <span className="min-w-0 flex-1">
+        <span className="font-display block text-sm leading-tight font-extrabold">{title}</span>
+        <span className="mono mt-0.5 block text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+          {detail}
+        </span>
+        {children}
+      </span>
+      <span
+        className="mono shrink-0 rounded-full px-2.5 py-1 text-[11px] font-black"
+        style={
+          chipLive
+            ? { background: "var(--gold)", color: "var(--accent-ink)" }
+            : { background: "var(--surface3)", color: "var(--dim)" }
+        }
+      >
+        {chip}
+      </span>
+      <Icon name="chevron" size={16} className="mt-0.5 shrink-0 text-[var(--faint)]" />
+    </button>
+  );
+}
+
+function RoadBackSheet({
+  balance,
+  btcQty,
+  meta,
+  questState,
+  dailyPick,
+  patternState,
+  titles,
+  onClose,
+  onGoTrade,
+  onGoComeback,
+  onOpenQuests,
+  onOpenPick,
+  onOpenHunter,
+}: {
+  balance: number;
+  btcQty: number;
+  meta: DuelMeta;
+  questState: QuestState | null;
+  dailyPick: DailyPickState | null;
+  patternState: PatternState | null;
+  titles: Titles;
+  onClose: () => void;
+  onGoTrade: () => void;
+  onGoComeback: () => void;
+  onOpenQuests: () => void;
+  onOpenPick: () => void;
+  onOpenHunter: () => void;
+}) {
+  // Live Coinbase spot for the position line only — refreshed while
+  // the sheet is open so the figure never goes stale in place.
+  const spotQ = useQuery({
+    queryKey: ["roadback-spot"],
+    queryFn: () => api.getBtcSpot({}),
+    staleTime: 0,
+    refetchInterval: 15000,
+    retry: 2,
+  });
+  const spot = spotQ.data?.ok ? spotQ.data.price : null;
+  const sellCoins =
+    btcQty > 0 && spot != null ? Math.round(btcQty * spot) : null;
+  const qtyLabel = parseFloat(btcQty.toFixed(8)).toString();
+
+  const target = 100;
+  const need = Math.max(0, target - balance);
+
+  // --- earnable today, path by path (real remaining counts) ---
+  const comeback = meta.comeback;
+  const rivalCanCover = meta.rivals.some(
+    (r) => !r.resting && r.bank_remaining >= comeback.win_coins,
+  );
+  const comebackMax =
+    comeback.eligible && rivalCanCover
+      ? comeback.paid_wins_left * comeback.win_coins
+      : 0;
+
+  const pickKnown = dailyPick != null;
+  const pickReward = dailyPick?.today?.reward ?? 10;
+  const pickMax =
+    dailyPick != null &&
+    (dailyPick?.can_pick ||
+      (dailyPick?.today != null && !dailyPick?.today.settled))
+      ? pickReward
+      : 0;
+
+  const questsKnown = questState != null;
+  const unclaimedQuests = questState
+    ? questState.quests.filter((q) => !q.claimed)
+    : [];
+  const questMax = unclaimedQuests.reduce((s, q) => s + q.reward, 0);
+
+  const hunterKnown =
+    patternState != null && patternState.ok && patternState.rounds.length === 3;
+  const hunterRoundsLeft = hunterKnown
+    ? patternState.rounds.filter((r) => !r.answered).length
+    : 0;
+  const hunterWrong = hunterKnown
+    ? patternState.rounds.filter((r) => r.answered && r.correct === false).length
+    : 0;
+  // +5 a correct read; the +10 perfect-day bonus is still alive
+  // only with no wrong read yet and rounds still to play.
+  const hunterMax =
+    hunterRoundsLeft * 5 +
+    (hunterKnown && hunterWrong === 0 && hunterRoundsLeft > 0 ? 10 : 0);
+
+  const unknownPaths: string[] = [];
+  if (!pickKnown) unknownPaths.push("Daily Pick");
+  if (!questsKnown) unknownPaths.push("daily quests");
+  if (!hunterKnown) unknownPaths.push("Pattern Hunter");
+
+  const earnBeforeMidnight = comebackMax + questMax + hunterMax;
+  const earnTotal = earnBeforeMidnight + pickMax;
+  const maxTonight = balance + earnBeforeMidnight;
+  const maxByMidnight = balance + earnTotal;
+
+  // --- the plain verdict, computed from the paths above ---
+  const contributors: string[] = [];
+  if (questMax > 0) contributors.push("today's quests");
+  if (hunterMax > 0) contributors.push("Pattern Hunter");
+  const contributorsText = contributors.join(" and ");
+
+  let earnVerdict: string;
+  if (need === 0) {
+    earnVerdict = `You're at ${balance} free coins — the 100-coin Gauntlet stake line is already cleared.`;
+  } else if (earnBeforeMidnight >= need) {
+    const winsNeeded =
+      comebackMax > 0
+        ? Math.max(
+            0,
+            Math.ceil((need - (questMax + hunterMax)) / comeback.win_coins),
+          )
+        : 0;
+    const othersMustLand = need - winsNeeded * comeback.win_coins > 0;
+    if (winsNeeded === 0) {
+      earnVerdict = `100 for the Gauntlet is reachable today — ${contributorsText} alone ${contributors.length === 1 ? "carries" : "carry"} up to +${questMax + hunterMax}, so no single path has to do it all.`;
+    } else if (winsNeeded >= comeback.paid_wins_left) {
+      earnVerdict = `100 for the Gauntlet: reachable today only if you win all ${comeback.paid_wins_left} Comeback duel${comeback.paid_wins_left === 1 ? "" : "s"} left${othersMustLand && contributorsText ? ` and ${contributorsText} land${contributors.length === 1 ? "s" : ""} too` : ""}.`;
+    } else {
+      earnVerdict = `100 for the Gauntlet is reachable today if you win ${winsNeeded} of your ${comeback.paid_wins_left} Comeback duels left${othersMustLand && contributorsText ? ` and ${contributorsText} land${contributors.length === 1 ? "s" : ""} too` : ""}.`;
+    }
+  } else if (earnTotal >= need) {
+    earnVerdict = `100 for the Gauntlet is not reachable before midnight — it lands only if every other path hits in full and your Daily Pick is right for +${pickReward} at midnight.`;
+  } else {
+    const closestTier = [50, 25].find((t) => t > balance && maxTonight >= t);
+    earnVerdict =
+      `${unknownPaths.length > 0 ? "On what loaded, 100" : "100"} for the Gauntlet is not reachable today. ` +
+      (earnBeforeMidnight > 0 || pickMax > 0
+        ? `Most you can hold tonight is ${maxTonight} free coins${pickMax > 0 ? ` — ${maxByMidnight} if your Daily Pick is right at midnight` : ""}. `
+        : `Nothing is left to earn today. `) +
+      (closestTier
+        ? `Closest honest target: ${closestTier} by tonight. `
+        : ``) +
+      `The Comeback room resets tomorrow — 4 fresh paid wins, up to +100.`;
+  }
+
+  const verdict =
+    need > 0 && sellCoins != null && balance + sellCoins >= target
+      ? `100 is reachable right now by selling your BTC — it frees ~${sellCoins} coins. Earning it instead: ${earnVerdict}`
+      : earnVerdict;
+
+  const nextTier = [25, 50, 100].find((t) => balance < t) ?? null;
+  const shot = titles.shot;
+
+  return (
+    <BottomSheet
+      label="Road Back"
+      title="Road Back"
+      subtitle={`${balance} free coins · ${need > 0 ? `${need} short of the 100-coin Gauntlet stake line` : "Gauntlet stake line cleared"}`}
+      onClose={onClose}
+    >
+      {/* (i) The BTC position first — the coins may not be gone. */}
+      <p className={`${labelCls} mt-4`}>Your BTC position</p>
+      <button
+        type="button"
+        onClick={onGoTrade}
+        aria-label={
+          btcQty > 0
+            ? sellCoins != null
+              ? `Your coins aren't gone, they're in BTC — ${qtyLabel} BTC, selling it all frees about ${sellCoins} coins at the live Coinbase price. Opens Trade; sells nothing itself.`
+              : `You hold ${qtyLabel} BTC. Opens Trade; sells nothing itself.`
+            : "No BTC position held. Opens Trade."
+        }
+        className="flex w-full items-start gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)] px-3.5 py-3 text-left"
+      >
+        <span className="min-w-0 flex-1">
+          <span className="font-display block text-sm leading-tight font-extrabold">
+            {btcQty > 0
+              ? "Your coins aren't gone — they're in BTC"
+              : "No BTC position"}
+          </span>
+          <span className="mono mt-0.5 block text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+            {btcQty > 0
+              ? sellCoins != null && spot != null
+                ? `${qtyLabel} BTC · selling it all frees ~${sellCoins} coins at live $${fmtPrice(spot)} (Coinbase). Tap to open Trade — this sheet sells nothing.`
+                : spotQ.isFetching
+                  ? `${qtyLabel} BTC held · pricing it at the live Coinbase price…`
+                  : `${qtyLabel} BTC held · live Coinbase price unavailable right now, so no coin figure is shown. Tap to open Trade.`
+              : "Nothing tied up to sell — the earn paths below are the way back. Tap to open Trade."}
+          </span>
+        </span>
+        {sellCoins != null ? (
+          <span className="mono shrink-0 rounded-full bg-[var(--accent)] px-2.5 py-1 text-[11px] font-black text-[var(--accent-ink)]">
+            ~{sellCoins}
+          </span>
+        ) : null}
+        <Icon name="chevron" size={16} className="mt-0.5 shrink-0 text-[var(--faint)]" />
+      </button>
+
+      {/* (ii) Earnable today from the existing paths. */}
+      <p className={`${labelCls} mt-5`}>
+        Earnable today
+        {unknownPaths.length === 0
+          ? ` · up to +${earnTotal} if everything lands`
+          : ` · up to +${earnTotal} from the paths that loaded`}
+      </p>
+      <RoadBackPathRow
+        title="Comeback Room — free duels"
+        detail={
+          !comeback.eligible
+            ? "For wallets under 200 free coins — you're past it, so the standard rooms are yours."
+            : comeback.paid_wins_left <= 0
+              ? "All 4 paid wins banked today — back tomorrow."
+              : !rivalCanCover
+                ? "Every rival bank is resting or too low to cover a +25 win right now."
+                : `${comeback.paid_wins_left}/4 paid wins left today · +${comeback.win_coins} a win · free entry, counts for XP and quests, never MMR`
+        }
+        chip={comebackMax > 0 ? `+${comebackMax} max` : "Done today"}
+        chipLive={comebackMax > 0}
+        ariaLabel={`Comeback Room: ${comeback.paid_wins_left} of 4 paid wins left today, plus ${comeback.win_coins} coins a win, up to plus ${comebackMax}. Opens the Comeback Room in Battle; starts no duel itself.`}
+        onClick={onGoComeback}
+      />
+      <RoadBackPathRow
+        title="Daily Direction Pick"
+        detail={
+          !pickKnown
+            ? "Couldn't load today's pick — not counted in the verdict."
+            : dailyPick?.today?.settled
+              ? dailyPick?.today.correct
+                ? `Called ${dailyPick?.today.pick.toUpperCase()} — +${dailyPick?.today.reward} already paid.`
+                : `Called ${dailyPick?.today.pick.toUpperCase()} — missed, nothing lost.`
+              : dailyPick?.today
+                ? `Picked ${dailyPick?.today.pick.toUpperCase()} · settles at midnight Detroit · +${pickReward} if right`
+                : dailyPick?.can_pick
+                  ? `Not picked yet · locks 12:00 PM Detroit · +${pickReward} if right, lands at midnight`
+                  : "Today's window closed at noon — new pick at midnight."
+        }
+        chip={pickMax > 0 ? `+${pickMax} max` : "Done today"}
+        chipLive={pickMax > 0}
+        ariaLabel={`Daily Direction Pick: ${pickMax > 0 ? `plus ${pickMax} coins if right, lands at midnight Detroit` : "nothing left to earn from it today"}. Opens the Daily Pick.`}
+        onClick={onOpenPick}
+      />
+      <RoadBackPathRow
+        title="Daily quests"
+        detail={
+          !questsKnown
+            ? "Couldn't load today's quests — not counted in the verdict."
+            : unclaimedQuests.length === 0
+              ? "All of today's quests are claimed."
+              : `${unclaimedQuests.length} unclaimed · finish and claim before midnight Detroit`
+        }
+        chip={questMax > 0 ? `+${questMax} max` : "Done today"}
+        chipLive={questMax > 0}
+        ariaLabel={`Daily quests: ${questMax > 0 ? `${unclaimedQuests.length} unclaimed, up to plus ${questMax} coins` : "nothing left to claim today"}. Opens daily quests.`}
+        onClick={onOpenQuests}
+      >
+        {unclaimedQuests.map((q) => (
+          <span
+            key={q.key}
+            className="mono mt-1 flex items-baseline justify-between gap-2 text-[11px] font-semibold text-[var(--dim)]"
+          >
+            <span className="min-w-0">
+              {q.title} · {Math.min(q.progress, q.target)}/{q.target}
+              {q.complete ? " · ready to claim" : ""}
+            </span>
+            <span className="shrink-0 font-black text-[var(--gold)]">+{q.reward}</span>
+          </span>
+        ))}
+      </RoadBackPathRow>
+      <RoadBackPathRow
+        title="Pattern Hunter"
+        detail={
+          !hunterKnown
+            ? "Couldn't load today's quiz — not counted in the verdict."
+            : hunterRoundsLeft === 0
+              ? `Played today — ${patternState?.correct_count ?? 0} of 3 correct · +${patternState?.coins_earned ?? 0} earned. New quiz tomorrow.`
+              : `${hunterRoundsLeft} of 3 rounds left today · +5 a correct read${hunterWrong === 0 ? " · perfect day adds a +10 bonus" : " · perfect-day bonus already gone"}`
+        }
+        chip={hunterMax > 0 ? `+${hunterMax} max` : "Done today"}
+        chipLive={hunterMax > 0}
+        ariaLabel={`Pattern Hunter: ${hunterMax > 0 ? `${hunterRoundsLeft} rounds left today, up to plus ${hunterMax} coins` : "nothing left to earn from it today"}. Opens Pattern Hunter.`}
+        onClick={onOpenHunter}
+      />
+      {unknownPaths.length > 0 ? (
+        <p className="mono mt-2 text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+          {unknownPaths.join(", ")} couldn't load, so the verdict below counts only
+          what did — reopen the sheet to retry.
+        </p>
+      ) : null}
+
+      {/* (iii) The plain verdict. */}
+      <p className={`${labelCls} mt-5`}>The verdict</p>
+      <div className="purple-card rounded-2xl p-4">
+        <p className="font-display text-[15px] leading-snug font-extrabold">{verdict}</p>
+        <p className="mono mt-2 text-[11px] leading-relaxed font-semibold text-[#d8cff7]">
+          {balance} free now · up to {maxTonight} by tonight
+          {pickMax > 0 ? ` · ${maxByMidnight} if the Daily Pick lands at midnight` : ""}
+          {sellCoins != null ? ` · ~${balance + sellCoins} if you sell the BTC instead` : ""}
+        </p>
+      </div>
+
+      {/* (iv) Progress to the stake tiers. */}
+      <p className={`${labelCls} mt-5`}>Stake tiers — free coins</p>
+      <div className="flex gap-2">
+        {[25, 50, 100].map((tier) => {
+          const reached = balance >= tier;
+          const isNext = tier === nextTier;
+          return (
+            <div
+              key={tier}
+              className="flex-1 rounded-2xl border px-2 py-2.5 text-center"
+              style={{
+                borderColor: reached
+                  ? "var(--accent)"
+                  : isNext
+                    ? "var(--gold)"
+                    : "var(--border)",
+                background: "var(--surface2)",
+              }}
+              aria-label={`${tier} free coin tier: ${reached ? "reached" : `${tier - balance} to go`}`}
+            >
+              <div
+                className="font-display text-lg leading-none font-black"
+                style={{ color: reached ? "var(--accent)" : isNext ? "var(--gold)" : "var(--dim)" }}
+              >
+                {tier}
+              </div>
+              <div className="mono mt-1 text-[10px] font-bold text-[var(--dim)]">
+                {reached ? "Reached" : `${tier - balance} to go`}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <p className="mono mt-2 text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+        100 free coins is the Gauntlet line: its 25-coin stake needs 100 in the
+        wallet under the quarter rule (stake at most 25% of your wallet).
+      </p>
+
+      {/* (v) The title-shot path. */}
+      <p className={`${labelCls} mt-5`}>Title shot</p>
+      <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface2)] px-3.5 py-3">
+        <ShotPips titles={titles} />
+        <p className="font-display mt-2 text-sm leading-snug font-extrabold">
+          {shotNextStep(titles)}
+        </p>
+        <p className="mono mt-1 text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+          {titles.belt.holder_is_you
+            ? "The belt is yours — defend it when the challenger is named. Title fights are free; the belt is the prize."
+            : shot.qualified
+              ? "Shot earned — the title fight is free, the belt is the prize, no coins at stake."
+              : `3 straight wagered wins vs 2+ rivals, or #1 Power Ranking. You're at ${shot.progress} of 3${shot.power_rank != null ? ` · Power Ranking #${shot.power_rank}` : ""}. Comeback wins don't count — wagered duels only, and the smallest wager (10 coins) needs 40 free under the quarter rule.`}
+        </p>
+      </div>
+
+      <p className="mt-4 text-[11px] leading-relaxed text-[var(--faint)]">
+        Road Back only maps the ways back that already exist — opening it moves no
+        coins, starts no duel, and sells nothing. Earned. Never bought.
+      </p>
     </BottomSheet>
   );
 }
@@ -27057,6 +32529,34 @@ function QuestSheet({
       setError(e.message || "That didn't go through — check your connection and try again."),
   });
 
+  const swapMut = useMutation({
+    mutationFn: (questKey: string) => api.swapQuest({ questKey }),
+    onSuccess: (r) => {
+      if (r.ok) {
+        setError("");
+        onPaid(r.message);
+      } else {
+        setError(r.message);
+      }
+    },
+    onError: (e) =>
+      setError(e.message || "That didn't go through — check your connection and try again."),
+  });
+
+  const weeklyClaimMut = useMutation({
+    mutationFn: () => api.claimWeeklyQuest({}),
+    onSuccess: (r) => {
+      if (r.ok) {
+        setError("");
+        onPaid(r.message, claimOriginRef.current);
+      } else {
+        setError(r.message);
+      }
+    },
+    onError: (e) =>
+      setError(e.message || "That didn't go through — check your connection and try again."),
+  });
+
   const freezeMut = useMutation({
     mutationFn: () => api.buyStreakFreeze({}),
     onSuccess: (r) => {
@@ -27201,7 +32701,25 @@ function QuestSheet({
                     <Icon name="check" size={12} strokeWidth={2.6} />
                     Claimed
                   </span>
-                ) : q.complete ? (
+                ) : q.progress === 0 && !q.complete ? (
+                  <button
+                    type="button"
+                    aria-label={`Swap quest: ${q.title}`}
+                    className={`mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface3)] px-2.5 py-1.5 text-[11px] font-bold disabled:opacity-40 ${
+                      questState.reroll_used
+                        ? "text-[var(--faint)]"
+                        : "text-[var(--text)]"
+                    }`}
+                    disabled={swapMut.isPending}
+                    onClick={() => swapMut.mutate(q.key)}
+                  >
+                    <Icon name="refresh" size={12} />
+                    {swapMut.isPending && swapMut.variables === q.key
+                      ? "Swapping…"
+                      : "Swap"}
+                  </button>
+                ) : null}
+                {!q.claimed && q.complete ? (
                   <button
                     type="button"
                     className="shrink-0 rounded-full bg-[var(--accent)] px-3.5 py-1.5 font-display text-xs font-black text-[var(--accent-ink)] disabled:opacity-40"
@@ -27231,16 +32749,80 @@ function QuestSheet({
         })}
       </div>
 
+      <p className="mono mt-2.5 text-[11px] leading-snug font-semibold text-[var(--dim)]">
+        {questState.reroll_used
+          ? "Today's free swap is used — a fresh one lands at midnight, Detroit time."
+          : "One free swap a day: trade an unstarted quest for a different one worth the same coins."}
+      </p>
+
       {error ? (
         <p role="status" className="mono mt-3 text-[13px] font-semibold text-[var(--red)]">
           {error}
         </p>
       ) : null}
 
+      {/* Weekly quest — one Mon–Sun quest under the daily board */}
+      <p className="font-display mt-5 mb-2.5 text-[13px] font-extrabold tracking-[0.16em] uppercase">
+        Weekly quest
+      </p>
+      <div className="purple-card rounded-[var(--radius)] p-3.5">
+        <div className="flex items-start gap-3">
+          <div className="min-w-0 flex-1">
+            <p className="font-display text-sm leading-tight font-bold break-words">
+              {questState.weekly.title}
+            </p>
+            <p className="mono mt-1 text-[11px] font-semibold text-[var(--dim)]">
+              {Math.min(questState.weekly.progress, questState.weekly.target)}{" "}
+              of {questState.weekly.target}
+            </p>
+          </div>
+          <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--gold)]">
+            <Coin size={12} />
+            {questState.weekly.reward}
+          </span>
+          {questState.weekly.claimed ? (
+            <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent)]">
+              <Icon name="check" size={12} strokeWidth={2.6} />
+              Claimed
+            </span>
+          ) : questState.weekly.complete ? (
+            <button
+              type="button"
+              aria-label={`Claim weekly quest reward: ${questState.weekly.title}`}
+              className="shrink-0 rounded-full bg-[var(--accent)] px-3.5 py-1.5 font-display text-xs font-black text-[var(--accent-ink)] disabled:opacity-40"
+              disabled={weeklyClaimMut.isPending}
+              onClick={(e) => {
+                claimOriginRef.current = { x: e.clientX, y: e.clientY };
+                weeklyClaimMut.mutate();
+              }}
+            >
+              {weeklyClaimMut.isPending ? "Claiming…" : "Claim"}
+            </button>
+          ) : null}
+        </div>
+        <div className="mt-2.5 h-2 overflow-hidden rounded-full bg-[var(--surface3)]">
+          <div
+            className="bar-anim h-full rounded-full"
+            style={{
+              width: `${Math.min(100, (questState.weekly.progress / Math.max(questState.weekly.target, 1)) * 100)}%`,
+              background: questState.weekly.complete
+                ? "var(--accent)"
+                : "var(--violet)",
+            }}
+          />
+        </div>
+        <p className="mono mt-2.5 text-[11px] leading-snug font-semibold text-[var(--dim)]">
+          Mon {fmtDayKey(questState.weekly.week_start)} – Sun{" "}
+          {fmtDayKey(questState.weekly.week_end)} · resets Monday at
+          midnight, Detroit time. Only this week's record counts —
+          unclaimed, it simply expires. No penalty.
+        </p>
+      </div>
+
       <p className="mt-4 text-xs leading-relaxed text-[var(--faint)]">
         Progress counts straight from today's trades and duels. Rewards
         land in your wallet the moment you claim them — once per quest,
-        per day.
+        per day, and once for the weekly quest.
       </p>
     </BottomSheet>
   );
@@ -27272,6 +32854,18 @@ function fmtDayKeyLong(dayKey: string): string {
     weekday: "long",
     month: "long",
     day: "numeric",
+  });
+}
+
+// Exact Detroit day a freeze covered, year included so the
+// caption can never be read as a different week's same date.
+function fmtDayKeyFull(dayKey: string): string {
+  return new Date(`${dayKey}T12:00:00Z`).toLocaleDateString("en-US", {
+    timeZone: "UTC",
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+    year: "numeric",
   });
 }
 
@@ -27359,12 +32953,27 @@ function StreakCalendarSheet({
     null;
   const firstWeekday = monthDays[0]?.weekday_mon ?? 0;
 
+  // Freeze transparency caption: the exact Detroit day a freeze
+  // covered, plus this week's remaining free freeze. The same
+  // words ride the sheet's counted line, the tapped frozen cell,
+  // and the cell's accessible name.
+  const freezeCoveredText = (
+    dayKey: string,
+    kind: "auto_freeze" | "bought" | null,
+  ) =>
+    `${kind === "bought" ? "Bought-back freeze" : "Weekly freeze"} covered ${fmtDayKeyFull(dayKey)} (Detroit)`;
+  const freezesLeftText = `Freezes left this week: ${data?.freezes_left_this_week ?? 0}`;
+
   const dayAria = (day: StreakDay) =>
     `${fmtDayKeyLong(day.day_key)} — ${STREAK_STATUS_LABEL[day.status]}${
       day.is_today && day.status !== "today" ? ", today" : ""
     }${
       day.in_current_streak ? ", counted in your current streak" : ""
-    }. ${day.detail}`;
+    }. ${day.detail}${
+      day.status === "frozen"
+        ? `. ${freezeCoveredText(day.day_key, day.freeze_kind)}. ${freezesLeftText}.`
+        : ""
+    }`;
 
   return (
     <BottomSheet
@@ -27398,21 +33007,27 @@ function StreakCalendarSheet({
           {/* Current vs best, side by side */}
           <div className="purple-card mt-4 grid grid-cols-2 rounded-[var(--radius)] p-4">
             <div className="pr-3">
-              <p className="mono flex items-center gap-1.5 text-[11px] font-bold tracking-[0.14em] text-[var(--dim)] uppercase">
+              <p
+                className={`mono flex items-center gap-1.5 text-[11px] font-bold tracking-[0.14em] uppercase ${data.perfect_streak ? "text-[var(--gold)]" : "text-[var(--dim)]"}`}
+              >
                 <Icon
                   name="flame"
                   size={14}
                   className={
                     data.at_risk
                       ? "text-[var(--red)]"
-                      : data.current_streak > 0
+                      : data.perfect_streak
                         ? "text-[var(--gold)]"
-                        : "text-[var(--faint)]"
+                        : data.current_streak > 0
+                          ? "text-[var(--accent)]"
+                          : "text-[var(--faint)]"
                   }
                 />
-                Current streak
+                {data.perfect_streak ? "Perfect streak" : "Current streak"}
               </p>
-              <p className="font-display mt-1 text-4xl leading-none font-black">
+              <p
+                className={`font-display mt-1 text-4xl leading-none font-black ${data.perfect_streak ? "text-[var(--gold)]" : ""}`}
+              >
                 {data.current_streak}
                 <span className="mono ml-1.5 text-xs font-bold text-[var(--dim)]">
                   {data.current_streak === 1 ? "day" : "days"}
@@ -27455,6 +33070,15 @@ function StreakCalendarSheet({
             {data.counted_current} counted{" "}
             {data.counted_current === 1 ? "day" : "days"} in this run — the
             same number as your flame.
+            {data.freeze_covered.length > 0 ? (
+              <span className="text-[#7dd3fc]">
+                {" "}
+                {data.freeze_covered
+                  .map((f) => freezeCoveredText(f.day_key, f.kind))
+                  .join("; ")}
+                . {freezesLeftText}.
+              </span>
+            ) : null}
           </p>
 
           {data.at_risk ? (
@@ -27586,6 +33210,15 @@ function StreakCalendarSheet({
                   ? " · counted in this run"
                   : ""}
               </p>
+              {selected.status === "frozen" ? (
+                <p className="mono mt-1.5 text-[11px] leading-snug font-semibold text-[#7dd3fc]">
+                  {freezeCoveredText(
+                    selected.day_key,
+                    selected.freeze_kind,
+                  )}
+                  . {freezesLeftText}.
+                </p>
+              ) : null}
             </div>
           ) : null}
           <p className="mono mt-2 text-[11px] font-semibold text-[var(--faint)]">
@@ -27668,7 +33301,10 @@ function StreakCalendarSheet({
             Quests, Pattern Hunter, and the Daily Pick fill in a day's
             detail and heat, but they don't count toward the streak on
             their own. Solid lime is this run; softer lime is an earlier
-            played day.
+            played day. Perfect streak: 7 or more straight counted days
+            with no freeze used turns the flame gold — look only, no
+            coins or prize. A freeze day inside the run keeps the streak
+            counting, but the perfect look ends.
           </p>
           <button
             type="button"
@@ -28035,17 +33671,38 @@ function CosmeticsSheet({
   // The set whose bonus just landed in this sheet session — its card
   // carries the completion moment until the sheet closes.
   const [celebratedSet, setCelebratedSet] = useState<string | null>(null);
+  // Try-On Locker: tapping an unowned piece previews it on the
+  // player card at the top of THIS sheet only. Preview state is
+  // local to the sheet — it never persists, never renders on
+  // Home/League/Battle, and no duel/trade/scoring path reads it.
+  // Closing the sheet unmounts it, reverting to the equipped look.
+  // Collection-set progress below counts owned pieces only.
+  const [tryOn, setTryOn] = useState<Partial<Record<CosmeticKind, ShopItem>>>({});
+  const tryOnItems = (["ring", "frame", "nameplate"] as CosmeticKind[])
+    .map((k) => tryOn[k])
+    .filter((i): i is ShopItem => i != null);
   const ownedSet = new Set(owned);
   const levelGrantedSet = new Set(levelGranted);
   const claimedSetIds = new Set(claimedSets);
 
   const buyMut = useMutation({
     mutationFn: (itemId: string) => api.buyCosmetic({ itemId }),
-    onSuccess: (r) => {
+    onSuccess: (r, itemId) => {
       if (r.ok) {
         setError("");
+        // Bought from preview: the piece is owned + equipped now,
+        // so its preview slot clears and the card shows the real
+        // equipped look. Other previewed slots stay previewed.
+        setTryOn((prev) => {
+          const next = { ...prev };
+          for (const k of Object.keys(next) as CosmeticKind[]) {
+            if (next[k]?.id === itemId) delete next[k];
+          }
+          return next;
+        });
         onChanged(r.message);
       } else {
+        // Refused (e.g. coins short): preview stays exactly as-is.
         setError(r.message);
       }
     },
@@ -28224,8 +33881,9 @@ function CosmeticsSheet({
     const isOwned = ownedSet.has(item.id);
     const isEquipped = equippedOf(item);
     const afford = balance >= item.price;
-    return (
-      <div key={item.id} className="flex items-center gap-3 rounded-2xl bg-[var(--surface2)] p-3" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
+    const isPreviewing = tryOn[item.kind]?.id === item.id;
+    const rowBody = (
+      <>
         {preview(item)}
         <div className="min-w-0 flex-1">
           <p className="font-display text-[15px] leading-tight font-extrabold break-words">{item.name}</p>
@@ -28244,7 +33902,32 @@ function CosmeticsSheet({
               Need {item.price - balance} more coins
             </p>
           ) : null}
+          {!isOwned ? (
+            <p className="mono mt-1 text-[11px] font-semibold" style={{ color: isPreviewing ? "var(--gold)" : "var(--dim)" }}>
+              {isPreviewing ? "Previewing on your card above — not owned" : "Tap to preview on your card"}
+            </p>
+          ) : null}
         </div>
+      </>
+    );
+    return (
+      <div key={item.id} className="flex items-center gap-3 rounded-2xl bg-[var(--surface2)] p-3" style={{ boxShadow: isPreviewing ? "inset 0 0 0 1px var(--gold)" : "inset 0 0 0 1px var(--border)" }}>
+        {isOwned ? (
+          <div className="flex min-w-0 flex-1 items-center gap-3">{rowBody}</div>
+        ) : (
+          <button
+            type="button"
+            aria-pressed={isPreviewing}
+            aria-label={`Preview the ${item.name} on your player card — preview only, not owned, nothing charged`}
+            onClick={() => {
+              setError("");
+              setTryOn((prev) => ({ ...prev, [item.kind]: item }));
+            }}
+            className="flex min-w-0 flex-1 items-center gap-3 text-left"
+          >
+            {rowBody}
+          </button>
+        )}
         {isEquipped ? (
           <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--accent)] px-3 py-2 text-[11px] font-bold text-[var(--accent-ink)] uppercase">
             <Icon name="check" size={12} strokeWidth={2.6} /> Equipped
@@ -28259,6 +33942,10 @@ function CosmeticsSheet({
           >
             Equip
           </button>
+        ) : isPreviewing ? (
+          <span className="mono shrink-0 rounded-full px-3 py-2 text-[11px] font-bold uppercase" style={{ background: "rgba(255,201,60,0.16)", color: "var(--gold)", boxShadow: "inset 0 0 0 1px var(--gold)" }}>
+            Preview
+          </span>
         ) : (
           <button
             type="button"
@@ -28330,6 +34017,73 @@ function CosmeticsSheet({
       subtitle="Rings, card frames, and nameplates — bought with coins or earned free at Trader Levels, kept forever."
       onClose={onClose}
     >
+      {/* Try-On Locker card: your player card, live. Previewed
+          pieces render here and ONLY here. */}
+      <div
+        className={`${cardFrameClass(tryOn.frame?.equip ?? frame)} mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-4`}
+        aria-label={
+          tryOnItems.length
+            ? `Your player card previewing ${tryOnItems.map((i) => i.name).join(", ")} — preview, not owned`
+            : "Your player card in its equipped look"
+        }
+      >
+        <div className="flex items-center gap-3.5">
+          <AvatarFace avatarId={avatarId} ring={ringHex(tryOn.ring?.equip ?? ringId)} size={64} />
+          <div className="min-w-0 flex-1">
+            <p className="font-display text-xl leading-tight font-black break-words" style={nameplateStyle(tryOn.nameplate?.equip ?? nameplate)}>
+              {name}
+            </p>
+            <p className="mono mt-0.5 text-[11px] font-semibold text-[var(--dim)]">
+              {tryOnItems.length
+                ? `Trying on: ${tryOnItems.map((i) => i.name).join(" · ")}`
+                : "Your equipped look — tap any unowned piece below to try it on"}
+            </p>
+            {tryOnItems.length ? (
+              <span className="mono mt-1.5 inline-block rounded-full px-2.5 py-1 text-[10px] font-black uppercase" style={{ background: "rgba(255,201,60,0.16)", color: "var(--gold)", boxShadow: "inset 0 0 0 1px var(--gold)" }}>
+                Preview — not owned
+              </span>
+            ) : null}
+          </div>
+        </div>
+        {tryOnItems.length ? (
+          <div className="mt-3.5 space-y-2">
+            {tryOnItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  if (balance < item.price) {
+                    setError(
+                      `The ${item.name} costs ${item.price} coins but only ${balance} free coins are in your wallet. Nothing was charged — your preview stays on.`,
+                    );
+                    return;
+                  }
+                  buyMut.mutate(item.id);
+                }}
+                aria-label={`Buy the previewed ${item.name} for ${item.price} coins`}
+                className="mono flex w-full items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] py-3 text-sm font-black text-[var(--accent-ink)] uppercase disabled:opacity-40"
+              >
+                <Coin size={15} />
+                Buy {item.name} — {item.price} coins
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => setTryOn({})}
+              aria-label="Clear the preview and go back to your equipped look"
+              className="mono w-full rounded-full py-2.5 text-xs font-black text-[var(--dim)]"
+              style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+            >
+              Clear preview
+            </button>
+            <p className="mono text-[11px] leading-relaxed text-[var(--dim)]">
+              Preview lives only on this card, only while this sheet is open. Close without buying and your equipped look is back everywhere — nothing is charged for trying on.
+            </p>
+          </div>
+        ) : null}
+      </div>
+
       <div className="mt-4 flex items-center justify-between rounded-2xl bg-[var(--surface2)] px-4 py-3" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
         <span className="text-sm font-semibold text-[var(--dim)]">Your free coins</span>
         <span className="mono flex items-center gap-1.5 font-display text-lg font-black">
@@ -28337,6 +34091,12 @@ function CosmeticsSheet({
           {balance.toLocaleString()}
         </span>
       </div>
+
+      {error ? (
+        <p role="alert" className="mono mt-3 rounded-2xl border border-[var(--red)] px-3 py-2.5 text-[13px] text-[var(--red)]">
+          {error}
+        </p>
+      ) : null}
 
       <p className={`${labelCls} mt-5`}>Collection sets</p>
       <div className="space-y-2">{COSMETIC_SETS.map(setCard)}</div>
@@ -28355,12 +34115,6 @@ function CosmeticsSheet({
           </div>
         </div>
       ))}
-
-      {error ? (
-        <p role="alert" className="mono mt-4 rounded-2xl border border-[var(--red)] px-3 py-2.5 text-[13px] text-[var(--red)]">
-          {error}
-        </p>
-      ) : null}
 
       <p className="mono mt-5 text-[11px] leading-relaxed text-[var(--dim)]">
         Purely cosmetic — nothing in this shop changes a duel, a trade, or a stat. Every

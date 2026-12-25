@@ -26,6 +26,8 @@ import {
   COMEBACK_WIN_COINS,
   NEMESIS_XP_BONUS,
   DUEL_BUYING_POWER,
+  LAP_COUNT,
+  LAP_INTERVAL_SEC,
   MAX_DUELS_PER_HOUR,
   MAX_TRADES_PER_HOUR,
   ORDER_LOCK_SEC,
@@ -208,6 +210,33 @@ const indicatorSettingsSchema = z.object({
   // candles back the swing high/low anchors scan (168 = one week).
   fibOn: z.boolean(),
   fibLookback: z.number().int().min(24).max(720),
+  // Supertrend (Trade main-chart overlay): stOn toggles the
+  // trailing band, stPeriod is the Wilder ATR period on CLOSED
+  // hourly candles, stMultiplier scales that ATR off the candle
+  // midpoint (hl2 ± multiplier·ATR). The band flips only when an
+  // hourly candle CLOSES through it — the forming hour never
+  // repaints it.
+  stOn: z.boolean(),
+  stPeriod: z.number().int().min(2).max(100),
+  stMultiplier: z.number().min(0.5).max(10),
+  // ADX trend strength (Trade sub-chart pane): adxOn toggles its
+  // own pane under the oscillator pane, adxPeriod is the Wilder
+  // smoothing period on CLOSED hourly candles. ADX + the +DI/−DI
+  // lines move only when an hourly candle closes — the forming
+  // hour never repaints them.
+  adxOn: z.boolean(),
+  adxPeriod: z.number().int().min(2).max(100),
+  // Ichimoku Cloud (Trade main-chart overlay): cloudOn toggles
+  // the displaced Senkou span cloud, cloudTenkan / cloudKijun /
+  // cloudSenkou are its three midpoint periods on CLOSED hourly
+  // candles. The cloud is displaced cloudKijun candles forward,
+  // so the spans under the newest closed candle were computed
+  // cloudKijun candles ago — closed history, never repainted by
+  // the forming hour.
+  cloudOn: z.boolean(),
+  cloudTenkan: z.number().int().min(2).max(100),
+  cloudKijun: z.number().int().min(2).max(200),
+  cloudSenkou: z.number().int().min(2).max(300),
 });
 
 type IndicatorSettings = z.infer<typeof indicatorSettingsSchema>;
@@ -242,6 +271,24 @@ const DEFAULT_INDICATOR_SETTINGS: IndicatorSettings = {
   // its chart unchanged until the player taps the Fib chip.
   fibOn: false,
   fibLookback: 168,
+  // Supertrend ships OFF at the classic ATR(10) × 3.0 setup, so a
+  // profile stored before it existed loads with its chart
+  // unchanged until the player taps the ST chip.
+  stOn: false,
+  stPeriod: 10,
+  stMultiplier: 3,
+  // ADX ships OFF at the classic Wilder period 14, so a profile
+  // stored before it existed loads with its chart unchanged until
+  // the player taps the ADX chip.
+  adxOn: false,
+  adxPeriod: 14,
+  // Ichimoku Cloud ships OFF at the classic 9 / 26 / 52 setup,
+  // so a profile stored before it existed loads with its chart
+  // unchanged until the player taps the Cloud chip.
+  cloudOn: false,
+  cloudTenkan: 9,
+  cloudKijun: 26,
+  cloudSenkou: 52,
 };
 
 // Stored JSON → typed settings. Anything missing or out of range
@@ -261,7 +308,8 @@ function parseIndicatorSettings(raw: string): IndicatorSettings {
 // Saved Chart Templates + Candle Themes (Trade -> Templates sheet).
 // A template is a named snapshot of the FULL indicator-settings
 // object above — overlays on/off, oscillator pane choice, and every
-// exact number (periods, VWAP anchor + bands, Fib lookback, ATR
+// exact number (periods, VWAP anchor + bands, Fib lookback,
+// Supertrend ATR period/multiplier, ATR
 // planner settings) — stored in chart_templates, max 5 rows.
 // Saving under an existing name (case-insensitive) overwrites that
 // template; the sheet states that rule before the tap. The candle
@@ -401,6 +449,31 @@ async function clearBracket(ctx: Ctx): Promise<boolean> {
 const BRACKET_CLEARED_NOTE =
   " Your bracket was cancelled — this trade changed the position it guarded, so its legs are cleared.";
 
+// A trailing stop guards the exact position it was set against the
+// same way, and never coexists with a bracket (the two create
+// actions refuse each other — never two exit systems racing). Any
+// position-changing trade outside the stop dissolves it in the
+// same server step; a dissolved or cancelled stop can never fire.
+async function clearTrailingStop(ctx: Ctx): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.trailingStops);
+  if (rows.length === 0) return false;
+  await db.delete(schema.trailingStops);
+  return true;
+}
+
+const TRAILING_CLEARED_NOTE =
+  " Your trailing stop was cancelled — this trade changed the position it guarded, so the stop is cleared and will never fire.";
+
+// Dissolve whichever exit guard (bracket or trailing stop) rides
+// the position a trade is about to change; returns the plain-words
+// note(s) to append to that trade's message ("" when neither).
+async function clearPositionGuards(ctx: Ctx): Promise<string> {
+  const bracketCleared = await clearBracket(ctx);
+  const trailingCleared = await clearTrailingStop(ctx);
+  return `${bracketCleared ? BRACKET_CLEARED_NOTE : ""}${trailingCleared ? TRAILING_CLEARED_NOTE : ""}`;
+}
+
 // Live BTC/USD spot from the free Coinbase public API (no key). Returns
 // null on any failure so callers leave state untouched and say so.
 async function fetchBtcSpotPrice(): Promise<number | null> {
@@ -419,6 +492,182 @@ async function fetchBtcSpotPrice(): Promise<number | null> {
     return null;
   }
 }
+
+// Real BTC/USD candles from Coinbase's free public APIs (no key).
+// Two Coinbase hosts serve the same BTC-USD market: Advanced Trade
+// market data (api.coinbase.com) is primary and the Exchange API
+// (api.exchange.coinbase.com) is the fallback — on 2026-12-19 the
+// Exchange host answered 503 "under maintenance" while spot and
+// Advanced Trade stayed up, which left the chart empty under a live
+// price. Either host's candles are the real market; nothing is
+// invented when both fail (null, and callers say so honestly).
+// One page per call: callers page in ≤300-candle windows (Advanced
+// Trade refuses ≥350 candles per request). Returns candles in the
+// host's order (newest first); callers sort/dedupe as they need.
+type BtcCandleRow = {
+  t: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+};
+
+const CANDLE_GRANULARITY_NAME: Record<number, string> = {
+  3600: "ONE_HOUR",
+  21600: "SIX_HOUR",
+  86400: "ONE_DAY",
+};
+
+function usableCandle(c: BtcCandleRow): boolean {
+  return (
+    Number.isFinite(c.t) &&
+    c.t > 0 &&
+    [c.open, c.high, c.low, c.close].every(
+      (n) => Number.isFinite(n) && n > 0,
+    ) &&
+    Number.isFinite(c.volume) &&
+    c.volume >= 0
+  );
+}
+
+type CandlePageResult = {
+  candles: BtcCandleRow[] | null;
+  // Typed failure reason for honest UI copy (which host, what kind:
+  // HTTP status / network / empty / unusable shape). Null on success.
+  error: string | null;
+  // Network / 429 / 5xx failures are worth one quick retry; a 4xx
+  // rejection or an empty-but-valid answer is not.
+  transient: boolean;
+};
+
+async function fetchBtcCandlesPageOnce(
+  granularity: number,
+  startSec: number,
+  endSec: number,
+): Promise<CandlePageResult> {
+  const headers = {
+    accept: "application/json",
+    "user-agent": "paper-trading-league",
+  };
+  const failures: string[] = [];
+  let transient = false;
+  const noteHttp = (host: string, status: number) => {
+    failures.push(`${host} returned ${status}`);
+    if (status === 429 || status >= 500) transient = true;
+  };
+  const noteNetwork = (host: string, e: unknown) => {
+    const name = e instanceof Error ? e.name : "network error";
+    failures.push(`${host} unreachable (${name})`);
+    transient = true;
+  };
+  // Advanced Trade public market candles. start/end are epoch
+  // seconds and both bounds are inclusive (the candle starting at
+  // `end` is included) — the same window shape callers already
+  // filter against. Clamp the span under its 350-candle cap.
+  const name = CANDLE_GRANULARITY_NAME[granularity];
+  if (name) {
+    const start = Math.max(startSec, endSec - 349 * granularity);
+    try {
+      const res = await fetch(
+        `https://api.coinbase.com/api/v3/brokerage/market/products/BTC-USD/candles?start=${Math.floor(start)}&end=${Math.floor(endSec)}&granularity=${name}`,
+        { headers, signal: AbortSignal.timeout(8000) },
+      );
+      if (!res.ok) {
+        noteHttp("Coinbase Advanced Trade", res.status);
+      } else {
+        const json = (await res.json()) as { candles?: unknown };
+        if (Array.isArray(json.candles)) {
+          const candles = json.candles
+            .map((r) => {
+              const row = (r ?? {}) as Record<string, unknown>;
+              return {
+                t: Number(row.start),
+                low: Number(row.low),
+                high: Number(row.high),
+                open: Number(row.open),
+                close: Number(row.close),
+                volume: Number(row.volume),
+              };
+            })
+            .filter(usableCandle);
+          if (candles.length > 0)
+            return { candles, error: null, transient: false };
+          failures.push("Coinbase Advanced Trade sent no usable candles");
+        } else {
+          failures.push("Coinbase Advanced Trade sent an unexpected shape");
+        }
+      }
+    } catch (e) {
+      noteNetwork("Coinbase Advanced Trade", e);
+    }
+  }
+  // Exchange public candles: [time, low, high, open, close, volume]
+  // arrays, newest first, start/end as ISO instants.
+  try {
+    const url = `https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=${granularity}&start=${encodeURIComponent(new Date(startSec * 1000).toISOString())}&end=${encodeURIComponent(new Date(endSec * 1000).toISOString())}`;
+    const res = await fetch(url, {
+      headers,
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      noteHttp("Coinbase Exchange", res.status);
+    } else {
+      const raw = (await res.json()) as unknown;
+      if (!Array.isArray(raw)) {
+        failures.push("Coinbase Exchange sent an unexpected shape");
+      } else {
+        const candles = raw
+          .filter(
+            (r): r is number[] =>
+              Array.isArray(r) &&
+              r.length >= 6 &&
+              r.every((n) => typeof n === "number" && Number.isFinite(n)),
+          )
+          .map((r) => ({
+            t: r[0]!,
+            low: r[1]!,
+            high: r[2]!,
+            open: r[3]!,
+            close: r[4]!,
+            volume: r[5]!,
+          }))
+          .filter(usableCandle);
+        if (candles.length > 0)
+          return { candles, error: null, transient: false };
+        failures.push("Coinbase Exchange sent no usable candles");
+      }
+    }
+  } catch (e) {
+    noteNetwork("Coinbase Exchange", e);
+  }
+  return { candles: null, error: failures.join("; "), transient };
+}
+
+async function fetchBtcCandlesPage(
+  granularity: number,
+  startSec: number,
+  endSec: number,
+): Promise<CandlePageResult> {
+  const first = await fetchBtcCandlesPageOnce(granularity, startSec, endSec);
+  if (first.candles || !first.transient) return first;
+  // One quick retry for a transient failure (network/429/5xx) —
+  // never for a 4xx rejection. The client also re-asks every 15s
+  // while the chart is in its fallback state.
+  await new Promise((r) => setTimeout(r, 800));
+  return fetchBtcCandlesPageOnce(granularity, startSec, endSec);
+}
+
+// Last good getBtcCandles result per range+limit, held in memory so
+// a Coinbase outage after a successful load serves the real candles
+// already fetched — labeled stale with their fetch time — instead
+// of an empty chart. Never populated with anything but a real
+// Coinbase response; a cold start during an outage still fails
+// honestly with the typed reason.
+const lastGoodCandles = new Map<
+  string,
+  { candles: BtcCandleRow[]; fetchedAt: string }
+>();
 
 // BTC/USD-only edition: BTC is the sole tradable market at launch
 // (more pairs arrive in a later edition). Any spelling of the pair
@@ -458,6 +707,8 @@ const stateResponse = z.object({
       onboarded: z.boolean(),
       // Coached first duel: pending (offered) | skipped | done.
       coach_duel_state: z.string(),
+      // Avatar Reactions: true = bot reaction bubbles muted.
+      bot_reactions_muted: z.boolean(),
     })
     .nullable(),
   wallet: z.object({ balance: z.number(), mmr: z.number() }),
@@ -1080,6 +1331,465 @@ function duelSnapshot(
     yourExposurePct: exposure("you"),
     oppExposurePct: exposure("opponent"),
     price: best.price,
+  };
+}
+
+// ---------- duel game review (Battle, finished duels) ----------
+// Read-only lap-by-lap review of a finished duel, derived entirely
+// from the stored record: the sampled tick equities at each 30s lap
+// mark (the same nearest-tick-within-6s rule computeLaps awards lap
+// dots by), the duel trades for each side's exposure at the mark,
+// and the stamped final points at the bell. Points are carried in
+// integer tenths end to end, so the six lap deltas sum EXACTLY to
+// the final points gap at the precision the game displays. Lap 6
+// is the bell itself: the stamped final points (or, on score-era
+// duels settled before points were stamped, the stored portfolios
+// valued at the stored settlement price — the same math). A duel
+// with no sprint record, or a lap mark no tick landed near, has no
+// lap data and says so plainly — snapshots are never reconstructed.
+// Nothing here writes: no tickDuel advance, no escrow, no coins.
+const duelReviewLapSchema = z.object({
+  lap: z.number(),
+  mark_sec: z.number(),
+  your_points: z.number(),
+  opp_points: z.number(),
+  gap: z.number(),
+  delta: z.number(),
+  btc_price: z.number(),
+  btc_move_pct: z.number(),
+  your_exposure_pct: z.number(),
+  opp_exposure_pct: z.number(),
+});
+const duelReviewSideSchema = z.object({
+  equity: z.number(), points: z.number(), return_pct: z.number(),
+  exposure_pct: z.number(), taps: z.number(), tapped: z.boolean(), base_total: z.number(),
+  parts: z.array(z.object({ key: z.string(), label: z.string(), raw: z.number(), weight: z.number(), contribution: z.number() })),
+});
+const duelReviewOppSideSchema = z.object({
+  equity: z.number(), points: z.number(), return_pct: z.number(),
+  exposure_pct: z.number().nullable(), taps: z.number(), tapped: z.boolean(), base_total: z.number(),
+  parts: z.array(z.object({ key: z.string(), label: z.string(), raw: z.number(), weight: z.number(), contribution: z.number() })),
+});
+const duelReviewTradeSchema = z.object({
+  id: z.number(), kind: z.string(), coins: z.number(), qty: z.number(),
+  price: z.number(), created_at: z.string(),
+});
+// The sprint payload the shipped turning-point replay chart reads,
+// mirrored from getDuelSprint's finished-duel shape so the review
+// sheet reuses that exact chart — but loaded read-only here.
+const duelReviewSprintSchema = z.object({
+  price: z.number().nullable(),
+  server_now: z.string(),
+  phase: z.string(),
+  status: z.string(),
+  sealed_ends_at: z.string().nullable(),
+  sprint_started_at: z.string().nullable(),
+  sprint_ends_at: z.string().nullable(),
+  your_pick_pct: z.number().nullable(),
+  opp_pick_pct: z.number().nullable(),
+  opening_price: z.number().nullable(),
+  buying_power: z.number(),
+  orders_locked: z.boolean(),
+  laps: z.object({
+    winners: z.array(z.string().nullable()),
+    your_laps: z.number(),
+    opp_laps: z.number(),
+  }),
+  snapshot: z.object({
+    your_exposure_pct: z.number(),
+    opp_exposure_pct: z.number(),
+    price: z.number(),
+  }).nullable(),
+  settlement_price: z.number().nullable(),
+  settlement_tick_count: z.number().nullable(),
+  you: duelReviewSideSchema.nullable(),
+  opp: duelReviewOppSideSchema.nullable(),
+  ticks: z.array(z.object({ t: z.string(), price: z.number(), your_equity: z.number(), opp_equity: z.number() })),
+  your_trades: z.array(duelReviewTradeSchema),
+  opp_trades: z.array(duelReviewTradeSchema),
+  opp_moves: z.array(z.object({
+    id: z.number(),
+    kind: z.string().nullable(),
+    coins: z.number().nullable(),
+    price: z.number(),
+    created_at: z.string(),
+    reveal_at: z.string(),
+  })),
+});
+const duelReviewResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  has_lap_data: z.boolean(),
+  duel_id: z.number(),
+  opponent: z.string(),
+  status: z.string(),
+  winner: z.string().nullable(),
+  kind: z.string(),
+  game_number: z.number(),
+  your_points: z.number().nullable(),
+  opp_points: z.number().nullable(),
+  final_gap: z.number().nullable(),
+  best_lap: z.object({ lap: z.number(), delta: z.number() }).nullable(),
+  costliest_lap: z.object({ lap: z.number(), delta: z.number() }).nullable(),
+  laps: z.array(duelReviewLapSchema),
+  sprint: duelReviewSprintSchema.nullable(),
+});
+type DuelReviewResponse = z.infer<typeof duelReviewResponse>;
+
+async function loadDuelReview(ctx: Ctx, duelId: number): Promise<DuelReviewResponse> {
+  const empty: DuelReviewResponse = {
+    ok: true,
+    message: "",
+    has_lap_data: false,
+    duel_id: duelId,
+    opponent: "",
+    status: "void",
+    winner: null,
+    kind: "standard",
+    game_number: 1,
+    your_points: null,
+    opp_points: null,
+    final_gap: null,
+    best_lap: null,
+    costliest_lap: null,
+    laps: [],
+    sprint: null,
+  };
+  const d = await loadDuel(ctx, duelId);
+  if (!d) return { ...empty, ok: false, message: "Duel not found." };
+  const base: DuelReviewResponse = {
+    ...empty,
+    opponent: d.opponent,
+    status: d.status,
+    winner: d.winner ?? null,
+    kind: d.kind,
+    game_number: d.gameNumber,
+  };
+  if (d.status !== "completed" && d.status !== "void") {
+    return { ...base, ok: false, message: "This duel isn't finished yet — the review opens after the bell." };
+  }
+  // No sprint record (legacy duel, cancelled room): no lap data.
+  if (!d.sprintStartedAt || d.openingPrice == null) return base;
+  const { trades, ticks } = await loadDuelTradesTicks(ctx, d.id);
+  const lastTick = ticks[ticks.length - 1];
+  const finalPrice = d.settlementPrice ?? lastTick?.price ?? null;
+  if (finalPrice == null || ticks.length < 2) return base;
+  const power = d.buyingPower || DUEL_BUYING_POWER;
+  const startMs = d.sprintStartedAt.getTime();
+  // Integer tenths of a point everywhere, so deltas telescope
+  // exactly onto the final gap.
+  const tenths = (pts: number) => Math.round(pts * 10);
+  const pointsTenthsFromEquity = (equity: number) =>
+    tenths(((equity - power) / power) * 10000);
+  const stamped = d.yourPoints != null && d.oppPoints != null;
+  if (!stamped && d.settlementPrice == null) return base;
+  const finalYourT = stamped
+    ? tenths(d.yourPoints as number)
+    : pointsTenthsFromEquity(d.yourCash + d.yourBtc * finalPrice);
+  const finalOppT = stamped
+    ? tenths(d.oppPoints as number)
+    : pointsTenthsFromEquity(d.oppCash + d.oppBtc * finalPrice);
+  const qtyAt = (side: "you" | "opponent", markMs: number) =>
+    trades
+      .filter((t) => t.side === side && t.createdAt.getTime() <= markMs)
+      .reduce((s, t) => s + (t.kind === "sell" ? -t.qty : t.qty), 0);
+  const exposureAt = (side: "you" | "opponent", markMs: number, price: number) =>
+    clampN(((Math.max(0, qtyAt(side, markMs)) * price) / power) * 100, 0, 100);
+
+  const laps: z.infer<typeof duelReviewLapSchema>[] = [];
+  let prevGapT = 0;
+  let prevPrice = d.openingPrice;
+  for (let lap = 1; lap < LAP_COUNT; lap++) {
+    const markMs = startMs + lap * LAP_INTERVAL_SEC * 1000;
+    // Same rule as the lap dots: nearest sampled tick within 6s of
+    // the mark, or the snapshot does not exist.
+    let best: DuelTickRow | null = null;
+    for (const t of ticks) {
+      const dt = Math.abs(t.createdAt.getTime() - markMs);
+      if (dt > 6000) continue;
+      if (!best || dt < Math.abs(best.createdAt.getTime() - markMs)) best = t;
+    }
+    if (!best) return base;
+    const yourT = pointsTenthsFromEquity(best.yourEquity);
+    const oppT = pointsTenthsFromEquity(best.oppEquity);
+    const gapT = yourT - oppT;
+    laps.push({
+      lap,
+      mark_sec: lap * LAP_INTERVAL_SEC,
+      your_points: yourT / 10,
+      opp_points: oppT / 10,
+      gap: gapT / 10,
+      delta: (gapT - prevGapT) / 10,
+      btc_price: best.price,
+      btc_move_pct: (best.price / prevPrice - 1) * 100,
+      your_exposure_pct: exposureAt("you", markMs, best.price),
+      opp_exposure_pct: exposureAt("opponent", markMs, best.price),
+    });
+    prevGapT = gapT;
+    prevPrice = best.price;
+  }
+  // Lap 6 is the bell: stamped final points at the settlement
+  // price (the final-10s average), closing exposures from the
+  // stored portfolios.
+  const finalGapT = finalYourT - finalOppT;
+  laps.push({
+    lap: LAP_COUNT,
+    mark_sec: LAP_COUNT * LAP_INTERVAL_SEC,
+    your_points: finalYourT / 10,
+    opp_points: finalOppT / 10,
+    gap: finalGapT / 10,
+    delta: (finalGapT - prevGapT) / 10,
+    btc_price: finalPrice,
+    btc_move_pct: (finalPrice / prevPrice - 1) * 100,
+    your_exposure_pct: clampN(((d.yourBtc * finalPrice) / power) * 100, 0, 100),
+    opp_exposure_pct: clampN(((d.oppBtc * finalPrice) / power) * 100, 0, 100),
+  });
+  let bestLap = laps[0] as z.infer<typeof duelReviewLapSchema>;
+  let costliestLap = laps[0] as z.infer<typeof duelReviewLapSchema>;
+  for (const l of laps) {
+    if (l.delta > bestLap.delta) bestLap = l;
+    if (l.delta < costliestLap.delta) costliestLap = l;
+  }
+  const scores = sprintScores(d, trades, ticks, finalPrice);
+  const lapDots = computeLaps(tickPoints(ticks), startMs, startMs + SPRINT_SECONDS * 1000);
+  const snap = duelSnapshot(d, trades, ticks, Date.now());
+  const mapTrade = (t: DuelTradeRow) => ({
+    id: t.id, kind: t.kind, coins: t.coins, qty: t.qty, price: t.price,
+    created_at: t.createdAt.toISOString(),
+  });
+  return {
+    ...base,
+    message: "Lap record loaded from the stored duel record.",
+    has_lap_data: true,
+    your_points: finalYourT / 10,
+    opp_points: finalOppT / 10,
+    final_gap: finalGapT / 10,
+    best_lap: { lap: bestLap.lap, delta: bestLap.delta },
+    costliest_lap: { lap: costliestLap.lap, delta: costliestLap.delta },
+    laps,
+    sprint: {
+      price: finalPrice,
+      server_now: new Date().toISOString(),
+      phase: d.phase,
+      status: d.status,
+      sealed_ends_at: d.sealedEndsAt ? d.sealedEndsAt.toISOString() : null,
+      sprint_started_at: d.sprintStartedAt.toISOString(),
+      sprint_ends_at: d.sprintEndsAt ? d.sprintEndsAt.toISOString() : null,
+      your_pick_pct: d.yourPickPct ?? null,
+      opp_pick_pct: d.pickRevealedAt ? (d.oppPickPct ?? null) : null,
+      opening_price: d.openingPrice,
+      buying_power: power,
+      orders_locked: false,
+      laps: {
+        winners: lapDots.winners,
+        your_laps: lapDots.yourLaps,
+        opp_laps: lapDots.oppLaps,
+      },
+      snapshot: snap
+        ? {
+            your_exposure_pct: snap.yourExposurePct,
+            opp_exposure_pct: snap.oppExposurePct,
+            price: snap.price,
+          }
+        : null,
+      settlement_price: d.settlementPrice ?? null,
+      settlement_tick_count: d.settlementTickCount ?? null,
+      you: {
+        equity: scores.you.equity, points: scores.you.points,
+        return_pct: scores.you.returnPct, exposure_pct: scores.you.exposurePct,
+        taps: scores.you.taps, tapped: scores.you.tapped, base_total: scores.you.baseTotal,
+        parts: scores.you.parts,
+      },
+      opp: {
+        equity: scores.opp.equity, points: scores.opp.points,
+        return_pct: scores.opp.returnPct, exposure_pct: scores.opp.exposurePct,
+        taps: scores.opp.taps, tapped: scores.opp.tapped, base_total: scores.opp.baseTotal,
+        parts: scores.opp.parts,
+      },
+      ticks: ticks.map((t) => ({
+        t: t.createdAt.toISOString(), price: t.price,
+        your_equity: t.yourEquity, opp_equity: t.oppEquity,
+      })),
+      your_trades: trades.filter((t) => t.side === "you").map(mapTrade),
+      opp_trades: trades.filter((t) => t.side === "opponent").map(mapTrade),
+      opp_moves: trades
+        .filter((t) => t.side === "opponent" && t.kind !== "sealed_open")
+        .map((t) => ({
+          id: t.id,
+          kind: t.kind,
+          coins: t.coins,
+          price: t.price,
+          created_at: t.createdAt.toISOString(),
+          reveal_at: new Date(t.createdAt.getTime() + RIVAL_REVEAL_DELAY_SEC * 1000).toISOString(),
+        })),
+    },
+  };
+}
+
+// ---------- series review (Battle, finished best-of-3) ----------
+// Read-only aggregate over a DECIDED run-it-back series (title
+// series included), built entirely from the stored per-game lap
+// records loadDuelReview already derives: series score, each
+// completed game's score and winner, the combined lap deltas of
+// the games WITH lap data (integer tenths, so they reconcile
+// exactly to the summed points gap of those games), the series
+// turning point (the single largest lap swing by magnitude, named
+// by game + lap), and the best/costliest lap across the series in
+// neutral words. A completed game with no stored lap record is
+// listed with its score, named as having no lap data, and excluded
+// from every lap figure — the exclusion is returned, never silent.
+// A series with no lap data at all returns scores only. Gauntlet
+// rounds are bracket duels, never a series. Nothing here writes:
+// no tickDuel advance, no escrow, no coins.
+const seriesReviewLapRefSchema = z.object({
+  duel_id: z.number(),
+  game_number: z.number(),
+  lap: z.number(),
+  delta: z.number(),
+});
+const seriesReviewResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  opponent: z.string(),
+  kind: z.string(),
+  your_wins: z.number(),
+  opp_wins: z.number(),
+  series_winner: z.string().nullable(),
+  games: z.array(
+    z.object({
+      duel_id: z.number(),
+      game_number: z.number(),
+      winner: z.string().nullable(),
+      your_points: z.number().nullable(),
+      opp_points: z.number().nullable(),
+      your_score: z.number().nullable(),
+      opp_score: z.number().nullable(),
+      completed_at: z.string().nullable(),
+      has_lap_data: z.boolean(),
+      lap_deltas: z.array(z.number()),
+      final_gap: z.number().nullable(),
+    }),
+  ),
+  lap_game_numbers: z.array(z.number()),
+  missing_lap_game_numbers: z.array(z.number()),
+  combined_lap_delta: z.number().nullable(),
+  summed_gap: z.number().nullable(),
+  summed_your_points: z.number().nullable(),
+  summed_opp_points: z.number().nullable(),
+  turning_point: seriesReviewLapRefSchema.nullable(),
+  best_lap: seriesReviewLapRefSchema.nullable(),
+  costliest_lap: seriesReviewLapRefSchema.nullable(),
+});
+type SeriesReviewResponse = z.infer<typeof seriesReviewResponse>;
+
+async function loadSeriesReview(ctx: Ctx, duelId: number): Promise<SeriesReviewResponse> {
+  const empty: SeriesReviewResponse = {
+    ok: true,
+    message: "",
+    opponent: "",
+    kind: "standard",
+    your_wins: 0,
+    opp_wins: 0,
+    series_winner: null,
+    games: [],
+    lap_game_numbers: [],
+    missing_lap_game_numbers: [],
+    combined_lap_delta: null,
+    summed_gap: null,
+    summed_your_points: null,
+    summed_opp_points: null,
+    turning_point: null,
+    best_lap: null,
+    costliest_lap: null,
+  };
+  const d = await loadDuel(ctx, duelId);
+  if (!d) return { ...empty, ok: false, message: "Duel not found." };
+  const base: SeriesReviewResponse = { ...empty, opponent: d.opponent, kind: d.kind };
+  if (d.kind === "gauntlet") {
+    return { ...base, ok: false, message: "Gauntlet rounds are single bracket duels — the bracket is the series, so there is no series review." };
+  }
+  if (!d.seriesId) {
+    return { ...base, ok: false, message: "This duel isn't part of a best-of-3 series, so there is no series review." };
+  }
+  const db = ctx.db<typeof schema>();
+  const seriesGames = await db
+    .select()
+    .from(schema.duels)
+    .where(eq(schema.duels.seriesId, d.seriesId));
+  const state = seriesState(seriesGames);
+  const completed = seriesGames
+    .filter((g) => g.status === "completed")
+    .sort((a, b) => a.gameNumber - b.gameNumber || a.id - b.id);
+  const scored: SeriesReviewResponse = {
+    ...base,
+    your_wins: state.yourWins,
+    opp_wins: state.oppWins,
+    series_winner: state.seriesWinner,
+  };
+  if (!state.decided) {
+    return { ...scored, ok: false, message: "This series isn't finished yet — the Series Review opens when a side takes 2 games." };
+  }
+  const games: SeriesReviewResponse["games"] = [];
+  const lapGameNumbers: number[] = [];
+  const missingLapGameNumbers: number[] = [];
+  // Integer tenths end to end, so the combined lap deltas sum
+  // EXACTLY to the summed points gap of the lap-data games.
+  let combinedDeltaT = 0;
+  let summedGapT = 0;
+  let summedYourT = 0;
+  let summedOppT = 0;
+  let turningPoint: SeriesReviewResponse["turning_point"] = null;
+  let bestLap: SeriesReviewResponse["best_lap"] = null;
+  let costliestLap: SeriesReviewResponse["costliest_lap"] = null;
+  for (const g of completed) {
+    const review = await loadDuelReview(ctx, g.id);
+    const hasLapData = review.has_lap_data;
+    games.push({
+      duel_id: g.id,
+      game_number: g.gameNumber,
+      winner: g.winner ?? null,
+      your_points: review.your_points ?? g.yourPoints ?? null,
+      opp_points: review.opp_points ?? g.oppPoints ?? null,
+      your_score: g.yourScore ?? null,
+      opp_score: g.oppScore ?? null,
+      completed_at: g.completedAt ? g.completedAt.toISOString() : null,
+      has_lap_data: hasLapData,
+      lap_deltas: hasLapData ? review.laps.map((l) => l.delta) : [],
+      final_gap: hasLapData ? review.final_gap : null,
+    });
+    if (!hasLapData) {
+      missingLapGameNumbers.push(g.gameNumber);
+      continue;
+    }
+    lapGameNumbers.push(g.gameNumber);
+    summedGapT += Math.round((review.final_gap ?? 0) * 10);
+    summedYourT += Math.round((review.your_points ?? 0) * 10);
+    summedOppT += Math.round((review.opp_points ?? 0) * 10);
+    for (const l of review.laps) {
+      combinedDeltaT += Math.round(l.delta * 10);
+      const ref = { duel_id: g.id, game_number: g.gameNumber, lap: l.lap, delta: l.delta };
+      // Ties keep the earliest game + lap.
+      if (!turningPoint || Math.abs(l.delta) > Math.abs(turningPoint.delta)) turningPoint = ref;
+      if (!bestLap || l.delta > bestLap.delta) bestLap = ref;
+      if (!costliestLap || l.delta < costliestLap.delta) costliestLap = ref;
+    }
+  }
+  const hasLapData = lapGameNumbers.length > 0;
+  return {
+    ...scored,
+    message: hasLapData
+      ? "Series record loaded from the stored duel record."
+      : "No lap data for this series — scores only.",
+    games,
+    lap_game_numbers: lapGameNumbers,
+    missing_lap_game_numbers: missingLapGameNumbers,
+    combined_lap_delta: hasLapData ? combinedDeltaT / 10 : null,
+    summed_gap: hasLapData ? summedGapT / 10 : null,
+    summed_your_points: hasLapData ? summedYourT / 10 : null,
+    summed_opp_points: hasLapData ? summedOppT / 10 : null,
+    turning_point: turningPoint,
+    best_lap: bestLap,
+    costliest_lap: costliestLap,
   };
 }
 
@@ -2022,6 +2732,7 @@ async function loadState(ctx: Ctx): Promise<StateResponse> {
           indicator_settings: parseIndicatorSettings(prof.indicatorSettings),
           onboarded: prof.onboardedAt != null,
           coach_duel_state: prof.coachDuelState ?? "pending",
+          bot_reactions_muted: prof.botReactionsMuted === 1,
         }
       : null,
     wallet: { balance: w.balance, mmr: w.mmr },
@@ -2668,6 +3379,34 @@ type DailySetupResponse = z.infer<typeof dailySetupResponse>;
 
 const JOURNAL_UNLOCK_CLOSED = 3;
 
+// Journal tags (the player's own annotation on a closed trade):
+// fixed lists only — the save action's request schema refuses any
+// setup/mood outside these, and the note is capped at 140 chars
+// (rejected beyond it, never silently truncated). A tag row is
+// keyed by the closed slice's sell_id, so it survives reload and
+// always re-attaches to the same FIFO close. Tagging writes only
+// journal_trade_tags: no wallet, ledger, trade, or P&L row moves.
+const JOURNAL_SETUP_TAGS = [
+  "Trend Follow",
+  "Breakout",
+  "Dip Buy",
+  "Range",
+  "News Move",
+  "Gut Call",
+] as const;
+const JOURNAL_MOODS = [
+  "Calm",
+  "Confident",
+  "FOMO",
+  "Tilted",
+  "Bored",
+] as const;
+const JOURNAL_NOTE_MAX = 140;
+// A setup (or plan split side) unlocks its aggregates at this many
+// tagged closes; below it the counts stay exact but win rate and
+// net coins stay null, so no fake 0% renders off one or two tags.
+const JOURNAL_TAG_UNLOCK = 3;
+
 const journalSliceSchema = z.object({
   sell_id: z.number(),
   pnl_coins: z.number(),
@@ -2680,6 +3419,22 @@ const journalSliceSchema = z.object({
   exit_at: z.string(),
   day_key: z.string(),
   partial: z.boolean(),
+  // The player's tag on this close, null/empty while untagged.
+  setup_tag: z.enum(JOURNAL_SETUP_TAGS).nullable(),
+  plan_followed: z.boolean().nullable(),
+  mood: z.enum(JOURNAL_MOODS).nullable(),
+  note: z.string(),
+});
+
+// One By-setup row (or one side of the plan split): count is always
+// the exact tagged-close count; win_rate_pct / net_coins are null
+// while locked (< JOURNAL_TAG_UNLOCK tagged closes in the group).
+const journalTagGroupSchema = z.object({
+  tagged_count: z.number(),
+  wins: z.number(),
+  unlocked: z.boolean(),
+  win_rate_pct: z.number().nullable(),
+  net_coins: z.number().nullable(),
 });
 
 const tradeJournalResponse = z.object({
@@ -2716,6 +3471,18 @@ const tradeJournalResponse = z.object({
   // Newest first, capped at the latest 100 closes; closed_count
   // above is always the full-record count the aggregates use.
   slices: z.array(journalSliceSchema),
+  // By setup: one row per fixed setup tag, in list order, over the
+  // full record's tagged closes (not just the capped slice list).
+  tag_unlock_at: z.number(),
+  note_max: z.number(),
+  by_setup: z.array(
+    journalTagGroupSchema.extend({ setup_tag: z.enum(JOURNAL_SETUP_TAGS) }),
+  ),
+  // Plan followed vs not, same locked-until-3 rule per side.
+  plan_split: z.object({
+    followed: journalTagGroupSchema,
+    not_followed: journalTagGroupSchema,
+  }),
 });
 
 type TradeJournalResponse = z.infer<typeof tradeJournalResponse>;
@@ -2725,7 +3492,10 @@ function computeTradeJournal(
   tradeRows: Array<typeof schema.trades.$inferSelect>,
   txnRows: Array<typeof schema.walletTxns.$inferSelect>,
   hasOpenBtc: boolean,
+  tagRows: Array<typeof schema.journalTradeTags.$inferSelect> = [],
+  allSlices = false,
 ): TradeJournalResponse {
+  const tagBySellId = new Map(tagRows.map((t) => [t.sellId, t]));
   const btc = tradeRows
     .filter((t) => t.symbol.toUpperCase() === "BTC")
     .slice()
@@ -2810,6 +3580,7 @@ function computeTradeJournal(
       const sellTotal = coinsOf(t);
       const coinsOut =
         t.qty > 0 ? sellTotal * (matchedQty / t.qty) : sellTotal;
+      const tag = tagBySellId.get(t.id);
       slices.push({
         sell_id: t.id,
         pnl_coins: coinsOut - coinsIn,
@@ -2822,6 +3593,10 @@ function computeTradeJournal(
         exit_at: t.createdAt.toISOString(),
         day_key: detroitDayKey(t.createdAt),
         partial: matchedQty < t.qty - 1e-9,
+        setup_tag: tag ? tag.setupTag : null,
+        plan_followed: tag ? tag.planFollowed === 1 : null,
+        mood: tag ? tag.mood : null,
+        note: tag ? tag.note : "",
       });
     }
   }
@@ -2881,6 +3656,35 @@ function computeTradeJournal(
     );
   }
 
+  // By setup + plan split, from the same slices' real P&L. Only
+  // slices that still exist on the record count (a tag row whose
+  // close is gone contributes nothing), and each group unlocks at
+  // JOURNAL_TAG_UNLOCK tagged closes.
+  const tagGroup = (group: JournalSlice[]) => {
+    const groupWins = group.filter((s) => s.pnl_coins > 0).length;
+    const groupUnlocked = group.length >= JOURNAL_TAG_UNLOCK;
+    return {
+      tagged_count: group.length,
+      wins: groupWins,
+      unlocked: groupUnlocked,
+      win_rate_pct: groupUnlocked
+        ? (groupWins / group.length) * 100
+        : null,
+      net_coins: groupUnlocked
+        ? group.reduce((sum, s) => sum + s.pnl_coins, 0)
+        : null,
+    };
+  };
+  const tagged = slices.filter((s) => s.setup_tag != null);
+  const bySetup = JOURNAL_SETUP_TAGS.map((setupTag) => ({
+    setup_tag: setupTag,
+    ...tagGroup(tagged.filter((s) => s.setup_tag === setupTag)),
+  }));
+  const planSplit = {
+    followed: tagGroup(tagged.filter((s) => s.plan_followed === true)),
+    not_followed: tagGroup(tagged.filter((s) => s.plan_followed === false)),
+  };
+
   return {
     unlock_at: JOURNAL_UNLOCK_CLOSED,
     unlocked,
@@ -2901,7 +3705,11 @@ function computeTradeJournal(
     best,
     worst,
     days,
-    slices: slices.slice(-100).reverse(),
+    slices: (allSlices ? slices.slice() : slices.slice(-100)).reverse(),
+    tag_unlock_at: JOURNAL_TAG_UNLOCK,
+    note_max: JOURNAL_NOTE_MAX,
+    by_setup: bySetup,
+    plan_split: planSplit,
   };
 }
 
@@ -2926,6 +3734,47 @@ const QUEST_POOL: QuestDef[] = [
   { key: "sell_btc", title: "Sell BTC for coins", target: 1, reward: 15 },
   { key: "finish_2", title: "Finish 2 duels", target: 2, reward: 30 },
 ];
+
+// Reroll-only quests: never dealt onto the daily board (questsForDay
+// picks from QUEST_POOL alone, so every day's board is unchanged),
+// they exist so a same-reward-tier swap always has a candidate —
+// the 25- and 35-coin tiers have a single board quest each, and the
+// other tiers can deal two (or all three) of their quests at once.
+// One extra quest per reward tier guarantees a non-duplicate
+// replacement exists for any board quest.
+const REROLL_QUESTS: QuestDef[] = [
+  { key: "trades_1", title: "Make 1 trade", target: 1, reward: 15 },
+  { key: "trades_2", title: "Make 2 trades", target: 2, reward: 20 },
+  { key: "enter_2", title: "Enter 2 duels", target: 2, reward: 25 },
+  { key: "trades_4", title: "Make 4 trades", target: 4, reward: 30 },
+  { key: "win_2", title: "Win 2 duels", target: 2, reward: 35 },
+];
+
+const ALL_QUEST_DEFS: QuestDef[] = [...QUEST_POOL, ...REROLL_QUESTS];
+
+// The day's effective board: the deterministic daily board with the
+// day's one reroll substitution applied, when a swap was made. The
+// swapped-out quest leaves the board (it can no longer be claimed);
+// the replacement takes its slot.
+async function effectiveQuestBoard(
+  ctx: Ctx,
+  dayKey: string,
+): Promise<{ board: QuestDef[]; rerollUsed: boolean }> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.questRerolls)
+    .where(eq(schema.questRerolls.questDate, dayKey));
+  const reroll = rows[0];
+  const dealt = questsForDay(dayKey);
+  if (!reroll) return { board: dealt, rerollUsed: false };
+  const replacement = ALL_QUEST_DEFS.find((q) => q.key === reroll.toKey);
+  if (!replacement) return { board: dealt, rerollUsed: true };
+  return {
+    board: dealt.map((q) => (q.key === reroll.fromKey ? replacement : q)),
+    rerollUsed: true,
+  };
+}
 
 function questsForDay(dayKey: string): QuestDef[] {
   const dayNum = Math.floor(Date.parse(`${dayKey}T00:00:00Z`) / 86400000);
@@ -2961,9 +3810,14 @@ function questProgress(
     case "finish_2":
       return todayCompleted.length;
     case "enter_duel":
+    case "enter_2":
       return todayCreated.length;
+    case "win_2":
+      return todayCompleted.filter((d) => d.winner === "you").length;
     case "trades_1":
+    case "trades_2":
     case "trades_3":
+    case "trades_4":
     case "trades_5":
       return todayTrades.length;
     case "buy_btc":
@@ -2972,6 +3826,81 @@ function questProgress(
       return todayTrades.filter((t) => t.side === "sell").length;
     default:
       return 0;
+  }
+}
+
+// --- Weekly quest (Home quests sheet) -----------------------------
+// One Mon–Sun Detroit quest, rotating through a fixed pool by week
+// number (same week = same quest, no stored state). Progress counts
+// only real record inside the week window — trades, duels, and
+// daily-quest claims bucketed by their own Detroit day. The reward
+// is claimed by tap, exactly once per week through the ledger; a
+// quiet week simply expires unclaimed at Monday midnight, no
+// penalty and no carry-over.
+type WeeklyQuestDef = QuestDef & {
+  kind: "win" | "trades" | "finish" | "enter" | "quest_claims";
+};
+const WEEKLY_QUEST_POOL: WeeklyQuestDef[] = [
+  { key: "weekly_enter_5", title: "Enter 5 duels this week", target: 5, reward: 50, kind: "enter" },
+  { key: "weekly_win_3", title: "Win 3 duels this week", target: 3, reward: 75, kind: "win" },
+  { key: "weekly_trades_15", title: "Make 15 trades this week", target: 15, reward: 60, kind: "trades" },
+  { key: "weekly_finish_5", title: "Finish 5 duels this week", target: 5, reward: 60, kind: "finish" },
+  { key: "weekly_quests_5", title: "Claim 5 daily quests this week", target: 5, reward: 75, kind: "quest_claims" },
+];
+
+// Launch week (Mon Dec 21, 2026) opens on the pool's first quest;
+// each following Monday advances one step through the pool.
+const WEEKLY_QUEST_EPOCH_MONDAY = "2026-12-21";
+
+function weeklyQuestForWeek(weekStart: string): WeeklyQuestDef {
+  const epochNum = Math.floor(
+    Date.parse(`${WEEKLY_QUEST_EPOCH_MONDAY}T00:00:00Z`) / 86400000,
+  );
+  const weekNum = Math.floor(Date.parse(`${weekStart}T00:00:00Z`) / 86400000);
+  const steps = Math.round((weekNum - epochNum) / 7);
+  const idx =
+    ((steps % WEEKLY_QUEST_POOL.length) + WEEKLY_QUEST_POOL.length) %
+    WEEKLY_QUEST_POOL.length;
+  return WEEKLY_QUEST_POOL[idx]!;
+}
+
+type QuestClaimRow = typeof schema.questClaims.$inferSelect;
+
+// In-window progress for the weekly quest, from the real record
+// only: rows whose own Detroit day falls inside Mon–Sun of the week.
+function weeklyQuestProgress(
+  def: WeeklyQuestDef,
+  weekStart: string,
+  allTrades: TradeRow[],
+  allDuels: DuelRow[],
+  allClaims: QuestClaimRow[],
+): number {
+  const weekEnd = addDaysKey(weekStart, 6);
+  const inWeek = (dayKey: string) => dayKey >= weekStart && dayKey <= weekEnd;
+  switch (def.kind) {
+    case "win":
+      return allDuels.filter(
+        (d) =>
+          d.status === "completed" &&
+          d.winner === "you" &&
+          d.completedAt != null &&
+          inWeek(detroitDayKey(d.completedAt)),
+      ).length;
+    case "finish":
+      return allDuels.filter(
+        (d) =>
+          d.status === "completed" &&
+          d.completedAt != null &&
+          inWeek(detroitDayKey(d.completedAt)),
+      ).length;
+    case "enter":
+      return allDuels.filter((d) => inWeek(detroitDayKey(d.createdAt)))
+        .length;
+    case "trades":
+      return allTrades.filter((t) => inWeek(detroitDayKey(t.createdAt)))
+        .length;
+    case "quest_claims":
+      return allClaims.filter((c) => inWeek(c.questDate)).length;
   }
 }
 
@@ -2998,6 +3927,17 @@ type StreakInfo = {
   // row has been recorded for it yet (a read with
   // applyAutoFreeze=false leaves it unrecorded). Null otherwise.
   virtualFreezeDay: string | null;
+  // Freeze-covered Detroit days inside the counted run itself
+  // (recorded saves plus the virtual covered gap), oldest first.
+  // Empty means every counted day was actually played.
+  freezeDaysInStreak: string[];
+  // Perfect streak: 7+ counted Detroit days, every one played —
+  // no freeze day inside the run and no unsaved gap pending.
+  // Look only; it pays no coins and changes no counting rule.
+  perfectStreak: boolean;
+  // This Mon–Sun week's one free freeze: 1 while it is still
+  // available, 0 once a save (or the covered head gap) spends it.
+  freezesLeftThisWeek: number;
 };
 
 // The streak, computed from the ledger dates: a day counts when the
@@ -3104,12 +4044,19 @@ async function computeStreak(
   }
 
   const thisWeek = weekStartKey(todayKey);
-  const freezeUsedThisWeek = saveList.some(
-    (s) => weekStartKey(s.dayKey) === thisWeek,
-  );
+  // A covered head gap spends its week's freeze even before the
+  // save row is recorded, so the read-only walk reports it used.
+  const freezeUsedThisWeek =
+    saveList.some((s) => weekStartKey(s.dayKey) === thisWeek) ||
+    (virtualFreezeDay != null && weekStartKey(virtualFreezeDay) === thisWeek);
   const milestone =
     STREAK_MILESTONES.filter((m) => days >= m).sort((a, b) => b - a)[0] ??
     null;
+  const freezeDaysInStreak = countedDays
+    .filter((k) => savedDays.has(k) || k === virtualFreezeDay)
+    .sort();
+  const perfectStreak =
+    days >= 7 && !atRisk && freezeDaysInStreak.length === 0;
 
   return {
     days,
@@ -3122,6 +4069,9 @@ async function computeStreak(
     milestone,
     countedDays,
     virtualFreezeDay,
+    freezeDaysInStreak,
+    perfectStreak,
+    freezesLeftThisWeek: freezeUsedThisWeek ? 0 : 1,
   };
 }
 
@@ -3139,6 +4089,20 @@ const questStateResponse = z.object({
       claimed: z.boolean(),
     }),
   ),
+  // True once today's one free swap has been spent.
+  reroll_used: z.boolean(),
+  // This Mon–Sun week's quest, progress from the in-window record.
+  weekly: z.object({
+    key: z.string(),
+    title: z.string(),
+    target: z.number(),
+    progress: z.number(),
+    reward: z.number(),
+    complete: z.boolean(),
+    claimed: z.boolean(),
+    week_start: z.string(), // Monday Detroit day key
+    week_end: z.string(), // Sunday Detroit day key
+  }),
   streak: z.object({
     days: z.number(),
     played_today: z.boolean(),
@@ -3147,6 +4111,8 @@ const questStateResponse = z.object({
     freeze_used_this_week: z.boolean(),
     buyback_cost: z.number().nullable(),
     milestone: z.number().nullable(),
+    // 7+ counted days with no freeze used — the gold flame state.
+    perfect_streak: z.boolean(),
   }),
 });
 
@@ -3186,6 +4152,20 @@ const streakCalendarResponse = z.object({
   at_risk: z.boolean(),
   at_risk_gap_day: z.string().nullable(),
   freeze_used_this_week: z.boolean(),
+  // Perfect streak (7+ counted days, no freeze used) — gold state.
+  perfect_streak: z.boolean(),
+  // Every freeze-covered day the sheet must name: freeze days
+  // inside the current run, plus this week's covered day when it
+  // sits outside the run. Oldest first; empty when no freeze has
+  // covered a day in the run or this week.
+  freeze_covered: z.array(
+    z.object({
+      day_key: z.string(),
+      kind: z.enum(["auto_freeze", "bought"]),
+      in_current_streak: z.boolean(),
+    }),
+  ),
+  freezes_left_this_week: z.number(),
   days: z.array(
     z.object({
       day_key: z.string(),
@@ -3514,6 +4494,30 @@ async function buildStreakCalendar(
     });
   }
 
+  // Freeze transparency: name every freeze-covered day in the
+  // current run, and this week's covered day even if the run has
+  // since reset — the sheet states exactly which Detroit day a
+  // freeze covered, never a vague "used". The virtual covered
+  // gap counts here before its save row is recorded.
+  const thisWeekStart = weekStartKey(todayKey);
+  const coveredKeys = new Set<string>(streak.freezeDaysInStreak);
+  for (const key of saves.keys()) {
+    if (weekStartKey(key) === thisWeekStart) coveredKeys.add(key);
+  }
+  if (
+    streak.virtualFreezeDay != null &&
+    weekStartKey(streak.virtualFreezeDay) === thisWeekStart
+  ) {
+    coveredKeys.add(streak.virtualFreezeDay);
+  }
+  const freezeCovered = [...coveredKeys].sort().map((key) => ({
+    day_key: key,
+    kind:
+      saves.get(key)?.kind ??
+      ("auto_freeze" as const),
+    in_current_streak: currentSet.has(key),
+  }));
+
   return {
     ok: true,
     today: todayKey,
@@ -3532,6 +4536,9 @@ async function buildStreakCalendar(
     at_risk: streak.atRisk,
     at_risk_gap_day: streak.gapDay,
     freeze_used_this_week: streak.freezeUsedThisWeek,
+    perfect_streak: streak.perfectStreak,
+    freeze_covered: freezeCovered,
+    freezes_left_this_week: streak.freezesLeftThisWeek,
     days,
   };
 }
@@ -3564,44 +4571,21 @@ type PatternCandle = {
 };
 
 // Real BTC/USD hourly candles for an explicit historical window from
-// the free Coinbase Exchange public API (no key) — the same source
+// Coinbase's free public APIs (no key; Advanced Trade primary,
+// Exchange fallback — see fetchBtcCandlesPage) — the same source
 // and row shape as getBtcCandles, with start/end so history is
 // reachable. Returns null on any failure; callers say so honestly.
 async function fetchBtcCandlesWindow(
   startIso: string,
   endIso: string,
 ): Promise<PatternCandle[] | null> {
-  const url = `https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=3600&start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}`;
-  try {
-    const res = await fetch(url, {
-      headers: {
-        accept: "application/json",
-        "user-agent": "paper-trading-league",
-      },
-    });
-    if (!res.ok) return null;
-    const raw = (await res.json()) as unknown;
-    if (!Array.isArray(raw)) return null;
-    const candles = raw
-      .filter(
-        (r): r is number[] =>
-          Array.isArray(r) &&
-          r.length >= 6 &&
-          r.every((n) => typeof n === "number" && Number.isFinite(n)),
-      )
-      .map((r) => ({
-        t: r[0]!,
-        low: r[1]!,
-        high: r[2]!,
-        open: r[3]!,
-        close: r[4]!,
-        volume: r[5]!,
-      }))
-      .sort((a, b) => a.t - b.t);
-    return candles.length > 0 ? candles : null;
-  } catch {
-    return null;
-  }
+  const page = await fetchBtcCandlesPage(
+    3600,
+    Math.floor(Date.parse(startIso) / 1000),
+    Math.floor(Date.parse(endIso) / 1000),
+  );
+  if (!page.candles || page.candles.length === 0) return null;
+  return page.candles.sort((a, b) => a.t - b.t);
 }
 
 async function fetchPatternWindow(
@@ -4660,6 +5644,333 @@ function powerRankings(
   };
 }
 
+// ---------- League Record Book (League tab) ---------------------
+// All-time category leaders from FINISHED duels against the player
+// only, derived on every read from the stored duel record. Bots
+// never play each other here, so a bot can only hold a record from
+// its finished duels against the player — no bot-vs-bot history is
+// counted or implied. Void and live/open duels are excluded and
+// reported as excluded counts. A category with no qualifying duel
+// is omitted entirely, never zero-filled; a tie at the top lists
+// every tied holder as its own entry so each tap lands on its own
+// source duel. Definitions match the shipped record surfaces:
+// biggest pot = wager + matched escrow (Personal Records), best
+// duel score = the stamped 0–100 final score, win streaks walk
+// finished duels in record order (a bot's streak walks only its
+// meetings with the player, like its scouting streak), and
+// closest/blowout margins are final-score gaps — the one margin
+// every finished duel carries, stated plainly in the sheet.
+// Read-only: opening the book moves no coins and starts no duel.
+
+const leagueRecordBookResponse = z.object({
+  ok: z.boolean(),
+  handle: z.string(),
+  finished_duels: z.number(),
+  void_duels: z.number(),
+  live_duels: z.number(),
+  entries: z.array(
+    z.object({
+      key: z.enum([
+        "biggest_pot",
+        "best_score",
+        "longest_streak",
+        "closest",
+        "blowout",
+        "most_wins",
+      ]),
+      title: z.string(),
+      holder_name: z.string(),
+      holder_you: z.boolean(),
+      holder_bot: z.boolean(),
+      value_label: z.string(),
+      detail: z.string(),
+      date_label: z.string(),
+      duel_id: z.number(),
+      tied: z.boolean(),
+    }),
+  ),
+});
+
+type LeagueRecordBookResponse = z.infer<typeof leagueRecordBookResponse>;
+type LeagueRecordEntry = LeagueRecordBookResponse["entries"][number];
+
+function leagueRecordBook(
+  allDuels: DuelRow[],
+  handle: string,
+): LeagueRecordBookResponse {
+  const finished = completedDuels(allDuels);
+  const entries: LeagueRecordEntry[] = [];
+  const dateOf = (d: DuelRow) => d.completedAt ?? d.createdAt;
+  const tenths = (n: number) => Math.round(n * 10) / 10;
+  const label = (name: string, you: boolean) =>
+    you ? handle : `${name} (BOT)`;
+  const winnerOf = (d: DuelRow) =>
+    d.winner === "you"
+      ? { name: handle, you: true }
+      : { name: d.opponent, you: false };
+  const loserOf = (d: DuelRow) =>
+    d.winner === "you"
+      ? { name: d.opponent, you: false }
+      : { name: handle, you: true };
+  const pushTied = (
+    key: LeagueRecordEntry["key"],
+    title: string,
+    tiedEntries: Array<Omit<LeagueRecordEntry, "key" | "title" | "tied">>,
+  ) => {
+    for (const e of tiedEntries) {
+      entries.push({ key, title, tied: tiedEntries.length > 1, ...e });
+    }
+  };
+
+  // Biggest pot won: the largest wager + matched escrow pot a
+  // finished duel paid its winner. Free rooms (pot 0) never
+  // qualify — with no wagered pot on record the category is
+  // omitted, not shown as 0.
+  {
+    const wagered = finished.filter((d) => d.wager + d.opponentEscrow > 0);
+    if (wagered.length > 0) {
+      const best = Math.max(...wagered.map((d) => d.wager + d.opponentEscrow));
+      pushTied(
+        "biggest_pot",
+        "Biggest pot won",
+        wagered
+          .filter((d) => d.wager + d.opponentEscrow === best)
+          .map((d) => {
+            const w = winnerOf(d);
+            const l = loserOf(d);
+            return {
+              holder_name: w.name,
+              holder_you: w.you,
+              holder_bot: !w.you,
+              value_label: `${best.toLocaleString()} coins`,
+              detail: `${label(w.name, w.you)} beat ${label(l.name, l.you)} · ${d.wager} wager + ${d.opponentEscrow} matched escrow`,
+              date_label: detroitDateLabel(dateOf(d)),
+              duel_id: d.id,
+            };
+          }),
+      );
+    }
+  }
+
+  // Best duel score: the highest stamped final score (0–100) by
+  // either side of a finished duel, win or lose — the performance
+  // number, exactly as Personal Records reads it for the player.
+  {
+    const sides: Array<{
+      duel: DuelRow;
+      name: string;
+      you: boolean;
+      score: number;
+      oppScore: number | null;
+      won: boolean;
+    }> = [];
+    for (const d of finished) {
+      if (d.yourScore != null) {
+        sides.push({
+          duel: d,
+          name: handle,
+          you: true,
+          score: d.yourScore,
+          oppScore: d.oppScore,
+          won: d.winner === "you",
+        });
+      }
+      if (d.oppScore != null) {
+        sides.push({
+          duel: d,
+          name: d.opponent,
+          you: false,
+          score: d.oppScore,
+          oppScore: d.yourScore,
+          won: d.winner === "opponent",
+        });
+      }
+    }
+    if (sides.length > 0) {
+      const best = Math.max(...sides.map((s) => s.score));
+      pushTied(
+        "best_score",
+        "Best duel score",
+        sides
+          .filter((s) => s.score === best)
+          .map((s) => ({
+            holder_name: s.name,
+            holder_you: s.you,
+            holder_bot: !s.you,
+            value_label: best.toFixed(1),
+            detail:
+              `Final score ${s.score.toFixed(1)}` +
+              (s.oppScore != null ? `–${s.oppScore.toFixed(1)}` : "") +
+              (s.you
+                ? ` vs ${s.duel.opponent} (BOT)`
+                : ` vs ${handle}`) +
+              ` · ${s.won ? "won" : "lost"} the duel`,
+            date_label: detroitDateLabel(dateOf(s.duel)),
+            duel_id: s.duel.id,
+          })),
+      );
+    }
+  }
+
+  // Every player who appears in the finished record: the player
+  // plus each bot opponent (league rival or not — the duel really
+  // happened, so its holder is named honestly).
+  const players: Array<{ name: string; you: boolean }> = [
+    { name: handle, you: true },
+  ];
+  for (const d of finished) {
+    const key = d.opponent.trim().toLowerCase();
+    if (!players.some((p) => !p.you && p.name.trim().toLowerCase() === key)) {
+      players.push({ name: d.opponent, you: false });
+    }
+  }
+  const duelsOf = (p: { name: string; you: boolean }) =>
+    p.you
+      ? finished
+      : finished.filter(
+          (d) => d.opponent.trim().toLowerCase() === p.name.trim().toLowerCase(),
+        );
+  const wonBy = (p: { name: string; you: boolean }, d: DuelRow) =>
+    p.you ? d.winner === "you" : d.winner === "opponent";
+
+  // Longest win streak: the longest run of straight wins in record
+  // order. The player's run walks all finished duels; a bot's run
+  // walks only its meetings with the player (the same walk its
+  // scouting streak reads). One win is not a streak — under 2 the
+  // category is omitted.
+  {
+    const bestRuns = players.map((p) => {
+      let run: DuelRow[] = [];
+      let bestRun: DuelRow[] = [];
+      for (const d of duelsOf(p)) {
+        run = wonBy(p, d) ? [...run, d] : [];
+        if (run.length > 0 && run.length >= bestRun.length) bestRun = run;
+      }
+      return { player: p, run: bestRun };
+    });
+    const best = Math.max(0, ...bestRuns.map((r) => r.run.length));
+    if (best >= 2) {
+      pushTied(
+        "longest_streak",
+        "Longest win streak",
+        bestRuns
+          .filter((r) => r.run.length === best)
+          .map((r) => {
+            const first = r.run[0] as DuelRow;
+            const last = r.run[r.run.length - 1] as DuelRow;
+            return {
+              holder_name: r.player.name,
+              holder_you: r.player.you,
+              holder_bot: !r.player.you,
+              value_label: `${best} straight wins`,
+              detail: r.player.you
+                ? `${best} straight: ${r.run.map((d) => `${d.opponent} (BOT)`).join(", ")}`
+                : `${best} straight against ${handle}`,
+              date_label: dayKeyRangeLabel(
+                detroitDayKey(dateOf(first)),
+                detroitDayKey(dateOf(last)),
+              ),
+              duel_id: last.id,
+            };
+          }),
+      );
+    }
+  }
+
+  // Closest duel / biggest blowout: final-score margin (the gap
+  // between the two stamped final scores). Closest needs at least
+  // two scored finished duels to compare; a blowout needs a real
+  // gap above zero. The holder is the duel's winner.
+  {
+    const scored = finished
+      .filter((d) => d.yourScore != null && d.oppScore != null)
+      .map((d) => ({
+        duel: d,
+        margin: tenths(Math.abs((d.yourScore ?? 0) - (d.oppScore ?? 0))),
+      }));
+    const marginEntry = (c: (typeof scored)[number]) => {
+      const w = winnerOf(c.duel);
+      const l = loserOf(c.duel);
+      const winnerScore =
+        c.duel.winner === "you" ? c.duel.yourScore : c.duel.oppScore;
+      const loserScore =
+        c.duel.winner === "you" ? c.duel.oppScore : c.duel.yourScore;
+      return {
+        holder_name: w.name,
+        holder_you: w.you,
+        holder_bot: !w.you,
+        value_label: `${c.margin.toFixed(1)} pts`,
+        detail: `${label(w.name, w.you)} beat ${label(l.name, l.you)} · final score ${(winnerScore ?? 0).toFixed(1)}–${(loserScore ?? 0).toFixed(1)}`,
+        date_label: detroitDateLabel(dateOf(c.duel)),
+        duel_id: c.duel.id,
+      };
+    };
+    if (scored.length >= 2) {
+      const closest = Math.min(...scored.map((c) => c.margin));
+      pushTied(
+        "closest",
+        "Closest duel",
+        scored.filter((c) => c.margin === closest).map(marginEntry),
+      );
+    }
+    if (scored.length >= 1) {
+      const biggest = Math.max(...scored.map((c) => c.margin));
+      if (biggest > 0) {
+        pushTied(
+          "blowout",
+          "Biggest blowout",
+          scored.filter((c) => c.margin === biggest).map(marginEntry),
+        );
+      }
+    }
+  }
+
+  // Most duel wins: total finished-duel wins per player. The date
+  // and source duel are the holder's most recent win in record
+  // order — the win that set the current total.
+  {
+    const totals = players.map((p) => {
+      const mine = duelsOf(p);
+      const wins = mine.filter((d) => wonBy(p, d));
+      return { player: p, wins, finished: mine.length };
+    });
+    const best = Math.max(0, ...totals.map((t) => t.wins.length));
+    if (best > 0) {
+      pushTied(
+        "most_wins",
+        "Most duel wins",
+        totals
+          .filter((t) => t.wins.length === best)
+          .map((t) => {
+            const lastWin = t.wins[t.wins.length - 1] as DuelRow;
+            return {
+              holder_name: t.player.name,
+              holder_you: t.player.you,
+              holder_bot: !t.player.you,
+              value_label: `${best} win${best === 1 ? "" : "s"}`,
+              detail: t.player.you
+                ? `${best} win${best === 1 ? "" : "s"} in ${t.finished} finished duel${t.finished === 1 ? "" : "s"}`
+                : `${best} win${best === 1 ? "" : "s"} in ${t.finished} finished duel${t.finished === 1 ? "" : "s"} against ${handle}`,
+              date_label: detroitDateLabel(dateOf(lastWin)),
+              duel_id: lastWin.id,
+            };
+          }),
+      );
+    }
+  }
+
+  return {
+    ok: true,
+    handle,
+    finished_duels: finished.length,
+    void_duels: allDuels.filter((d) => d.status === "void").length,
+    live_duels: allDuels.filter(
+      (d) => d.status === "open" || d.status === "active",
+    ).length,
+    entries,
+  };
+}
+
 // ---------- Weekly Division Ladder (League tab) ----------
 // Mon 12:00 AM – Sun 11:59 PM Detroit league weeks on the Bronze ->
 // Diamond ladder (pure rules in divisionLogic.ts). The weekly table
@@ -5325,6 +6636,43 @@ const gauntletStateResponse = z.object({
     }),
   ),
   awaiting: z.array(gauntletSeedSchema),
+  // Scouting path (read-only): one card per seeded bot rival from
+  // the real record only — published habit, today's bank, average
+  // duel score (the Power Rankings' average, null with no scored
+  // meetings, never zero-filled), your head-to-head W–L and last
+  // meeting, and power rank. path_line is one plain-words line
+  // from the path rivals' real averages ordered QF → SF → Final,
+  // naming any round whose rival has no history instead of
+  // inventing an average. No projection, no win %.
+  scouting: z.array(
+    z.object({
+      name: z.string(),
+      style: z.string(),
+      habit: z.string(),
+      bank_remaining: z.number(),
+      bank_total: z.number(),
+      stack: z.number(),
+      avg_score: z.number().nullable(),
+      scored_games: z.number(),
+      meetings: z.number(),
+      your_wins: z.number(),
+      your_losses: z.number(),
+      last_meeting: z
+        .object({
+          you_won: z.boolean(),
+          your_points: z.number().nullable(),
+          opp_points: z.number().nullable(),
+          your_score: z.number().nullable(),
+          opp_score: z.number().nullable(),
+          kind: z.string(),
+          wager: z.number(),
+          at: z.string(),
+        })
+        .nullable(),
+      power_rank: z.number().nullable(),
+    }),
+  ),
+  path_line: z.string(),
   entry: z
     .object({
       weekend_key: z.string(),
@@ -5445,6 +6793,81 @@ async function loadGauntletState(ctx: Ctx): Promise<GauntletStateResponse> {
       return "Expired unfinished at Sunday midnight Detroit — no bonus.";
     return "A duel from last weekend is still settling — its pot pays normally, no bonus.";
   };
+  // Scouting cards for every seeded bot rival, from the real
+  // record only. Average duel score is the Power Rankings' own
+  // average (finished meetings' stamped scores); a rival with no
+  // scored meetings carries null — shown as no-history, never 0.
+  const meta = duelMeta(allDuels, balance, wallets);
+  const rankings = powerRankings(allDuels, youMmr, {
+    you: player.stack,
+    bots: new Map(wallets.map((w) => [w.name, w.stack])),
+  });
+  const scouting = seeds
+    .filter((s) => s.bot)
+    .map((s) => {
+      const rival = meta.rivals.find(
+        (r) => r.name.trim().toLowerCase() === s.name.trim().toLowerCase(),
+      );
+      const powerRow = rankings.rows.find(
+        (r) => !r.you && r.name.trim().toLowerCase() === s.name.trim().toLowerCase(),
+      );
+      const meetings = vsOpponent(allDuels, s.name);
+      const last = meetings[meetings.length - 1];
+      const yourWins = meetings.filter((d) => d.winner === "you").length;
+      return {
+        name: s.name,
+        style: rival?.style ?? botStyleFor(s.name).style,
+        habit: rival?.habit ?? botStyleFor(s.name).habit,
+        bank_remaining: rival?.bank_remaining ?? BOT_DAILY_BANK,
+        bank_total: rival?.bank_total ?? BOT_DAILY_BANK,
+        stack: rival?.stack ?? 0,
+        avg_score: powerRow?.avg_score ?? null,
+        scored_games: powerRow?.scored_games ?? 0,
+        meetings: meetings.length,
+        your_wins: yourWins,
+        your_losses: meetings.length - yourWins,
+        last_meeting: last
+          ? {
+              you_won: last.winner === "you",
+              your_points: last.yourPoints,
+              opp_points: last.oppPoints,
+              your_score: last.yourScore,
+              opp_score: last.oppScore,
+              kind: last.kind,
+              wager: last.wager,
+              at: (last.completedAt ?? last.createdAt).toISOString(),
+            }
+          : null,
+        power_rank: powerRow?.power_rank ?? s.power_rank,
+      };
+    });
+  // One plain-words path line from the real averages, QF → SF →
+  // Final. A round whose rival has no scored history says so for
+  // that round; no average is invented and no win % is projected.
+  const scoutOf = (name: string) =>
+    scouting.find((x) => x.name.trim().toLowerCase() === name.trim().toLowerCase());
+  const roundShort = ["QF", "SF", "Final"];
+  const pathParts = opponents.map((opp, i) => {
+    const avg = scoutOf(opp.name)?.avg_score ?? null;
+    return avg != null
+      ? `${roundShort[i] ?? `Round ${i + 1}`} avg ${avg.toFixed(1)}`
+      : `${roundShort[i] ?? `Round ${i + 1}`} vs ${opp.name} — no history yet`;
+  });
+  const pathAvgs = opponents.map((opp) => scoutOf(opp.name)?.avg_score ?? null);
+  const allKnown = pathAvgs.every((a) => a != null);
+  const harderEachRound =
+    allKnown &&
+    (pathAvgs[0] ?? 0) <= (pathAvgs[1] ?? 0) &&
+    (pathAvgs[1] ?? 0) <= (pathAvgs[2] ?? 0) &&
+    (pathAvgs[2] ?? 0) > (pathAvgs[0] ?? 0);
+  const toughestIdx = allKnown
+    ? pathAvgs.indexOf(Math.max(...pathAvgs.map((a) => a ?? 0)))
+    : -1;
+  const pathLine = harderEachRound
+    ? `Your path gets harder each round: ${pathParts.join(" → ")} — the final is your toughest test. Averages are each rival's real average duel score against you; no win % is projected.`
+    : allKnown
+      ? `Your path by real average duel score: ${pathParts.join(" → ")} — the ${(GAUNTLET_ROUND_LABELS[toughestIdx] ?? "final").toLowerCase()} is your toughest test on the record. No win % is projected.`
+      : `Your path: ${pathParts.join(" → ")}. Rounds with no history have no average to show — nothing is projected or zero-filled.`;
   return {
     ok: true,
     server_now: now.toISOString(),
@@ -5464,6 +6887,8 @@ async function loadGauntletState(ctx: Ctx): Promise<GauntletStateResponse> {
     seeds,
     path,
     awaiting,
+    scouting,
+    path_line: pathLine,
     entry: entry
       ? {
           weekend_key: entry.weekendKey,
@@ -5492,6 +6917,579 @@ async function loadGauntletState(ctx: Ctx): Promise<GauntletStateResponse> {
         champion_at: e.championAt ? e.championAt.toISOString() : null,
         bonus_coins: e.bonusCoins,
       })),
+  };
+}
+
+// ---------- Week in the League recap (League tab) -----------------
+// One League row opens a bottom sheet recapping a COMPLETED
+// Mon–Sun Detroit week (the most recent one by default; a switcher
+// reads earlier completed weeks). Everything derives read-only
+// from the stored record: finished duels, the wallet ledger, Daily
+// Pick rows, the play streak, gauntlet entries, and judged
+// division history. This loader writes NOTHING and moves no
+// coins: lazy judging/settlement stays with the existing
+// getDivisionState / getGauntletState / getDailyPick reads (the
+// client only asks for the recap after those have landed), so
+// opening the sheet can never double-pay or double-move anything.
+//
+// Award rules, printed in the sheet: margin awards use points
+// margins when the week's finished duels carry points, else score
+// margins — never mixed, and the basis is labeled. Top Coin Mover
+// is net POT-STAKE coins across finished duels (winner nets the
+// loser's stake; free comeback/title duels net 0; bounties and
+// house bonuses are excluded and labeled as such). An award with
+// no qualifying data is omitted entirely, never zero-filled.
+
+const weekRecapResponse = z.object({
+  ok: z.boolean(),
+  server_now: z.string(),
+  today_key: z.string(),
+  handle: z.string(),
+  week_key: z.string(), // Monday Detroit day key of the recapped week
+  week_label: z.string(),
+  is_latest_completed: z.boolean(),
+  weeks: z.array(
+    z.object({
+      week_key: z.string(),
+      week_label: z.string(),
+      finished_duels: z.number(),
+    }),
+  ),
+  finished_duels: z.number(),
+  void_duels: z.number(),
+  gauntlet: z.object({
+    weekend_key: z.string(),
+    weekend_label: z.string(),
+    status: z.enum(["champion", "eliminated", "expired", "active", "no_entry"]),
+    headline: z.string(),
+    detail: z.string(),
+    bonus_coins: z.number(),
+  }),
+  division: z.object({
+    judged: z.boolean(),
+    headline: z.string(),
+    detail: z.string(),
+    from_division: z.string().nullable(),
+    to_division: z.string().nullable(),
+    outcome: z.enum(["promoted", "demoted", "held"]).nullable(),
+    rank: z.number().nullable(),
+    points: z.number().nullable(),
+    finished_duels: z.number().nullable(),
+  }),
+  awards: z.array(
+    z.object({
+      key: z.enum(["blowout", "closest", "coin_mover", "most_wins"]),
+      title: z.string(),
+      headline: z.string(),
+      detail: z.string(),
+      value_label: z.string(),
+    }),
+  ),
+  kass: z.object({
+    wins: z.number(),
+    losses: z.number(),
+    coins_in: z.number(),
+    coins_out: z.number(),
+    coins_net: z.number(),
+    ledger_rows: z.number(),
+    daily_pick_made: z.number(),
+    daily_pick_correct: z.number(),
+    daily_pick_missed: z.number(),
+    daily_pick_unsettled: z.number(),
+    daily_pick_reward_coins: z.number(),
+    streak_days_now: z.number(),
+    streak_played_today: z.boolean(),
+    streak_at_risk: z.boolean(),
+  }),
+  preview: z.object({
+    season: z
+      .object({
+        season: z.number(),
+        end_day: z.string(),
+        end_label: z.string(),
+        days_left_including_today: z.number(),
+        ended: z.boolean(),
+      })
+      .nullable(),
+    defense: z
+      .object({
+        due_label: z.string(),
+        deadline_label: z.string().nullable(),
+        challenger_name: z.string().nullable(),
+      })
+      .nullable(),
+    gauntlet: z.object({
+      weekend_label: z.string(),
+      phase: z.enum(["countdown", "open"]),
+    }),
+  }),
+});
+
+type WeekRecapResponse = z.infer<typeof weekRecapResponse>;
+
+const RECAP_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+function recapDayLabel(key: string): string {
+  const dow = new Date(`${key}T00:00:00Z`).getUTCDay();
+  return `${RECAP_WEEKDAYS[dow] ?? ""} ${divisionDayLabel(key)}`;
+}
+function recapNum(n: number): string {
+  const r = Math.round(n * 10) / 10;
+  return Number.isInteger(r) ? String(r) : r.toFixed(1);
+}
+function recapSigned(n: number): string {
+  return `${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toLocaleString()}`;
+}
+
+async function loadWeekRecap(
+  ctx: Ctx,
+  requestedWeekKey: string | undefined,
+): Promise<WeekRecapResponse> {
+  const db = ctx.db<typeof schema>();
+  const now = new Date();
+  const todayKey = detroitDayKey(now);
+  const currentWeekKey = leagueWeekKey(todayKey);
+  const latestCompletedKey = addDaysKey(currentWeekKey, -7);
+
+  const [
+    profileRows,
+    allDuels,
+    ledgerRows,
+    pickRows,
+    gauntletRows,
+    divisionHistoryRows,
+    divisionStateRows,
+    seasonRows,
+    titleRows,
+    streak,
+  ] = await Promise.all([
+    db.select().from(schema.playerProfile),
+    db.select().from(schema.duels).orderBy(asc(schema.duels.id)),
+    db.select().from(schema.walletTxns).orderBy(asc(schema.walletTxns.id)),
+    db.select().from(schema.dailyPicks).orderBy(asc(schema.dailyPicks.id)),
+    db.select().from(schema.gauntletEntries).orderBy(asc(schema.gauntletEntries.id)),
+    db.select().from(schema.divisionHistory).orderBy(asc(schema.divisionHistory.weekKey)),
+    db.select().from(schema.divisionState),
+    db.select().from(schema.seasons).orderBy(asc(schema.seasons.id)),
+    db.select().from(schema.titleState),
+    // Read-only walk: a bridgeable head gap counts virtually,
+    // nothing is recorded or consumed by opening the recap.
+    computeStreak(ctx, false),
+  ]);
+  const handle = profileRows[0]?.handle?.trim() || "You";
+  const playerLabel = (name: string, you: boolean) =>
+    you ? handle : `${name} (BOT)`;
+
+  // Switcher range: from the earliest week the record touches to
+  // the most recent completed week, newest first, capped at a
+  // year of weeks. A week with no duels still lists — it reads
+  // plainly in the sheet, never invented.
+  const recordDayKeys: string[] = [];
+  for (const t of ledgerRows) recordDayKeys.push(detroitDayKey(t.createdAt));
+  for (const d of allDuels) {
+    recordDayKeys.push(detroitDayKey(d.createdAt));
+    if (d.completedAt) recordDayKeys.push(detroitDayKey(d.completedAt));
+  }
+  for (const p of pickRows) recordDayKeys.push(p.dayKey);
+  for (const e of gauntletRows) recordDayKeys.push(e.weekendKey);
+  for (const h of divisionHistoryRows) recordDayKeys.push(h.weekKey);
+  if (divisionStateRows[0]) recordDayKeys.push(divisionStateRows[0].anchorWeekKey);
+  if (profileRows[0]) recordDayKeys.push(detroitDayKey(profileRows[0].createdAt));
+  for (const s of seasonRows) recordDayKeys.push(s.startDayKey);
+  const earliestWeekKey = recordDayKeys.length
+    ? leagueWeekKey(recordDayKeys.sort()[0] ?? latestCompletedKey)
+    : latestCompletedKey;
+  const switcherStart =
+    earliestWeekKey > addDaysKey(latestCompletedKey, -51 * 7)
+      ? earliestWeekKey
+      : addDaysKey(latestCompletedKey, -51 * 7);
+
+  const finishedInWeek = (weekKey: string) => {
+    const endKey = addDaysKey(weekKey, 6);
+    return completedDuels(allDuels).filter((d) => {
+      if (!d.completedAt) return false;
+      const k = detroitDayKey(d.completedAt);
+      return k >= weekKey && k <= endKey;
+    });
+  };
+  const weeks: WeekRecapResponse["weeks"] = [];
+  for (
+    let k = latestCompletedKey;
+    k >= switcherStart && weeks.length < 52;
+    k = addDaysKey(k, -7)
+  ) {
+    weeks.push({
+      week_key: k,
+      week_label: divisionWeekLabel(k),
+      finished_duels: finishedInWeek(k).length,
+    });
+  }
+  if (weeks.length === 0) {
+    weeks.push({
+      week_key: latestCompletedKey,
+      week_label: divisionWeekLabel(latestCompletedKey),
+      finished_duels: finishedInWeek(latestCompletedKey).length,
+    });
+  }
+
+  // Only a completed Monday can be recapped; anything else (the
+  // running week, a malformed key) falls back to the most recent
+  // completed week rather than recapping an unfinished one.
+  const requested =
+    requestedWeekKey &&
+    /^\d{4}-\d{2}-\d{2}$/.test(requestedWeekKey) &&
+    leagueWeekKey(requestedWeekKey) === requestedWeekKey &&
+    requestedWeekKey <= latestCompletedKey &&
+    requestedWeekKey >= switcherStart
+      ? requestedWeekKey
+      : latestCompletedKey;
+  const weekKey = requested;
+  const weekEndKey = addDaysKey(weekKey, 6);
+  const inWeek = (dayKey: string) => dayKey >= weekKey && dayKey <= weekEndKey;
+
+  const finished = finishedInWeek(weekKey);
+  const voidDuels = allDuels.filter(
+    (d) =>
+      d.status === "void" &&
+      d.completedAt != null &&
+      inWeek(detroitDayKey(d.completedAt)),
+  ).length;
+  const wins = finished.filter((d) => d.winner === "you").length;
+  const losses = finished.length - wins;
+
+  // --- Gauntlet result for that weekend (Fri = Monday + 4) ---
+  const fridayKey = addDaysKey(weekKey, 4);
+  const gauntletEntry = gauntletRows.find((e) => e.weekendKey === fridayKey);
+  const duelById = new Map(allDuels.map((d) => [d.id, d]));
+  const duelScoreLabel = (d: DuelRow): string | null => {
+    if (d.yourPoints != null && d.oppPoints != null) {
+      const fmt = (n: number) => `${n > 0 ? "+" : n < 0 ? "−" : ""}${recapNum(Math.abs(n))}`;
+      return `${fmt(d.yourPoints)} to ${fmt(d.oppPoints)} points`;
+    }
+    if (d.yourScore != null && d.oppScore != null) {
+      return `${recapNum(d.yourScore)} to ${recapNum(d.oppScore)} score`;
+    }
+    return null;
+  };
+  let gauntlet: WeekRecapResponse["gauntlet"];
+  if (!gauntletEntry) {
+    gauntlet = {
+      weekend_key: fridayKey,
+      weekend_label: gauntletWeekendLabel(fridayKey),
+      status: "no_entry",
+      headline: "No entry",
+      detail: `No gauntlet entry on record for ${gauntletWeekendLabel(fridayKey)}, and no champion is named: only your bracket path is tracked, so the record can't prove one.`,
+      bonus_coins: 0,
+    };
+  } else if (gauntletEntry.status === "champion") {
+    const finalDuel =
+      gauntletEntry.finalDuelId != null
+        ? duelById.get(gauntletEntry.finalDuelId)
+        : undefined;
+    const score = finalDuel ? duelScoreLabel(finalDuel) : null;
+    gauntlet = {
+      weekend_key: fridayKey,
+      weekend_label: gauntletWeekendLabel(fridayKey),
+      status: "champion",
+      headline: `${handle} — Gauntlet Champion`,
+      detail: `Final won${finalDuel ? ` vs ${finalDuel.opponent} (BOT)` : ""}${score ? `, ${score}` : ""}. Champion bonus stamped on the entry: ${gauntletEntry.bonusCoins} coins.`,
+      bonus_coins: gauntletEntry.bonusCoins,
+    };
+  } else if (gauntletEntry.status === "eliminated" || gauntletEntry.status === "expired") {
+    const round = Math.min(gauntletEntry.eliminatedRound ?? 0, 2);
+    const roundLabel = (GAUNTLET_ROUND_LABELS[round] ?? "Quarterfinal").toLowerCase();
+    const roundDuelId = gauntletDuelIds(gauntletEntry)[round];
+    const roundDuel = roundDuelId != null ? duelById.get(roundDuelId) : undefined;
+    const score = roundDuel ? duelScoreLabel(roundDuel) : null;
+    gauntlet = {
+      weekend_key: fridayKey,
+      weekend_label: gauntletWeekendLabel(fridayKey),
+      status: gauntletEntry.status,
+      headline:
+        gauntletEntry.status === "eliminated"
+          ? `Run ended in the ${roundLabel}`
+          : `Run expired in the ${roundLabel}`,
+      detail: `${gauntletEntry.status === "eliminated" ? `Lost the ${roundLabel}` : `Unfinished at Sunday midnight in the ${roundLabel}`}${roundDuel ? ` vs ${roundDuel.opponent} (BOT)` : ""}${score ? `, ${score}` : ""}. No champion is named — only your bracket path is tracked, so the record can't prove one.`,
+      bonus_coins: gauntletEntry.bonusCoins,
+    };
+  } else {
+    gauntlet = {
+      weekend_key: fridayKey,
+      weekend_label: gauntletWeekendLabel(fridayKey),
+      status: "active",
+      headline: "Run still marked active on the record",
+      detail: `The ${gauntletWeekendLabel(fridayKey)} entry hasn't reconciled to a final state yet, so no result is claimed here.`,
+      bonus_coins: gauntletEntry.bonusCoins,
+    };
+  }
+
+  // --- Division outcome (judged history only, never guessed) ---
+  const judged = divisionHistoryRows.find((h) => h.weekKey === weekKey);
+  const anchorWeekKey = divisionStateRows[0]?.anchorWeekKey ?? null;
+  const division: WeekRecapResponse["division"] = judged
+    ? {
+        judged: true,
+        headline: `${judged.toDivision} — ${
+          judged.outcome === "promoted"
+            ? "promoted"
+            : judged.outcome === "demoted"
+              ? "relegated"
+              : "stayed"
+        }`,
+        detail: `#${judged.rank} of 7 · best-5 score ${recapNum(judged.points)} pts · ${judged.finishedDuels} finished duel${judged.finishedDuels === 1 ? "" : "s"}${judged.fromDivision !== judged.toDivision ? ` · ${judged.fromDivision} → ${judged.toDivision}` : ""}. ${judged.detail}`,
+        from_division: judged.fromDivision,
+        to_division: judged.toDivision,
+        outcome: judged.outcome,
+        rank: judged.rank,
+        points: judged.points,
+        finished_duels: judged.finishedDuels,
+      }
+    : {
+        judged: false,
+        headline: "No judged division outcome",
+        detail:
+          anchorWeekKey == null
+            ? "The division ladder has no judged history on record, so no outcome is claimed for this week."
+            : weekKey < anchorWeekKey
+              ? `The ladder started judging with the week of ${divisionWeekLabel(anchorWeekKey)} — weeks before that were never judged, so no outcome is claimed for this week.`
+              : "No judged history row exists for this week yet, so no outcome is claimed here.",
+        from_division: null,
+        to_division: null,
+        outcome: null,
+        rank: null,
+        points: null,
+        finished_duels: null,
+      };
+
+  // --- Weekly awards (only when the data qualifies) ---
+  const awards: WeekRecapResponse["awards"] = [];
+  const winnerOf = (d: DuelRow) =>
+    d.winner === "you"
+      ? { name: handle, you: true }
+      : { name: d.opponent, you: false };
+  const loserOf = (d: DuelRow) =>
+    d.winner === "you"
+      ? { name: d.opponent, you: false }
+      : { name: handle, you: true };
+
+  // Margin awards: points basis when the week's finished duels
+  // carry points, else score basis. The two scales never mix.
+  const pointsDuels = finished.filter(
+    (d) => d.yourPoints != null && d.oppPoints != null,
+  );
+  const scoreDuels = finished.filter(
+    (d) => d.yourScore != null && d.oppScore != null,
+  );
+  const marginBasis: "points" | "score" | null =
+    pointsDuels.length > 0 ? "points" : scoreDuels.length > 0 ? "score" : null;
+  if (marginBasis) {
+    const candidates = (marginBasis === "points" ? pointsDuels : scoreDuels).map(
+      (d) => ({
+        duel: d,
+        margin:
+          Math.round(
+            Math.abs(
+              marginBasis === "points"
+                ? (d.yourPoints ?? 0) - (d.oppPoints ?? 0)
+                : (d.yourScore ?? 0) - (d.oppScore ?? 0),
+            ) * 10,
+          ) / 10,
+      }),
+    );
+    const marginUnit = marginBasis === "points" ? "points" : "score points";
+    const marginDetail = (c: (typeof candidates)[number]) => {
+      const w = winnerOf(c.duel);
+      const l = loserOf(c.duel);
+      const day = c.duel.completedAt
+        ? recapDayLabel(detroitDayKey(c.duel.completedAt))
+        : "";
+      return `${playerLabel(w.name, w.you)} beat ${playerLabel(l.name, l.you)} by ${recapNum(c.margin)} ${marginUnit} (duel #${c.duel.id}${day ? `, ${day}` : ""})`;
+    };
+    const biggest = Math.max(...candidates.map((c) => c.margin));
+    if (biggest > 0) {
+      const tied = candidates.filter((c) => c.margin === biggest);
+      awards.push({
+        key: "blowout",
+        title: "Biggest Blowout",
+        headline: [
+          ...new Set(
+            tied.map((c) => {
+              const w = winnerOf(c.duel);
+              return playerLabel(w.name, w.you);
+            }),
+          ),
+        ].join(" · "),
+        detail: `${tied.map(marginDetail).join("; ")}. ${marginBasis === "points" ? "Points margin" : "Score margin — no points stored on that week's finished duels"}.`,
+        value_label: `${recapNum(biggest)} ${marginBasis === "points" ? "pts" : "score"}`,
+      });
+    }
+    // Closest needs at least two comparable duels — with one duel
+    // there is no "closest" to name beyond the blowout itself.
+    if (candidates.length >= 2) {
+      const closest = Math.min(...candidates.map((c) => c.margin));
+      const tied = candidates.filter((c) => c.margin === closest);
+      awards.push({
+        key: "closest",
+        title: "Closest Duel",
+        headline: [
+          ...new Set(
+            tied.map((c) => {
+              const w = winnerOf(c.duel);
+              return playerLabel(w.name, w.you);
+            }),
+          ),
+        ].join(" · "),
+        detail: `${tied.map(marginDetail).join("; ")}. ${marginBasis === "points" ? "Points margin" : "Score margin — no points stored on that week's finished duels"}.`,
+        value_label: `${recapNum(closest)} ${marginBasis === "points" ? "pts" : "score"}`,
+      });
+    }
+  }
+
+  // Top Coin Mover: net pot-stake coins. Free duels net 0;
+  // bounties and house bonuses never enter this number.
+  const netByPlayer = new Map<string, { name: string; you: boolean; net: number }>();
+  const addNet = (name: string, you: boolean, delta: number) => {
+    const key = you ? "__you" : name.trim().toLowerCase();
+    const row = netByPlayer.get(key) ?? { name, you, net: 0 };
+    row.net += delta;
+    netByPlayer.set(key, row);
+  };
+  for (const d of finished) {
+    if (d.kind === "comeback" || d.kind === "title" || d.wager === 0) {
+      addNet(handle, true, 0);
+      addNet(d.opponent, false, 0);
+      continue;
+    }
+    const botStake = d.opponentEscrow > 0 ? d.opponentEscrow : d.wager;
+    if (d.winner === "you") {
+      addNet(handle, true, botStake);
+      addNet(d.opponent, false, -botStake);
+    } else {
+      addNet(handle, true, -d.wager);
+      addNet(d.opponent, false, d.wager);
+    }
+  }
+  const netRows = [...netByPlayer.values()];
+  const topNet = netRows.length ? Math.max(...netRows.map((r) => r.net)) : 0;
+  if (topNet > 0) {
+    const tied = netRows.filter((r) => r.net === topNet);
+    awards.push({
+      key: "coin_mover",
+      title: "Top Coin Mover",
+      headline: tied.map((r) => playerLabel(r.name, r.you)).join(" · "),
+      detail: `Net ${recapSigned(topNet)} wager coins across that week's finished duels — pot stakes only; bounties and house bonuses excluded.${tied.length > 1 ? " Tied." : ""}`,
+      value_label: `${recapSigned(topNet)} coins`,
+    });
+  }
+
+  // Most Duel Wins, ties named honestly, omitted on zero wins.
+  const winsByPlayer = new Map<string, { name: string; you: boolean; wins: number; finished: number }>();
+  for (const d of finished) {
+    const sides = [
+      { name: handle, you: true, won: d.winner === "you" },
+      { name: d.opponent, you: false, won: d.winner === "opponent" },
+    ];
+    for (const s of sides) {
+      const key = s.you ? "__you" : s.name.trim().toLowerCase();
+      const row = winsByPlayer.get(key) ?? { name: s.name, you: s.you, wins: 0, finished: 0 };
+      row.finished += 1;
+      if (s.won) row.wins += 1;
+      winsByPlayer.set(key, row);
+    }
+  }
+  const winRows = [...winsByPlayer.values()];
+  const topWins = winRows.length ? Math.max(...winRows.map((r) => r.wins)) : 0;
+  if (topWins > 0) {
+    const tied = winRows.filter((r) => r.wins === topWins);
+    awards.push({
+      key: "most_wins",
+      title: "Most Duel Wins",
+      headline: tied.map((r) => playerLabel(r.name, r.you)).join(" · "),
+      detail: `${tied
+        .map(
+          (r) =>
+            `${playerLabel(r.name, r.you)}: ${r.wins} win${r.wins === 1 ? "" : "s"} in ${r.finished} finished duel${r.finished === 1 ? "" : "s"}`,
+        )
+        .join("; ")} that week.${tied.length > 1 ? " Tied." : ""}`,
+      value_label: `${topWins} win${topWins === 1 ? "" : "s"}`,
+    });
+  }
+
+  // --- Kass's week line (ledger reconciles row for row) ---
+  const weekLedger = ledgerRows.filter((t) => inWeek(detroitDayKey(t.createdAt)));
+  const coinsIn = weekLedger.filter((t) => t.amount > 0).reduce((s, t) => s + t.amount, 0);
+  const coinsOut = weekLedger.filter((t) => t.amount < 0).reduce((s, t) => s - t.amount, 0);
+  const weekPicks = pickRows.filter((p) => inWeek(p.dayKey));
+  const settledPicks = weekPicks.filter((p) => p.settledAt != null);
+
+  // --- Next-week preview strip (from the live record) ---
+  const latestSeason = seasonRows[seasonRows.length - 1];
+  const seasonPreview = latestSeason
+    ? {
+        season: latestSeason.id,
+        end_day: latestSeason.endDayKey,
+        end_label: recapDayLabel(latestSeason.endDayKey),
+        days_left_including_today:
+          todayKey <= latestSeason.endDayKey
+            ? Math.round(
+                (Date.parse(`${latestSeason.endDayKey}T00:00:00Z`) -
+                  Date.parse(`${todayKey}T00:00:00Z`)) /
+                  86400000,
+              ) + 1
+            : 0,
+        ended: todayKey > latestSeason.endDayKey,
+      }
+    : null;
+  const title = titleRows[0];
+  const defensePreview =
+    title && title.beltHolderKind === "you" && title.defenseDueAt
+      ? {
+          due_label: recapDayLabel(detroitDayKey(title.defenseDueAt)),
+          deadline_label: title.defenseDeadlineAt
+            ? recapDayLabel(detroitDayKey(title.defenseDeadlineAt))
+            : null,
+          challenger_name: title.challengerName,
+        }
+      : null;
+  const gauntletWin = gauntletWindow(now);
+
+  return {
+    ok: true,
+    server_now: now.toISOString(),
+    today_key: todayKey,
+    handle,
+    week_key: weekKey,
+    week_label: divisionWeekLabel(weekKey),
+    is_latest_completed: weekKey === latestCompletedKey,
+    weeks,
+    finished_duels: finished.length,
+    void_duels: voidDuels,
+    gauntlet,
+    division,
+    awards,
+    kass: {
+      wins,
+      losses,
+      coins_in: coinsIn,
+      coins_out: coinsOut,
+      coins_net: coinsIn - coinsOut,
+      ledger_rows: weekLedger.length,
+      daily_pick_made: weekPicks.length,
+      daily_pick_correct: settledPicks.filter((p) => p.correct === 1).length,
+      daily_pick_missed: settledPicks.filter((p) => p.correct !== 1).length,
+      daily_pick_unsettled: weekPicks.length - settledPicks.length,
+      daily_pick_reward_coins: settledPicks.reduce((s, p) => s + p.reward, 0),
+      streak_days_now: streak.days,
+      streak_played_today: streak.playedToday,
+      streak_at_risk: streak.atRisk,
+    },
+    preview: {
+      season: seasonPreview,
+      defense: defensePreview,
+      gauntlet: {
+        weekend_label: gauntletWeekendLabel(gauntletWin.fridayKey),
+        phase: gauntletWin.isWeekend ? "open" : "countdown",
+      },
+    },
   };
 }
 
@@ -5861,7 +7859,7 @@ async function computeSeasonPoints(
     if (!inWindow(q.questDate)) continue;
     counts.quest += 1;
     const title =
-      QUEST_POOL.find((p) => p.key === q.questKey)?.title ?? q.questKey;
+      ALL_QUEST_DEFS.find((p) => p.key === q.questKey)?.title ?? q.questKey;
     rawEvents.push({
       at: q.createdAt.getTime(),
       day_key: q.questDate,
@@ -7577,6 +9575,47 @@ export const Actions = {
     },
   }),
 
+  // Avatar Reactions mute (Battle duel surfaces): persists whether
+  // bot reaction bubbles are silenced, on the player card so it
+  // survives reloads and devices. Cosmetic preference only — this
+  // writes one profile column and nothing else: no coins, scores,
+  // positions, or duel state can move here.
+  setBotReactionsMuted: defineAction({
+    description: "Mute or unmute bot avatar-reaction bubbles in duels; the choice persists on the player card.",
+    request: z.object({ muted: z.boolean() }),
+    response: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      muted: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.playerProfile);
+      if (existing.length === 0) {
+        await db.insert(schema.playerProfile).values({
+          id: 1,
+          botReactionsMuted: args.muted ? 1 : 0,
+        });
+      } else {
+        await db
+          .update(schema.playerProfile)
+          .set({
+            botReactionsMuted: args.muted ? 1 : 0,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.playerProfile.id, 1));
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: args.muted
+          ? "Bot reactions muted — rival bubbles stay silent."
+          : "Bot reactions on — rivals can answer your reactions.",
+        muted: args.muted,
+      };
+    },
+  }),
+
   // Cosmetics shop purchase (Profile → Customize sheet): charges the
   // item's flat coin price through the wallet ledger, records
   // ownership forever, and equips the item. Server-enforced end to
@@ -7761,7 +9800,7 @@ export const Actions = {
   // the player card so it survives reloads. Touches nothing else:
   // handle, market, avatar, wallet, and history are left as they were.
   updateIndicatorSettings: defineAction({
-    description: "Save the player's Trade-chart indicator settings (periods, overlay toggles including anchored VWAP and Auto Fibonacci levels with its hourly lookback, active oscillator pane, ATR Risk Planner period/multiplier/risk budget) to the player card.",
+    description: "Save the player's Trade-chart indicator settings (periods, overlay toggles including anchored VWAP, Auto Fibonacci levels with its hourly lookback, Supertrend with its ATR period/multiplier, the Ichimoku Cloud on/off with its Tenkan/Kijun/Senkou periods, and the ADX trend-strength pane on/off with its Wilder period, active oscillator pane, ATR Risk Planner period/multiplier/risk budget) to the player card.",
     request: indicatorSettingsSchema,
     response: okResponse,
     async handler(ctx, args) {
@@ -7787,6 +9826,15 @@ export const Actions = {
         atrRiskCoins: args.atrRiskCoins,
         fibOn: args.fibOn,
         fibLookback: args.fibLookback,
+        stOn: args.stOn,
+        stPeriod: args.stPeriod,
+        stMultiplier: args.stMultiplier,
+        adxOn: args.adxOn,
+        adxPeriod: args.adxPeriod,
+        cloudOn: args.cloudOn,
+        cloudTenkan: args.cloudTenkan,
+        cloudKijun: args.cloudKijun,
+        cloudSenkou: args.cloudSenkou,
       };
       const existing = await db.select().from(schema.playerProfile);
       if (existing.length === 0) {
@@ -7828,7 +9876,7 @@ export const Actions = {
   // is refused with the reason and nothing is stored, so the player
   // deletes one first and is never stuck at the cap.
   saveChartTemplate: defineAction({
-    description: "Save the current Trade-chart setup as a named template (full indicator settings: overlays on/off, oscillator pane, periods, VWAP anchor, Fib lookback). Max 5 saved; reusing a name overwrites that template. Chart state only — no order is placed and no coins move.",
+    description: "Save the current Trade-chart setup as a named template (full indicator settings: overlays on/off, oscillator pane, periods, VWAP anchor, Fib lookback, Supertrend ATR period/multiplier, ADX pane on/off + period). Max 5 saved; reusing a name overwrites that template. Chart state only — no order is placed and no coins move.",
     request: z.object({
       name: z.string().trim().min(1, "Name your template first — a blank name can't be saved.").max(32),
       settings: indicatorSettingsSchema,
@@ -8253,11 +10301,11 @@ export const Actions = {
         price,
         note: `${args.coins} coins in`,
       });
-      const bracketCleared = await clearBracket(ctx);
+      const guardNote = await clearPositionGuards(ctx);
       ctx.invalidateQueries();
       return {
         ok: true,
-        message: `Bought ${qty} BTC with ${args.coins} coins @ $${price.toLocaleString("en-US", { maximumFractionDigits: 2 })}. ${w.balance - args.coins} free coins left.${bracketCleared ? BRACKET_CLEARED_NOTE : ""}`,
+        message: `Bought ${qty} BTC with ${args.coins} coins @ $${price.toLocaleString("en-US", { maximumFractionDigits: 2 })}. ${w.balance - args.coins} free coins left.${guardNote}`,
       };
     },
   }),
@@ -8353,13 +10401,13 @@ export const Actions = {
         price,
         note: `${credit} coins out`,
       });
-      const bracketCleared = await clearBracket(ctx);
+      const guardNote = await clearPositionGuards(ctx);
       // Crown check: a sale closing is one of its two triggers.
       const crownNote = await runCrownCheck(ctx, "sale_close");
       ctx.invalidateQueries();
       return {
         ok: true,
-        message: `Sold ${qtyToSell} BTC for ${credit} coins @ $${price.toLocaleString("en-US", { maximumFractionDigits: 2 })}. ${w.balance + credit} free coins now.${bracketCleared ? BRACKET_CLEARED_NOTE : ""}${crownNote ? ` ${crownNote}` : ""}`,
+        message: `Sold ${qtyToSell} BTC for ${credit} coins @ $${price.toLocaleString("en-US", { maximumFractionDigits: 2 })}. ${w.balance + credit} free coins now.${guardNote}${crownNote ? ` ${crownNote}` : ""}`,
       };
     },
   }),
@@ -8455,9 +10503,9 @@ export const Actions = {
     },
   }),
 
-  // Real BTC/USD candles from the free Coinbase Exchange public API
-  // (no key). Candles come back as [time, low, high, open, close,
-  // volume] arrays, newest first; we return them oldest-first.
+  // Real BTC/USD candles from Coinbase's free public APIs (no key;
+  // Advanced Trade primary, Exchange fallback — see
+  // fetchBtcCandlesPage). We return them oldest-first.
   getBtcCandles: defineAction({
     description: "Fetch real BTC/USD candles from the free Coinbase public API for the market chart (24H, 7D, or 1M range).",
     request: z.object({
@@ -8476,6 +10524,11 @@ export const Actions = {
     response: z.object({
       ok: z.boolean(),
       message: z.string(),
+      // True only when Coinbase just failed and these are the last
+      // real candles fetched earlier (fetched_at says when) — the
+      // chart labels them instead of passing them off as live.
+      stale: z.boolean(),
+      fetched_at: z.string().nullable(),
       candles: z.array(
         z.object({
           t: z.number(),
@@ -8506,30 +10559,37 @@ export const Actions = {
       // coverage before drawing — never a silently truncated line).
       const fetchPage = async (
         window: { startSec: number; endSec: number } | null,
-      ): Promise<CandleRow[] | null> => {
-        const base = `https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=${granularity}`;
-        const url = window
-          ? `${base}&start=${new Date(window.startSec * 1000).toISOString()}&end=${new Date(window.endSec * 1000).toISOString()}`
-          : base;
-        try {
-          const res = await fetch(url, {
-            headers: { accept: "application/json", "user-agent": "paper-trading-league" },
-          });
-          if (!res.ok) return null;
-          const raw = (await res.json()) as unknown;
-          if (!Array.isArray(raw)) return null;
-          return raw
-            .filter((r): r is number[] => Array.isArray(r) && r.length >= 6 && r.every((n) => typeof n === "number" && Number.isFinite(n)))
-            .map((r) => ({ t: r[0]!, low: r[1]!, high: r[2]!, open: r[3]!, close: r[4]!, volume: r[5]! }));
-        } catch {
-          return null;
-        }
+      ): Promise<CandlePageResult> => {
+        // No window = the newest page: the last 300 candles ending
+        // now (the still-forming candle included, as before).
+        const endSec = window ? window.endSec : Math.floor(Date.now() / 1000);
+        const startSec = window
+          ? window.startSec
+          : endSec - 300 * granularity;
+        return fetchBtcCandlesPage(granularity, startSec, endSec);
       };
-      const first = await fetchPage(null);
+      const cacheKey = `${args.range}:${want}`;
+      const firstPage = await fetchPage(null);
+      const first = firstPage.candles;
       if (!first || first.length === 0) {
+        const reason = firstPage.error
+          ? ` (${firstPage.error})`
+          : "";
+        const cached = lastGoodCandles.get(cacheKey);
+        if (cached && cached.candles.length >= 2) {
+          return {
+            ok: true,
+            stale: true,
+            fetched_at: cached.fetchedAt,
+            message: `Couldn't reach Coinbase for fresh candles${reason} — showing the last real candles fetched at ${cached.fetchedAt}.`,
+            candles: cached.candles,
+          };
+        }
         return {
           ok: false,
-          message: "Couldn't reach Coinbase for candles — chart shows your stored price instead.",
+          stale: false,
+          fetched_at: null,
+          message: `Couldn't reach Coinbase for candles${reason} — chart shows your stored price instead.`,
           candles: [],
         };
       }
@@ -8558,8 +10618,8 @@ export const Actions = {
           );
           const before = byT.size;
           for (const page of batch) {
-            if (!page) continue;
-            for (const c of page) byT.set(c.t, c);
+            if (!page.candles) continue;
+            for (const c of page.candles) byT.set(c.t, c);
           }
           if (byT.size === before) break;
         }
@@ -8568,9 +10628,11 @@ export const Actions = {
         .sort((a, b) => a.t - b.t)
         .slice(-want);
       if (candles.length === 0) {
-        return { ok: false, message: "Coinbase sent no usable candles — chart shows your stored price instead.", candles: [] };
+        return { ok: false, stale: false, fetched_at: null, message: "Coinbase sent no usable candles — chart shows your stored price instead.", candles: [] };
       }
-      return { ok: true, message: "Coinbase candles loaded.", candles };
+      const fetchedAt = new Date().toISOString();
+      lastGoodCandles.set(cacheKey, { candles, fetchedAt });
+      return { ok: true, stale: false, fetched_at: fetchedAt, message: "Coinbase candles loaded.", candles };
     },
   }),
 
@@ -8618,9 +10680,10 @@ export const Actions = {
       await db
         .delete(schema.positions)
         .where(eq(schema.positions.id, args.id));
-      // Removing the BTC position dissolves its bracket in the
-      // same step — the legs guard a position that no longer exists.
-      if (rows[0]?.symbol === "BTC") await clearBracket(ctx);
+      // Removing the BTC position dissolves its exit guard
+      // (bracket or trailing stop) in the same step — it guards a
+      // position that no longer exists.
+      if (rows[0]?.symbol === "BTC") await clearPositionGuards(ctx);
       ctx.invalidateQueries();
       return { ok: true, message: "Position removed." };
     },
@@ -9126,6 +11189,24 @@ export const Actions = {
             };
           }),
       };
+    },
+  }),
+
+  getDuelReview: defineAction({
+    description: "Read-only lap-by-lap review of a finished duel: score and positions at each 30-second lap mark from the stored tick/trade record, each lap's BTC move and points-gap delta (the six deltas sum exactly to the final points gap), best and costliest laps, and the turning-point replay payload. Duels without a stored lap record return has_lap_data false. Moves no coins and starts nothing.",
+    request: z.object({ duelId: z.number().int().positive() }),
+    response: duelReviewResponse,
+    async handler(ctx, args): Promise<DuelReviewResponse> {
+      return loadDuelReview(ctx, args.duelId);
+    },
+  }),
+
+  getSeriesReview: defineAction({
+    description: "Read-only review of a finished best-of-3 series (title series included), opened from any game of the series: series score, each completed game's score and winner, combined lap deltas across the games with stored lap data reconciling exactly to their summed points gap, the series turning point (largest lap swing, by game and lap), and best/costliest laps. Games without lap data are named and excluded from the lap math; an undecided series or a gauntlet round returns ok false. Moves no coins and starts nothing.",
+    request: z.object({ duelId: z.number().int().positive() }),
+    response: seriesReviewResponse,
+    async handler(ctx, args): Promise<SeriesReviewResponse> {
+      return loadSeriesReview(ctx, args.duelId);
     },
   }),
 
@@ -9763,21 +11844,36 @@ export const Actions = {
   // missed day is seen (that is the freeze applying, exactly once) —
   // it never moves coins and never touches trades or duels.
   getQuestState: defineAction({
-    description: "Load today's three daily quests with live progress from the real trade/duel record, plus the play streak and its freeze status.",
+    description: "Load today's three daily quests (with the day's free swap applied) and this Mon–Sun weekly quest, live progress from the real trade/duel record, plus the play streak and its freeze status.",
     request: z.object({}),
     response: questStateResponse,
     async handler(ctx): Promise<QuestStateResponse> {
       const db = ctx.db<typeof schema>();
       const todayKey = detroitDayKey(new Date());
-      const board = questsForDay(todayKey);
-      const [allTrades, allDuels, claims] = await Promise.all([
-        db.select().from(schema.trades),
-        db.select().from(schema.duels),
-        db
-          .select()
-          .from(schema.questClaims)
-          .where(eq(schema.questClaims.questDate, todayKey)),
-      ]);
+      const { board, rerollUsed } = await effectiveQuestBoard(ctx, todayKey);
+      const weekStart = weekStartKey(todayKey);
+      const weeklyDef = weeklyQuestForWeek(weekStart);
+      const [allTrades, allDuels, claims, allClaims, weeklyClaims] =
+        await Promise.all([
+          db.select().from(schema.trades),
+          db.select().from(schema.duels),
+          db
+            .select()
+            .from(schema.questClaims)
+            .where(eq(schema.questClaims.questDate, todayKey)),
+          db.select().from(schema.questClaims),
+          db
+            .select()
+            .from(schema.weeklyQuestClaims)
+            .where(eq(schema.weeklyQuestClaims.weekStart, weekStart)),
+        ]);
+      const weeklyProgress = weeklyQuestProgress(
+        weeklyDef,
+        weekStart,
+        allTrades,
+        allDuels,
+        allClaims,
+      );
       const todayTrades = allTrades.filter(
         (t) => detroitDayKey(t.createdAt) === todayKey,
       );
@@ -9812,6 +11908,18 @@ export const Actions = {
             claimed: claimedKeys.has(q.key),
           };
         }),
+        reroll_used: rerollUsed,
+        weekly: {
+          key: weeklyDef.key,
+          title: weeklyDef.title,
+          target: weeklyDef.target,
+          progress: weeklyProgress,
+          reward: weeklyDef.reward,
+          complete: weeklyProgress >= weeklyDef.target,
+          claimed: weeklyClaims.length > 0,
+          week_start: weekStart,
+          week_end: addDaysKey(weekStart, 6),
+        },
         streak: {
           days: streak.days,
           played_today: streak.playedToday,
@@ -9820,6 +11928,7 @@ export const Actions = {
           freeze_used_this_week: streak.freezeUsedThisWeek,
           buyback_cost: streak.buybackCost,
           milestone: streak.milestone,
+          perfect_streak: streak.perfectStreak,
         },
       };
     },
@@ -9852,7 +11961,8 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const todayKey = detroitDayKey(new Date());
-      const def = questsForDay(todayKey).find((q) => q.key === args.questKey);
+      const { board } = await effectiveQuestBoard(ctx, todayKey);
+      const def = board.find((q) => q.key === args.questKey);
       if (!def) {
         return { ok: false, message: "That quest isn't on today's board." };
       }
@@ -9908,6 +12018,183 @@ export const Actions = {
       return {
         ok: true,
         message: `Quest complete — +${def.reward} coins for "${def.title}".`,
+      };
+    },
+  }),
+
+  // Swap one unstarted daily quest for a different quest of the same
+  // reward tier — one free reroll per Detroit day. The server
+  // re-derives everything: the quest must be on today's effective
+  // board, unclaimed, and at zero progress (started, completed, and
+  // claimed quests cannot swap), and no reroll row may exist for
+  // today — the quest_rerolls unique index backs that up at the
+  // storage layer. The replacement is a different quest worth the
+  // same coins, never a duplicate of the other two board quests,
+  // and itself at zero progress today, so the swap never hands out
+  // a quest already done. A swap moves no coins and writes no
+  // ledger row; refusals never consume the day's reroll.
+  swapQuest: defineAction({
+    description: "Swap one unstarted daily quest for a different quest of the same reward tier — one free reroll per Detroit day, server-enforced, no coins move.",
+    request: z.object({ questKey: z.string().min(1).max(40) }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const todayKey = detroitDayKey(new Date());
+      const { board, rerollUsed } = await effectiveQuestBoard(ctx, todayKey);
+      const def = board.find((q) => q.key === args.questKey);
+      if (!def) {
+        return { ok: false, message: "That quest isn't on today's board." };
+      }
+      const [allTrades, allDuels, claims] = await Promise.all([
+        db.select().from(schema.trades),
+        db.select().from(schema.duels),
+        db
+          .select()
+          .from(schema.questClaims)
+          .where(eq(schema.questClaims.questDate, todayKey)),
+      ]);
+      if (claims.some((c) => c.questKey === def.key)) {
+        return {
+          ok: false,
+          message: `"${def.title}" is already claimed — claimed quests can't swap.`,
+        };
+      }
+      const todayTrades = allTrades.filter(
+        (t) => detroitDayKey(t.createdAt) === todayKey,
+      );
+      const todayCreated = allDuels.filter(
+        (d) => detroitDayKey(d.createdAt) === todayKey,
+      );
+      const todayCompleted = allDuels.filter(
+        (d) =>
+          d.status === "completed" &&
+          d.completedAt != null &&
+          detroitDayKey(d.completedAt) === todayKey,
+      );
+      const progress = questProgress(
+        def.key,
+        todayTrades,
+        todayCreated,
+        todayCompleted,
+      );
+      if (progress > 0) {
+        return {
+          ok: false,
+          message:
+            progress >= def.target
+              ? `"${def.title}" is already complete — completed quests can't swap. Claim the reward instead.`
+              : `"${def.title}" is already started (${Math.min(progress, def.target)} of ${def.target}) — only unstarted quests can swap.`,
+        };
+      }
+      if (rerollUsed) {
+        return {
+          ok: false,
+          message:
+            "Today's free swap is already used — one swap per day, and a fresh one lands at midnight, Detroit time.",
+        };
+      }
+      const boardKeys = new Set(board.map((q) => q.key));
+      const candidates = ALL_QUEST_DEFS.filter(
+        (q) =>
+          q.reward === def.reward &&
+          !boardKeys.has(q.key) &&
+          questProgress(q.key, todayTrades, todayCreated, todayCompleted) ===
+            0,
+      );
+      if (candidates.length === 0) {
+        return {
+          ok: false,
+          message: `No fresh ${def.reward}-coin quest to swap into today — your free swap is still yours for another quest.`,
+        };
+      }
+      // Deterministic pick from the day + swapped quest, so the
+      // replacement is stable and never client-chosen.
+      const dayNum = Math.floor(
+        Date.parse(`${todayKey}T00:00:00Z`) / 86400000,
+      );
+      let seed = (dayNum ^ 0x85ebca6b) >>> 0;
+      for (const ch of def.key) {
+        seed = ((seed * 31) ^ ch.charCodeAt(0)) >>> 0;
+      }
+      const replacement =
+        candidates[seed % candidates.length] ?? candidates[0]!;
+      await db.insert(schema.questRerolls).values({
+        questDate: todayKey,
+        fromKey: def.key,
+        toKey: replacement.key,
+      });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Swapped — "${def.title}" is out, "${replacement.title}" is in, same ${def.reward} coins. No coins moved.`,
+      };
+    },
+  }),
+
+  // Claim this Mon–Sun weekly quest's coin reward. The server
+  // re-derives the week's quest and recounts in-window progress
+  // from the real record; the claim row is written first (its
+  // unique index makes a second claim for the week impossible),
+  // then the reward pays through the wallet ledger exactly once.
+  // Past weeks are never claimable — an unclaimed week expires.
+  claimWeeklyQuest: defineAction({
+    description: "Claim this Mon–Sun weekly quest's coin reward, paid into the wallet through the ledger (once per week, server-verified from the in-window record).",
+    request: z.object({}),
+    response: okResponse,
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const todayKey = detroitDayKey(new Date());
+      const weekStart = weekStartKey(todayKey);
+      const def = weeklyQuestForWeek(weekStart);
+      const existing = await db
+        .select()
+        .from(schema.weeklyQuestClaims)
+        .where(eq(schema.weeklyQuestClaims.weekStart, weekStart));
+      if (existing.length > 0) {
+        return {
+          ok: false,
+          message: "Already claimed — the weekly quest pays out once a week.",
+        };
+      }
+      const [allTrades, allDuels, allClaims] = await Promise.all([
+        db.select().from(schema.trades),
+        db.select().from(schema.duels),
+        db.select().from(schema.questClaims),
+      ]);
+      const progress = weeklyQuestProgress(
+        def,
+        weekStart,
+        allTrades,
+        allDuels,
+        allClaims,
+      );
+      if (progress < def.target) {
+        return {
+          ok: false,
+          message: `Not there yet — ${Math.min(progress, def.target)} of ${def.target} on "${def.title}". Only this week's record counts.`,
+        };
+      }
+      const walletRows = await db.select().from(schema.wallet);
+      const w = walletRows[0];
+      if (!w) return { ok: false, message: "Wallet not initialized." };
+      await db.insert(schema.weeklyQuestClaims).values({
+        weekStart,
+        questKey: def.key,
+        reward: def.reward,
+      });
+      await db
+        .update(schema.wallet)
+        .set({ balance: w.balance + def.reward })
+        .where(eq(schema.wallet.id, w.id));
+      await db.insert(schema.walletTxns).values({
+        type: "weekly_quest_reward",
+        amount: def.reward,
+        label: `Weekly quest reward — ${def.title}`,
+      });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Weekly quest complete — +${def.reward} coins for "${def.title}".`,
       };
     },
   }),
@@ -11030,12 +13317,12 @@ export const Actions = {
           price,
           note: `${order.coins} coins in`,
         });
-        const bracketCleared = await clearBracket(ctx);
+        const guardNote = await clearPositionGuards(ctx);
         ctx.invalidateQueries();
         return {
           filled: true,
           cancelled: false,
-          message: `Limit buy filled — bought ${qty} BTC with ${order.coins} coins @ ${priceLabel} (your ${levelLabel} level was touched). ${w.balance - order.coins} free coins left.${bracketCleared ? BRACKET_CLEARED_NOTE : ""}`,
+          message: `Limit buy filled — bought ${qty} BTC with ${order.coins} coins @ ${priceLabel} (your ${levelLabel} level was touched). ${w.balance - order.coins} free coins left.${guardNote}`,
           price,
           ...base,
         };
@@ -11102,13 +13389,13 @@ export const Actions = {
         price,
         note: `${order.coins} coins out`,
       });
-      const bracketCleared = await clearBracket(ctx);
+      const guardNote = await clearPositionGuards(ctx);
       const crownNote = await runCrownCheck(ctx, "sale_close");
       ctx.invalidateQueries();
       return {
         filled: true,
         cancelled: false,
-        message: `Limit sell filled — sold ${qtyToSell} BTC for ${order.coins} coins @ ${priceLabel} (your ${levelLabel} level was touched). ${w.balance + order.coins} free coins now.${bracketCleared ? BRACKET_CLEARED_NOTE : ""}${crownNote ? ` ${crownNote}` : ""}`,
+        message: `Limit sell filled — sold ${qtyToSell} BTC for ${order.coins} coins @ ${priceLabel} (your ${levelLabel} level was touched). ${w.balance + order.coins} free coins now.${guardNote}${crownNote ? ` ${crownNote}` : ""}`,
         price,
         ...base,
       };
@@ -11203,6 +13490,17 @@ export const Actions = {
           ok: false,
           message:
             "This position already has a bracket — one bracket per position. Cancel it from the orders list first if you want different levels. Nothing changed.",
+        };
+      }
+      // Never two exit systems racing: a trailing stop already
+      // guards this position, so a bracket is refused until the
+      // trailing stop is cancelled.
+      const trailing = await db.select().from(schema.trailingStops);
+      if (trailing.length > 0) {
+        return {
+          ok: false,
+          message:
+            "A trailing stop already guards this position — a bracket and a trailing stop can't run at the same time. Cancel the trailing stop from the orders list first if you want a bracket instead. Nothing was set.",
         };
       }
       const entry = pos.avgCost;
@@ -11451,6 +13749,496 @@ export const Actions = {
         price,
         coins: credit,
         ...base,
+      };
+    },
+  }),
+
+  // ---------- BTC/USD trailing stop (Trade tab) ----------
+  // A sell-side trailing stop on the open BTC position: the stop
+  // starts at live spot × (1 − trail), ratchets up only when the
+  // live spot makes a new high since set, and never moves down.
+  // High-water mark and stop persist server-side, so a reload
+  // shows the ratcheted stop, never a reset one. Touch (live spot
+  // at or below the stop) closes the WHOLE position at the real
+  // live price exactly once — deleting the row IS the claim, same
+  // market close-all math as the OCO bracket. One trailing stop
+  // per position, and never alongside a bracket: the two create
+  // actions refuse each other, so two exit systems never race.
+  // Any other position-changing trade dissolves the stop in the
+  // same step (clearPositionGuards); a cancelled stop never fires.
+
+  getTrailingStop: defineAction({
+    description: "Get the player's active trailing stop on the open BTC position (trail percent, high-water mark, current stop price, entry and qty snapshots, set time), or null when no trailing stop is set.",
+    request: z.object({}),
+    response: z.object({
+      trailing_stop: z
+        .object({
+          id: z.number(),
+          trail_pct: z.number(),
+          high_water: z.number(),
+          stop_price: z.number(),
+          entry_price: z.number(),
+          qty: z.number(),
+          created_at: z.string(),
+          updated_at: z.string(),
+        })
+        .nullable(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.trailingStops)
+        .orderBy(asc(schema.trailingStops.id));
+      const t = rows[0];
+      if (!t) return { trailing_stop: null };
+      return {
+        trailing_stop: {
+          id: t.id,
+          trail_pct: t.trailPct,
+          high_water: t.highWater,
+          stop_price: t.stopPrice,
+          entry_price: t.entryPrice,
+          qty: t.qty,
+          created_at: t.createdAt.toISOString(),
+          updated_at: t.updatedAt.toISOString(),
+        },
+      };
+    },
+  }),
+
+  createTrailingStop: defineAction({
+    description: "Attach a sell-side trailing stop to the open BTC position: the initial stop is the live Coinbase spot times (1 minus the trail percent), then it ratchets up behind new highs and never moves down; a touch closes the whole position at the live price. One trailing stop per position, refused while an OCO bracket is active or with no open position.",
+    request: z.object({
+      trailPct: z.number().min(0.1).max(10),
+    }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const trailPct = Math.round(args.trailPct * 100) / 100;
+      const posRows = await db
+        .select()
+        .from(schema.positions)
+        .where(eq(schema.positions.symbol, "BTC"));
+      const pos = posRows[0];
+      if (!pos || pos.qty <= 0) {
+        return {
+          ok: false,
+          message:
+            "No open BTC position — a trailing stop protects a position you're holding. Buy BTC first, then set the trailing stop. Nothing was set.",
+        };
+      }
+      const existing = await db.select().from(schema.trailingStops);
+      if (existing.length > 0) {
+        return {
+          ok: false,
+          message:
+            "This position already has a trailing stop — one trailing stop per position. Cancel it from the orders list first if you want a different trail. Nothing changed.",
+        };
+      }
+      const bracket = await db.select().from(schema.bracketOrders);
+      if (bracket.length > 0) {
+        return {
+          ok: false,
+          message:
+            "An OCO bracket already guards this position — a trailing stop and a bracket can't run at the same time. Cancel the bracket from the orders list first if you want a trailing stop instead. Nothing was set.",
+        };
+      }
+      // The initial stop is set from the server's own live Coinbase
+      // spot read — never a client-supplied price.
+      const spot = await fetchBtcSpotPrice();
+      if (spot == null) {
+        return {
+          ok: false,
+          message:
+            "Couldn't reach Coinbase for the live BTC price — a trailing stop is set from the live price, so nothing was set. Try again in a moment.",
+        };
+      }
+      const stopPrice = Math.round(spot * (1 - trailPct / 100) * 100) / 100;
+      const spotLabel = `$${spot.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      const stopLabel = `$${stopPrice.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      await db.insert(schema.trailingStops).values({
+        trailPct,
+        highWater: spot,
+        stopPrice,
+        entryPrice: pos.avgCost,
+        qty: pos.qty,
+      });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Trailing stop set — ${trailPct}% trail from the live price ${spotLabel}, so your stop starts at ${stopLabel}. It follows price up and never moves down; if BTC falls ${trailPct}% from its high since now, the whole position sells at the live price.`,
+      };
+    },
+  }),
+
+  deleteTrailingStop: defineAction({
+    description: "Cancel the active trailing stop by id. The stop clears at once and can never fire.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.trailingStops)
+        .where(eq(schema.trailingStops.id, args.id));
+      const t = rows[0];
+      if (!t) {
+        return { ok: false, message: "That trailing stop is already gone." };
+      }
+      await db
+        .delete(schema.trailingStops)
+        .where(eq(schema.trailingStops.id, args.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Trailing stop cancelled — the ${t.trailPct}% trail (stop $${t.stopPrice.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) is cleared and will never fire.`,
+      };
+    },
+  }),
+
+  // The ratchet claim: the app calls this when its live spot read
+  // passes the stored high-water mark. The server trusts nothing
+  // the client sends about price — it re-fetches the live spot and
+  // ratchets only when its own read is a new high, moving the stop
+  // to high × (1 − trail) and persisting both. A read at or below
+  // the high changes nothing; the stop never moves down.
+  ratchetTrailingStop: defineAction({
+    description: "Ratchet the trailing stop up behind a new live high: re-fetches the Coinbase spot server-side and, only when it beats the stored high-water mark, raises the high-water mark and the stop (high times 1 minus trail percent) and persists both. Never moves the stop down.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({
+      ratcheted: z.boolean(),
+      high_water: z.number().nullable(),
+      stop_price: z.number().nullable(),
+      price: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.trailingStops)
+        .where(eq(schema.trailingStops.id, args.id));
+      const t = rows[0];
+      if (!t) {
+        return { ratcheted: false, high_water: null, stop_price: null, price: null };
+      }
+      const price = await fetchBtcSpotPrice();
+      if (price == null) {
+        return { ratcheted: false, high_water: t.highWater, stop_price: t.stopPrice, price: null };
+      }
+      if (price <= t.highWater) {
+        return { ratcheted: false, high_water: t.highWater, stop_price: t.stopPrice, price };
+      }
+      const stopPrice = Math.round(price * (1 - t.trailPct / 100) * 100) / 100;
+      await db
+        .update(schema.trailingStops)
+        .set({ highWater: price, stopPrice, updatedAt: new Date() })
+        .where(eq(schema.trailingStops.id, t.id));
+      ctx.invalidateQueries();
+      return { ratcheted: true, high_water: price, stop_price: stopPrice, price };
+    },
+  }),
+
+  // The touch claim, mirroring fillBracketLeg: the app calls this
+  // when its live spot read is at or below the stop. The server
+  // re-fetches the live spot itself: a read above the high-water
+  // mark ratchets instead of filling; a read above the stop is
+  // not-yet-touched; a read at or below the stop deletes the row
+  // (the claim — exactly once, a second claim finds nothing) and
+  // closes the whole position at that live price with the market
+  // close-all math. A position already gone or changed since set
+  // cancels the stop with the reason — never a second close.
+  fillTrailingStop: defineAction({
+    description: "Fill the trailing stop once against the live Coinbase spot: re-fetches the price server-side, ratchets instead if it made a new high, and when the price is at or below the stop closes the whole BTC position at that price with the market close-all math and removes the stop. Reports filled / cancelled / not-yet-touched.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({
+      filled: z.boolean(),
+      cancelled: z.boolean(),
+      message: z.string(),
+      stop_price: z.number().nullable(),
+      price: z.number().nullable(),
+      coins: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.trailingStops)
+        .where(eq(schema.trailingStops.id, args.id));
+      const t = rows[0];
+      if (!t) {
+        return {
+          filled: false,
+          cancelled: false,
+          message: "",
+          stop_price: null,
+          price: null,
+          coins: null,
+        };
+      }
+      const base = { stop_price: t.stopPrice };
+      const price = await fetchBtcSpotPrice();
+      if (price == null) {
+        return { filled: false, cancelled: false, message: "", price: null, coins: null, ...base };
+      }
+      // A new high ratchets the stop up — it can never also be a
+      // touch, because the stop sits a full trail below the high.
+      if (price > t.highWater) {
+        const stopPrice = Math.round(price * (1 - t.trailPct / 100) * 100) / 100;
+        await db
+          .update(schema.trailingStops)
+          .set({ highWater: price, stopPrice, updatedAt: new Date() })
+          .where(eq(schema.trailingStops.id, t.id));
+        ctx.invalidateQueries();
+        return { filled: false, cancelled: false, message: "", price, coins: null, stop_price: stopPrice };
+      }
+      if (price > t.stopPrice) {
+        return { filled: false, cancelled: false, message: "", price, coins: null, ...base };
+      }
+      // Same anti-abuse cap as the market ticket and bracket fill.
+      const [recentTrades, recentDuelTrades] = await Promise.all([
+        db.select().from(schema.trades),
+        db.select().from(schema.duelTrades),
+      ]);
+      const tradesLastHour =
+        recentTrades.filter((x) => Date.now() - x.createdAt.getTime() < 3600_000).length +
+        recentDuelTrades.filter(
+          (x) => x.side === "you" && Date.now() - x.createdAt.getTime() < 3600_000,
+        ).length;
+      if (tradesLastHour >= 60) {
+        return { filled: false, cancelled: false, message: "", price, coins: null, ...base };
+      }
+      const stopLabel = `$${t.stopPrice.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      const priceLabel = `$${price.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+      const walletRows = await db.select().from(schema.wallet);
+      const w = walletRows[0];
+      if (!w) {
+        return { filled: false, cancelled: false, message: "", price, coins: null, ...base };
+      }
+      // Claim first: the row is gone before the close writes, so
+      // no second claim can ever execute this stop again.
+      await db
+        .delete(schema.trailingStops)
+        .where(eq(schema.trailingStops.id, t.id));
+      const posRows = await db
+        .select()
+        .from(schema.positions)
+        .where(eq(schema.positions.symbol, "BTC"));
+      const pos = posRows[0];
+      if (!pos || pos.qty <= 0) {
+        ctx.invalidateQueries();
+        return {
+          filled: false,
+          cancelled: true,
+          message: `Trailing stop cancelled — BTC fell to your stop ${stopLabel}, but there's no open BTC position left to close (it was closed another way), so nothing was sold.`,
+          price,
+          coins: null,
+          ...base,
+        };
+      }
+      if (
+        Math.abs(pos.avgCost - t.entryPrice) > 0.005 ||
+        Math.abs(pos.qty - t.qty) > 1e-8
+      ) {
+        ctx.invalidateQueries();
+        return {
+          filled: false,
+          cancelled: true,
+          message: `Trailing stop cancelled — your BTC position changed since this stop was set (its entry or size no longer matches the position the stop guarded), so nothing was sold. Set a fresh trailing stop on the position you hold now.`,
+          price,
+          coins: null,
+          ...base,
+        };
+      }
+      const credit = Math.round(pos.qty * price);
+      if (credit <= 0) {
+        ctx.invalidateQueries();
+        return {
+          filled: false,
+          cancelled: true,
+          message: `Trailing stop cancelled — your BTC position is worth less than 1 coin at the live price, so nothing was sold.`,
+          price,
+          coins: null,
+          ...base,
+        };
+      }
+      await db.delete(schema.positions).where(eq(schema.positions.id, pos.id));
+      await db
+        .update(schema.wallet)
+        .set({ balance: w.balance + credit })
+        .where(eq(schema.wallet.id, w.id));
+      await db.insert(schema.walletTxns).values({
+        type: "trade_sell",
+        amount: credit,
+        label: `Trailing stop filled — closed BTC for ${credit} coins @ ${priceLabel} (${t.trailPct}% trail, stop ${stopLabel})`,
+      });
+      await db.insert(schema.trades).values({
+        symbol: "BTC",
+        side: "sell",
+        qty: pos.qty,
+        price,
+        note: `Trailing stop · ${credit} coins out`,
+      });
+      const crownNote = await runCrownCheck(ctx, "sale_close");
+      ctx.invalidateQueries();
+      return {
+        filled: true,
+        cancelled: false,
+        message: `Trailing stop filled — BTC fell ${t.trailPct}% from its high to your stop ${stopLabel} and your whole position closed at the live price ${priceLabel} for ${credit} coins. ${w.balance + credit} free coins now.${crownNote ? ` ${crownNote}` : ""}`,
+        price,
+        coins: credit,
+        ...base,
+      };
+    },
+  }),
+
+  // ---------- Chart drawings (Trade tab) ----------
+  // Horizontal rays and trendlines anchored to real candle closes
+  // (time + price), persisted server-side, max 5. A local chart
+  // job only: drawings place no orders and move no coins, and no
+  // trade, duel, or coin code path ever reads them.
+
+  getChartDrawings: defineAction({
+    description: "Get the player's saved chart drawings (horizontal rays and trendlines with time and price anchors), oldest first. Drawings are chart annotations only — they place no orders and move no coins.",
+    request: z.object({}),
+    response: z.object({
+      drawings: z.array(
+        z.object({
+          id: z.number(),
+          kind: z.enum(["ray", "trendline"]),
+          t1: z.number(),
+          p1: z.number(),
+          t2: z.number().nullable(),
+          p2: z.number().nullable(),
+          created_at: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.chartDrawings)
+        .orderBy(asc(schema.chartDrawings.id));
+      return {
+        drawings: rows.map((d) => ({
+          id: d.id,
+          kind: d.kind,
+          t1: d.t1,
+          p1: d.p1,
+          t2: d.t2,
+          p2: d.p2,
+          created_at: d.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  createChartDrawing: defineAction({
+    description: "Save one chart drawing anchored to real candle closes: a horizontal ray (one time and price anchor, runs right) or a trendline (two anchors, extended right). Max 5 drawings; a sixth is refused. Drawings place no orders and move no coins.",
+    request: z.object({
+      kind: z.enum(["ray", "trendline"]),
+      t1: z.number().int().positive(),
+      p1: z.number().positive().max(10_000_000),
+      t2: z.number().int().positive().optional(),
+      p2: z.number().positive().max(10_000_000).optional(),
+    }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.chartDrawings);
+      if (rows.length >= 5) {
+        return {
+          ok: false,
+          message:
+            "You already have 5 drawings — that's the max. Delete one from the Draw list (or tap its tag on the chart) before drawing another. Nothing was added.",
+        };
+      }
+      const p1 = Math.round(args.p1 * 100) / 100;
+      const p1Label = `$${p1.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      if (args.kind === "trendline") {
+        if (args.t2 == null || args.p2 == null) {
+          return {
+            ok: false,
+            message: "A trendline needs two candle anchors — tap a second candle to finish it. Nothing was added.",
+          };
+        }
+        if (args.t2 === args.t1) {
+          return {
+            ok: false,
+            message: "Those are the same candle — a trendline needs two different candles. Tap another candle. Nothing was added.",
+          };
+        }
+        const p2 = Math.round(args.p2 * 100) / 100;
+        const p2Label = `$${p2.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        await db.insert(schema.chartDrawings).values({
+          kind: "trendline",
+          t1: args.t1,
+          p1,
+          t2: args.t2,
+          p2,
+        });
+        ctx.invalidateQueries();
+        return {
+          ok: true,
+          message: `Trendline drawn through ${p1Label} and ${p2Label}, extended right. Drawing only — no order placed, no coins moved.`,
+        };
+      }
+      await db.insert(schema.chartDrawings).values({
+        kind: "ray",
+        t1: args.t1,
+        p1,
+        t2: null,
+        p2: null,
+      });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Horizontal ray drawn at ${p1Label}, running right from that candle. Drawing only — no order placed, no coins moved.`,
+      };
+    },
+  }),
+
+  deleteChartDrawing: defineAction({
+    description: "Delete one saved chart drawing by id. The line clears from the chart at once.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.chartDrawings)
+        .where(eq(schema.chartDrawings.id, args.id));
+      const d = rows[0];
+      if (!d) {
+        return { ok: false, message: "That drawing is already gone." };
+      }
+      await db
+        .delete(schema.chartDrawings)
+        .where(eq(schema.chartDrawings.id, args.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `${d.kind === "ray" ? "Horizontal ray" : "Trendline"} at $${d.p1.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} deleted.`,
+      };
+    },
+  }),
+
+  clearChartDrawings: defineAction({
+    description: "Delete every saved chart drawing at once. The chart lines all clear; no orders or coins are affected.",
+    request: z.object({}),
+    response: okResponse,
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.chartDrawings);
+      if (rows.length === 0) {
+        return { ok: false, message: "No drawings to clear." };
+      }
+      await db.delete(schema.chartDrawings);
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `All ${rows.length} drawing${rows.length === 1 ? "" : "s"} cleared from the chart.`,
       };
     },
   }),
@@ -11832,6 +14620,27 @@ export const Actions = {
     },
   }),
 
+  // ---------- League Record Book (League tab) ----------
+  // The one read behind the League Record Book row and its sheet:
+  // all-time category leaders (biggest pot won, best duel score,
+  // longest win streak, closest duel, biggest blowout, most duel
+  // wins) derived read-only from finished duels against the player
+  // only. Writes nothing, moves no coins, starts no duel.
+  getLeagueRecordBook: defineAction({
+    description: "Derive the League Record Book from finished duels against the player only: all-time category leaders for biggest pot won, best duel score, longest win streak, closest duel and biggest blowout (final-score margins), and most duel wins — holder (bots labeled), value, date, and source duel per entry, ties listed per holder, unqualified categories omitted, void and live duels excluded and counted. Read-only; moves no coins and starts no duel.",
+    request: z.object({}),
+    response: leagueRecordBookResponse,
+    async handler(ctx): Promise<LeagueRecordBookResponse> {
+      const db = ctx.db<typeof schema>();
+      const [profileRows, duelRows] = await Promise.all([
+        db.select().from(schema.playerProfile),
+        db.select().from(schema.duels).orderBy(asc(schema.duels.id)),
+      ]);
+      const handle = profileRows[0]?.handle?.trim() || "You";
+      return leagueRecordBook(duelRows, handle);
+    },
+  }),
+
   // ---------- Weekly Division Ladder (League tab) ----------
   // The one read behind the League Division row, its sheet, and the
   // division badge on the standings row + Profile card. Judges any
@@ -11860,6 +14669,26 @@ export const Actions = {
     response: gauntletStateResponse,
     async handler(ctx): Promise<GauntletStateResponse> {
       return loadGauntletState(ctx);
+    },
+  }),
+
+  // ---------- Week in the League recap (League tab) ----------
+  // The read behind the League recap row + sheet: a completed
+  // Mon–Sun Detroit week (most recent by default, earlier weeks
+  // via week_key) derived read-only from finished duels, the
+  // wallet ledger, Daily Picks, the streak, gauntlet entries, and
+  // judged division history — gauntlet result, division outcome,
+  // qualifying weekly awards only, your week line, and the
+  // next-week preview. Writes nothing, moves no coins; lazy
+  // judging stays with the division/gauntlet/pick reads.
+  getWeekRecap: defineAction({
+    description: "Load the Week in the League recap for a completed Mon–Sun Detroit week (most recent completed by default; pass week_key, a Monday day key, for an earlier completed week): that weekend's gauntlet result (or plain no-entry), the judged division outcome (or plainly none), weekly awards only when the finished-duel record qualifies them (Biggest Blowout, Closest Duel, Top Coin Mover, Most Duel Wins — bots labeled BOT, ties named), your duels W–L, ledger coins in/out/net for the week, Daily Pick record, current streak, and a next-week preview (season end, title defense due if any, next gauntlet Fri–Sun). Read-only; moves no coins and mutates nothing.",
+    request: z.object({
+      week_key: z.string().max(10).optional(),
+    }),
+    response: weekRecapResponse,
+    async handler(ctx, args): Promise<WeekRecapResponse> {
+      return loadWeekRecap(ctx, args.week_key);
     },
   }),
 
@@ -12634,20 +15463,97 @@ export const Actions = {
   // path exists on this action — opening the journal, filtering
   // it, and tapping through to a Coach's Review move no coins.
   getTradeJournal: defineAction({
-    description: "Load the Trade Journal realized-P&L scorecard: closed BTC trades FIFO-matched to their buys (the Coach's Review walk) with coin amounts from the wallet ledger — win rate, profit factor, average, best/worst closed trade, per-Detroit-day realized P&L, and the closed-trade list. Aggregates stay null until 3 closed trades exist; open BTC is excluded. Read-only — moves no coins.",
+    description: "Load the Trade Journal realized-P&L scorecard: closed BTC trades FIFO-matched to their buys (the Coach's Review walk) with coin amounts from the wallet ledger — win rate, profit factor, average, best/worst closed trade, per-Detroit-day realized P&L, and the closed-trade list, each close carrying its saved setup tag / plan-followed / mood / note. Also returns By-setup and plan-followed-vs-not groups (count, win rate, net coins), locked with null aggregates until a group has 3 tagged closes. Scorecard aggregates stay null until 3 closed trades exist; open BTC is excluded. Read-only — moves no coins.",
     request: z.object({}),
     response: tradeJournalResponse,
     async handler(ctx): Promise<TradeJournalResponse> {
       const db = ctx.db<typeof schema>();
-      const [tradeRows, txnRows, positionRows] = await Promise.all([
+      const [tradeRows, txnRows, positionRows, tagRows] = await Promise.all([
         db.select().from(schema.trades).orderBy(asc(schema.trades.id)),
         db.select().from(schema.walletTxns).orderBy(asc(schema.walletTxns.id)),
         db.select().from(schema.positions),
+        db.select().from(schema.journalTradeTags),
       ]);
       const hasOpenBtc = positionRows.some(
         (p) => p.symbol.toUpperCase() === "BTC" && p.qty > 0,
       );
-      return computeTradeJournal(tradeRows, txnRows, hasOpenBtc);
+      return computeTradeJournal(tradeRows, txnRows, hasOpenBtc, tagRows);
+    },
+  }),
+  // Tag (or re-tag) one closed trade in the Journal: setup from the
+  // fixed list, plan followed yes/no, mood from the fixed list, and
+  // a note capped at 140 characters. The request schema refuses any
+  // value outside the lists and any note over the cap — nothing is
+  // stored on a refused save. The sell_id must be a real FIFO
+  // closed trade on the record. Writes only journal_trade_tags:
+  // wallet, ledger, trades, and P&L are never touched.
+  saveJournalTag: defineAction({
+    description: "Save the player's Journal tag on one closed BTC trade (by its sell trade id): setup tag (Trend Follow / Breakout / Dip Buy / Range / News Move / Gut Call), plan followed yes/no, mood (Calm / Confident / FOMO / Tilted / Bored), and a note up to 140 characters. Values outside the fixed lists and notes over the cap are refused and nothing is stored. Annotation only — moves no coins and never rewrites P&L, wallet, or ledger.",
+    request: z.object({
+      sell_id: z.number().int().positive(),
+      setup_tag: z.enum(JOURNAL_SETUP_TAGS),
+      plan_followed: z.boolean(),
+      mood: z.enum(JOURNAL_MOODS),
+      note: z.string().trim().max(JOURNAL_NOTE_MAX),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      sell_id: z.number(),
+      setup_tag: z.enum(JOURNAL_SETUP_TAGS),
+      plan_followed: z.boolean(),
+      mood: z.enum(JOURNAL_MOODS),
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [tradeRows, txnRows] = await Promise.all([
+        db.select().from(schema.trades).orderBy(asc(schema.trades.id)),
+        db.select().from(schema.walletTxns).orderBy(asc(schema.walletTxns.id)),
+      ]);
+      // Full slice list (uncapped): the sell must be a real FIFO
+      // closed trade on the record — an unmatched sell or a buy
+      // id cannot be tagged.
+      const journal = computeTradeJournal(tradeRows, txnRows, false, [], true);
+      const isClosed = journal.slices.some(
+        (s) => s.sell_id === args.sell_id,
+      );
+      if (!isClosed) {
+        throw new Error(
+          "That closed trade isn't on the journal record — nothing was tagged.",
+        );
+      }
+      const now = new Date();
+      const values = {
+        sellId: args.sell_id,
+        setupTag: args.setup_tag,
+        planFollowed: args.plan_followed ? 1 : 0,
+        mood: args.mood,
+        note: args.note,
+        updatedAt: now,
+      };
+      const existing = await db
+        .select()
+        .from(schema.journalTradeTags)
+        .where(eq(schema.journalTradeTags.sellId, args.sell_id));
+      if (existing.length > 0) {
+        await db
+          .update(schema.journalTradeTags)
+          .set(values)
+          .where(eq(schema.journalTradeTags.sellId, args.sell_id));
+      } else {
+        await db
+          .insert(schema.journalTradeTags)
+          .values({ ...values, createdAt: now });
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        sell_id: args.sell_id,
+        setup_tag: args.setup_tag,
+        plan_followed: args.plan_followed,
+        mood: args.mood,
+        note: args.note,
+      };
     },
   }),
   // ---------- Receipts Wall (Profile row → sheet) ----------

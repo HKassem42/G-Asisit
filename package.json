@@ -12,11 +12,13 @@
   "dependencies": {
     "@hatch/space-sdk": "file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz",
     "@tanstack/react-query": "5.100.10",
+    "animejs": "^5.1.0",
     "drizzle-orm": "0.45.2",
     "react": "19.2.5",
     "react-dom": "19.2.5",
     "recharts": "2.15.3",
-    "zod": "4.4.3"
+    "zod": "4.4.3",
+    "zzfx": "^1.4.0"
   },
   "devDependencies": {
     "@types/bun": "1.4.2",

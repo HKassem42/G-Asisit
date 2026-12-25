@@ -345,7 +345,7 @@ export function AvatarFace({
   return (
     <span
       aria-hidden
-      className="grid shrink-0 place-items-center rounded-full"
+      className="avatar-alive grid shrink-0 place-items-center rounded-full"
       style={{
         width: size,
         height: size,

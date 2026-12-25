@@ -61,6 +61,11 @@ export const playerProfile = sqliteTable("player_profile", {
   })
     .notNull()
     .default("pending"),
+  // Avatar Reactions (Battle): 1 = bot reaction bubbles muted.
+  // Cosmetic preference only — no duel, coin, score, or settlement
+  // code path reads this column; it only silences the bot's preset
+  // reply bubble in the duel surfaces.
+  botReactionsMuted: integer("bot_reactions_muted").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -291,6 +296,39 @@ export const duelTicks = sqliteTable("duel_ticks", {
 export const questClaims = sqliteTable("quest_claims", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   questDate: text("quest_date").notNull(), // Detroit day key YYYY-MM-DD
+  questKey: text("quest_key").notNull(),
+  reward: integer("reward").notNull(), // coins paid
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Daily quest reroll: at most one row per Detroit calendar day —
+// the unique index in migration 0035 makes a second swap the same
+// day impossible at the storage layer, on top of the swap action's
+// own check. from_key is the unstarted board quest that was swapped
+// out, to_key its same-reward-tier replacement; the day's effective
+// board is the deterministic daily board with that one substitution.
+// A swap moves no coins and writes no ledger row.
+export const questRerolls = sqliteTable("quest_rerolls", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  questDate: text("quest_date").notNull(), // Detroit day key YYYY-MM-DD
+  fromKey: text("from_key").notNull(),
+  toKey: text("to_key").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Weekly quest reward claims. One row per Mon–Sun Detroit week
+// (week_start is that Monday's day key) — the unique index in
+// migration 0035 makes a second claim for the same week impossible
+// at the storage layer. The reward itself is paid through the
+// wallet ledger (type "weekly_quest_reward"); this table is only
+// the paid-once proof. A week with no row simply expired unclaimed.
+export const weeklyQuestClaims = sqliteTable("weekly_quest_claims", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  weekStart: text("week_start").notNull(), // Monday Detroit day key YYYY-MM-DD
   questKey: text("quest_key").notNull(),
   reward: integer("reward").notNull(), // coins paid
   createdAt: integer("created_at", { mode: "timestamp_ms" })
@@ -867,6 +905,94 @@ export const personalRecordMoments = sqliteTable("personal_record_moments", {
   snapshot: text("snapshot").notNull(), // JSON { key: { value: number|null, tier: number } }
   version: integer("version").notNull().default(1),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---------- Journal trade tags (Trade -> Journal sheet) ----------
+// One row per tagged closed trade, keyed by sell_id — the FIFO
+// closed slice's sell trade id, unique-indexed in migration 0033 —
+// so a tag always lands back on the same closed trade the journal
+// derived, across reloads. setup_tag / mood are the fixed lists
+// the save action validates (Trend Follow / Breakout / Dip Buy /
+// Range / News Move / Gut Call; Calm / Confident / FOMO / Tilted /
+// Bored); plan_followed is 1/0; note is capped at 140 characters
+// by the action's request schema. Annotation only: no coin, wallet,
+// ledger, position, or P&L code path reads this table — tagging a
+// close moves no coins and rewrites nothing it annotates.
+export const journalTradeTags = sqliteTable("journal_trade_tags", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  sellId: integer("sell_id").notNull(),
+  setupTag: text("setup_tag", {
+    enum: [
+      "Trend Follow",
+      "Breakout",
+      "Dip Buy",
+      "Range",
+      "News Move",
+      "Gut Call",
+    ],
+  }).notNull(),
+  planFollowed: integer("plan_followed").notNull(), // 1 = followed, 0 = not
+  mood: text("mood", {
+    enum: ["Calm", "Confident", "FOMO", "Tilted", "Bored"],
+  }).notNull(),
+  note: text("note").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---------- Trailing stop on the open BTC position (Trade tab) ----------
+// At most ONE row exists: the row IS the active trailing stop,
+// attached to the single open BTC position (never alongside an OCO
+// bracket — createTrailingStop / createBracket refuse each other).
+// trail_pct is the trail distance in percent; high_water is the
+// highest live Coinbase spot seen since the stop was set (ratcheted
+// server-side by ratchetTrailingStop, persisted so a reload shows
+// the ratcheted stop, never a reset one); stop_price is always
+// high_water × (1 − trail_pct/100) and only ever moves up. Touch
+// (live spot at or below stop_price) closes the WHOLE position at
+// the real live price exactly once (fillTrailingStop deletes the
+// row as its claim, same market close-all math as the bracket).
+// entry_price / qty snapshot the guarded position; any other
+// position-changing trade dissolves the stop in the same step.
+export const trailingStops = sqliteTable("trailing_stops", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  trailPct: real("trail_pct").notNull(), // percent below the high-water mark
+  highWater: real("high_water").notNull(), // highest live spot since set
+  stopPrice: real("stop_price").notNull(), // high_water × (1 − trail_pct/100)
+  entryPrice: real("entry_price").notNull(), // position avg cost at set time
+  qty: real("qty").notNull(), // position qty at set time
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---------- Chart drawings (Trade tab) ----------
+// Player-drawn chart annotations, max 5 rows (enforced in
+// createChartDrawing). A horizontal ray anchors at one candle
+// (t1 epoch seconds, p1 = that candle's real close) and runs
+// right; a trendline anchors at two candles (t1/p1, t2/p2, both
+// magneted to real closes) and extends right through both points.
+// Anchors are time+price, so a drawing renders at the same prices
+// across the 24H / 7D / 1M ranges and survives reload. Drawings
+// are a local chart job only: no order, coin, or duel code path
+// ever reads this table.
+export const chartDrawings = sqliteTable("chart_drawings", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind", { enum: ["ray", "trendline"] }).notNull(),
+  t1: integer("t1").notNull(), // first anchor candle time, epoch seconds
+  p1: real("p1").notNull(), // first anchor price (that candle's close)
+  t2: integer("t2"), // trendline second anchor time (null for a ray)
+  p2: real("p2"), // trendline second anchor price (null for a ray)
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
 });
