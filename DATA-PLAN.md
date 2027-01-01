@@ -2027,3 +2027,557 @@ row. Zero console errors, zero overflow/clipping at 390px.
   client-side from the same 800 closed Coinbase hourly candles VWAP/Fib/
   Supertrend/ADX use; spans displaced kijun hours forward; forming hour
   excluded. Read My Chart cites it 0-point while on.
+
+## Nightly build Dec 26 2026
+
+- Upgrade 1 Drawing-Cross Alerts (Trade): price_alerts gains
+  drawing_id/drawing_kind (migration 0037); a drawing alert IS a
+  price-alert row, so it counts in the same max of 3, fires through
+  the existing firePriceAlert claim (exactly once), and lists in the
+  Alerts sheet / My Levels with a pencil icon. toggleDrawingAlert
+  auto-sets direction server-side from live Coinbase spot vs the
+  line price now (ray fixed; trendline extrapolated from its
+  time+price anchors, never candle index). Watcher crosses on the
+  signed spot-minus-line gap flipping. Deleting/clearing drawings
+  deletes linked alerts with a stated note. No orders, no coins.
+- Verified 390px sandbox click-through: ray above spot $49,365.47
+  alert on crossing up (spot $49,004.44 below); ray below
+  $47,177.30 crossing down; trendline $44,237.80 (Dec 14 7PM ET) ->
+  $49,365.47 (Dec 25 3PM ET) line-now server $49,546.20 at
+  05:09:50 UTC = hand math $49,546.17; 3 of 3 used, 4th toggle
+  refused with reason in-sheet + feedback banner; toggle off/on in
+  My Levels bell; delete drawing deleted its alert (toast note,
+  levels 7->5, alerts 3->2); reload persistence (Draw 3 saved,
+  Alerts 2 active). Action sandbox: cap refused both ways
+  (drawing toggle and plain createPriceAlert), fire claim
+  fired=true then fired=false, cascade delete note exact.
+  Near-spot ray $49,047.61 alert on crossing up (spot $48,909.50,
+  $138 gap) did not cross during the session — fire toast not
+  observed in game; claim + toast path verified server-side.
+  Probe browser clock ran ~6 min behind server, so client
+  line-now read ~$1.93 under the server figure on that trendline.
+- Step 0 gaps: 31 Order Book live bid $48,936.56 / ask
+  $48,936.57, spread $0.01 — failure state still unobserved, gap
+  open. 33 VP POC $49,816.83 / VAH $49,940.33 / VAL $49,281.66
+  from sheet; gutter tags still covered by sheet, gap open.
+  25 Power Rankings opened: doorway '#1 Nova · 3 ranked, 4
+  provisional'; ranked Nova 8 pts ▲1, The Commissioner 7 ▲1,
+  HodlQueen 3 ▼2; 4 provisional rows show — rank, 'needs 3
+  more finished duels to rank'. Ledger confirmed 33 entries
+  ending 0 coins in League season stats. 3/17: no near-spot
+  plain alert could be staged with probe center-taps (pin level
+  $49,365.47, ~$440 from spot); fire toast not seen, gap open.
+- Production untouched: durable chart_drawings 0, duels 9,
+  positions 1; Home shows The Commissioner, 0 free coins.
+  All staging sandbox-only. Nothing deployed.
+
+- Upgrade 2 Pivot Points (Trade): pivotOn/pivotPeriod added to
+  indicator settings JSON (no migration; defaults off/daily, old
+  profiles/templates parse-fill). Classic floor P/R1-R3/S1-S3 from
+  prior UTC period real Coinbase DAILY candles (daily = prior UTC
+  day candle; weekly = prior Mon-Sun UTC week's 7 daily candles,
+  strict UTC-midnight coverage or no levels). Daily candles chosen
+  over hourly aggregation: Dec 19 17:00 UTC hourly candle missing
+  on both Coinbase feeds, daily set complete. Sky Main chip
+  Pivot-Daily/Weekly, gear sheet daily/weekly radio + exact levels
+  + formulas + UTC-not-Detroit + display-only/no-alerting copy,
+  chart lines with exact gutter tags (near-level scale rule),
+  legend plain-words read, My Levels 7 rows nearest-first + read
+  block; row tap highlights + opens pivot sheet, x turns pivots
+  off. Templates/presets name pivot state (presets keep it off).
+- Verified 390px sandbox click-through: Setup -> Pivot-Daily on;
+  daily tags R3 52,312.54 R2 51,496.93 R1 50,685.11 P 49,869.50
+  S1 49,057.68 S2 48,242.07 S3 47,430.25 = hand math from direct
+  Coinbase fetch prior UTC day Dec 25 H 50,681.33 L 49,053.90
+  C 49,873.28 exact to cent. My Levels spot 48,947.87 read
+  between S2/S1 closer S1; rows S1,S2,P,S3,R1,R2,R3 nearest-first.
+  Row tap -> pivot sheet; Weekly preview R3 54,338.40
+  R2 51,170.15 R1 48,786.50 P 45,618.25 S1 43,234.60
+  S2 40,066.35 S3 37,682.70 = hand math prior UTC week
+  Dec 14-20 H 48,001.90 L 42,450.00 C 46,402.85 exact; spot
+  48,952.17 between R1/R2 closer R1. Save -> reload Pivot-Weekly
+  still on (server persistence); toggle off cleared lines/badge.
+  Drawing-Cross regression: ray 49,780.92 drawn, bell on crossing
+  up (spot 48,934.89), bell off, drawing deleted, Levels empty.
+  Zero console errors, no clipped pivot text, no h-overflow.
+  Bug caught+fixed in verification: daily fetch limit 21 under
+  action min 24 -> 30.
+- Production untouched: sandbox-only staging; durable duels 9,
+  positions 1, chart_drawings 0 per audit scope; Home
+  The Commissioner 0 free coins. Nothing deployed.
+
+## Saved Looks presets (nightly upgrade 3 of 3, Dec 26)
+
+- 3 named outfit presets (avatar + ring + frame + nameplate) as a
+  chip row at the top of Profile → Customize / Try-On Locker.
+  Defaults "Look 1/2/3", rename ≤16 chars (longer refused plainly
+  with the count, never truncated silently).
+- Storage: saved_looks table (migration 0038), one row per slot
+  1..3, combo stored as equip values. getState profile.saved_looks.
+  Actions: saveSavedLook / equipSavedLook / renameSavedLook /
+  deleteSavedLook. Equip is one atomic player_profile write.
+- A preset saved from a Try-On preview may reference an unowned
+  shop piece: it is named "Not owned" on chip + panel, skipped on
+  equip (current piece stays, stated in the toast), never grants
+  ownership, never charges coins. Ownership stays solely in
+  cosmetic_purchases; collection-set progress counts owned only.
+  Cosmetic-only: no duel/trade/scoring path reads saved_looks.
+  No banner slot (cut by Kass to a separate decision).
+- Verified in sandbox at 390px, clicked through: save Look 1
+  (fox/teal/default/violet), changed pieces (default nameplate,
+  Owl + pink ring), save Look 2, rename 21-char refused then
+  "Night Owl", one-tap equip Look 1 restored all four together
+  (Profile card + Home banner + League #3 row + Battle VS spot),
+  Preview Night Owl on card + close reverts to Fox, Ember-ring
+  preview saved as Look 3 shows Not owned and equip skips only
+  the ring, overwrite + two-tap delete, reload persistence.
+  Zero console errors, no clipped text, no horizontal overflow.
+- Production untouched: all staging in sandbox/audit session;
+  audit scope durable rows unchanged (cosmetic_purchases 2,
+  duels 9, positions 1); equipped loadout/owned cosmetics never
+  written outside sandbox. Nothing deployed.
+
+## My Trade Markers on Chart (nightly upgrade 1 of 3, Dec 27)
+
+- Trade chart draws Kass's real BTC fills at exact time + fill
+  price: lime B pill below the candle for buys, red S pill above
+  for sells, coin amount in the label (e.g. "S 10c"); dot at the
+  exact fill point with a stem to the pill. Only fills inside the
+  visible candle window draw; markers never join the price scale.
+  Pills that would overlap cluster greedily into one "×N" marker
+  (same-side keeps B/S, mixed is violet). Open buys (per Coach's
+  FIFO open lots) carry OPEN in the label + white inset ring.
+- Toggle: "My Trades" row in chart Setup, default on, persisted
+  server-side as tradeMarkersOn inside indicator_settings JSON
+  (backward-compatible: stored settings without it default on;
+  templates/presets carry it). Count badge + plain in-range count
+  ("No trades of yours in this 24H range" honest empty).
+- Tap a single marker opens that trade's Coach Review; tap a
+  cluster opens a "N trades here" list, each row opens its Coach
+  sheet. Coach sheet now also shows "Your journal tag" (setup /
+  plan / mood / note) when the closing sell is tagged. Markers
+  move no coins; while Measure/Draw is armed marker pills dim,
+  go pointer-events-none + aria-hidden, so tool taps win (stated
+  in the toggle row). Drag starting on a marker scrubs.
+- Verified in sandbox at 390px, clicked through: 24H 0 markers,
+  7D 0, 1M 3 (Dec 17 105c @46,089.12, Dec 17 20c @46,220.26,
+  Dec 19 30c @46,859.07 — all still open, clustered "B ×3 OPEN"
+  because their pills overlap at daily spacing); cluster list
+  rows hand-checked vs ledger; Buy 30 row opened Coach OPEN
+  sheet (+1.50 coins marked, RSI(3) 72 entry). Real Nov sells
+  outside every range — no real sell marker visible; sandbox-only
+  10c sell staged in probe to observe red "S 10c" above the
+  candle, single-tap Coach, journal tag (Dip Buy / Plan followed
+  / Calm / note) inside Coach. Toggle off hides, reload keeps
+  off (server-persisted), on restores. Scrub pin + Measure tap
+  observed with markers on (marker dimmed/inert while armed;
+  exact pill-pixel fall-through and drag-from-marker not
+  observable with probe ops). Zero console errors, 0px overflow.
+- STEP 0 gaps: Gap 31 Order Book live (bid 49,196.25 / ask
+  49,196.26 / spread $0.01; failure state still unobserved).
+  Gap 33 Volume Profile sheet POC 46,570.88 / VAH 52,353.8 /
+  VAL 43,457 (gutter-tag pixels unobservable behind sheet at
+  390px). Gap 25 Power Rankings ranked pills (#1 Nova 8 pts,
+  #2 Commissioner 7, #3 HodlQueen 3) + unranked "—" pills seen.
+  Gap 3/51/48 alert toast still open: probe pin level $49,408
+  vs spot ~$49,175 too far to cross in-session and action-sandbox
+  alerts never reach the probe DB, so no fire toast observed.
+  Gap 44 Series Review 2-1/no-lap not staged (duel caps).
+- Production untouched: all staging (sell, journal tag, toggle)
+  in sandbox/audit session only; baseline Commissioner/Detroit,
+  wallet 0, ledger 33, BTC qty 0.02188473, 9 duels, 9 trades.
+  Nothing deployed.
+
+## Market Structure Map (nightly upgrade 2 of 3, Dec 27)
+
+- Trade-only sky MAIN chip "Structure·5" (tap toggles, gear opens
+  settings, ships OFF at swing length 5; chip always shows the
+  live length). Settings persist server-side as structureOn /
+  structureLength (3|5|8) inside indicator_settings JSON
+  (backward-compatible: stored settings without them default
+  off·5); saved templates + presets carry it (Trend on,
+  Momentum/Levels off; on/settings lines name it).
+- Math (gear sheet states it exactly): swing high at length N =
+  closed hourly candle whose high is strictly higher than the N
+  closed hourly candles each side (low mirrors); labeled only
+  once its N right-side candles have closed, so labels never
+  repaint and the forming hour never counts. HH/HL lime, LH/LL
+  red (strictly higher earns HH/HL; equal counts LH/LL); chart
+  shows newest in-window labels, max 8, spaced ≥30 units so
+  pills never collide at 390px (gear lists last 8 exactly with
+  swing + confirmation Detroit times).
+- Breaks close-only through the latest unbroken confirmed
+  swing (wick ≠ break; broken swing consumed): BOS dashed
+  (lime up / red down) with the standing direction, CHoCH
+  solid GOLD against it (gold only to distinguish character
+  change) flipping direction; last 3 breaks drawn (segment
+  swing→break full strength, faint extension to right edge).
+  Direction seeds from first agreeing pair (HH+HL / LH+LL),
+  else range; after seeding only a close-through break flips
+  it. Flip level = pending swing whose close-through flips
+  direction (both in a range), sky dotted + FLIP gutter tag,
+  % distance in gear/legend/Read plain-words read:
+  "Structure: bearish (LH + HL). Flips bullish above $X
+  (+Y% from $P). Last break: CHoCH down at $Z on <Detroit
+  date>. Structure describes the past; it does not predict."
+  Read My Chart cites it (row + 0-point reason) only while on.
+  Read-only: no orders, no coins.
+- Verified in sandbox at 390px, clicked through: Structure·5
+  off → on (LL/LH/HL pills, BOS dashed, CHoCH gold, FLIP
+  49,701 tag seen); hand-recomputed from direct Coinbase
+  Exchange hourly fetch at N=5 (bearish LH+HL, flip above
+  49,701.39, last break CHoCH down 49,089.92 Dec 25, last-8
+  labels HL 48,174.48 … HL 48,915.70) and N=3 (bullish LH+HL,
+  flip below 48,915.70, CHoCH up 49,520.17 Dec 26, HH
+  49,701.39 appears) — screen/gear matched both; changing
+  length changed labels/direction/flip. Forming hour excluded
+  (799 closed as of Dec 27 12:00 AM ET; labels unchanged while
+  forming close moved). Reload persistence on; template
+  save (Struct3Test) → toggle off → apply restored on·3;
+  Read citation present on, absent off; 1M B ×3 OPEN marker
+  cluster renders with Structure on; turn off restores chart.
+  Zero console errors, 0px overflow (audit + probe).
+- Production untouched: all staging in sandbox/audit session;
+  baseline Commissioner/Detroit, wallet 0, ledger 33, BTC qty
+  0.02188473, 9 duels, 9 trades; Structure off in production
+  (new setting defaults off). Nothing deployed.
+
+## Next Up — Closest Wins (nightly upgrade 3 of 3, Dec 27)
+
+- One Home row under Today in the League: "Next up" + nearest
+  goal headline only (+ its % of step left). Sheet lists the
+  nearest real unlocks across title shot, Trader Level, season
+  milestone, medal tier, division promotion — each exact gap,
+  progress bar, % of step left, and its step printed on the row.
+  Every number reads the SAME response its home sheet renders
+  (getState.titles / getTraderLevel / getSeasonState /
+  getPersonalRecords / getDivisionState); no second formula, no
+  storage, opening moves no coins/XP. Headline waits until all
+  five sources settle so "nearest" is never claimed from a
+  partial record; a failed source is named in-sheet, not guessed.
+- Closeness = gap ÷ step, smallest first; footer states it
+  plainly. Steps: 3-win title shot; current level XP span;
+  points between season milestones; medal tier interval (bronze
+  from no medal); division 3 finished duels to eligibility, then
+  weekly points up to the #2 row (best-5 cap and tie-breaks named
+  when they bind). Medal pick = smallest remaining share among
+  records with a real gap (none-yet records never compete — no
+  gap from an invented zero); Season Points medal skipped while
+  the season milestone row stands (same points, no duplicate).
+  Longest-run medals state the fresh run that earns the tier,
+  never implying a past run extends.
+- Absent goals are named under "Not on the list" with the reason
+  (belt held / shot earned / top level / season ended or track
+  complete / all gold / Diamond top / week closed / on pace to
+  promote — hold top-2), earned/on-pace entries still tappable.
+  Row taps deep-link: title → Battle title path (Home belt
+  strip's doorway); level/season/medal/division → their existing
+  sheets nested above Next Up, closing returns to the list.
+- Verified in sandbox at 390px, clicked through: Home headline
+  "1 more day — Longest play streak bronze medal · 33% left";
+  sheet order medal 33% / level 35% / season 90% / title 100% /
+  division 100% with bars + steps + footer seen. Every gap
+  hand-checked against its source sheet opened same session:
+  medal best 2 days, bronze 3, gap 1 (Personal Records "2 days ·
+  Bronze 3 · 1 more day"); level 247 XP, 97/150 toward
+  Sharpshooter, gap 53 (Trader Levels sheet; 300−247=53, unlock
+  Lime Surge frame); season 55 pts, League regular at 100, gap
+  45, Day 11/14, 4 left (season sheet "Next: League regular at
+  100 pts — 45 to go"); title 0/3, 3 straight vs 2+ rivals or #1
+  Power Ranking, Nova (BOT) holds (Battle hero "0 of 3 — Win 3
+  more in a row"); division Bronze #1/7, 0 pts, 0 finished, gap
+  3 finished (ladder sheet "Quiet week — 0 finished duels (a
+  move needs 3)… next up: Silver"). Each row tap landed its
+  sheet; each close returned to Next Up (title → Battle, Home
+  tab back). Close + reload: headline, wallet 0 free, Level 3 /
+  247 XP unchanged. Trade Markers 1M cluster ("3 trades
+  clustered", My Trades 3) + Structure·5 chip still present.
+  Zero console errors, 0px overflow, no clipped text in sheet.
+- Inapplicable-row absence NOT staged live (named unobserved):
+  all five goals are genuinely open on the current record, and
+  staging an earned shot (3 wagered wins at 0 free coins),
+  on-pace division (3 finished duels today), or a finished
+  season was not feasible without playing real duels / moving
+  the record. Absence reasons are implemented per system above.
+- Production untouched: client-only change, all reads existing
+  read-only derivations; baseline Commissioner/Detroit, wallet
+  0, ledger 33, BTC qty 0.02188473, 9 duels, 9 trades re-checked
+  in sandbox before/after. Nothing deployed.
+
+## Dec 28 nightly build (Dec 27 noon picks; Claude bounce blocked at sign-in)
+
+- Upgrade 1 Season 1 Finale + ceremony: finale state in the season
+  sheet for the final 48 hours (days_left <= 2 of the stored season
+  window; Season 1 Dec 17-30, so Dec 29-30) with a per-second
+  countdown to midnight Detroit after end_day, claimed vs
+  claimable counts/coins, next-milestone and Veteran-flair gaps,
+  plain expiry copy, and a Season 2 preview (Dec 31-Jan 13) that
+  starts no rewards before its real start. Seasons now run
+  back-to-back (next start = previous end + 1) and unclaimed
+  milestones EXPIRE at season end server-side (claimSeasonMilestone
+  refuses past end_day; milestone state "expired"); claimed
+  coins/flair kept. Close stamps flair/expired counts into the
+  archive snapshot; ceremony_seen_at (migration 0039) +
+  claimSeasonCeremony make the season-end ceremony exactly-once
+  (bookkeeping only, no coins); past-season archive card in the
+  season sheet is viewable forever. Verified in-game 390px Dec 28:
+  season sheet Day 12/14, 55 pts, 3 days left, finale correctly
+  absent, expiry footer present; ceremony/locked-claim refusals
+  exact. Finale countdown frame + staged ceremony/archive frames
+  NOT observed: finale starts Dec 29 and there is no sandbox
+  date-staging action; production/sandbox season dates were not
+  mutated. New gap: finale/ceremony/archive/preview frames
+  unobserved until Dec 29-31 in the live game.
+- Upgrade 2 Head-to-Head Matrix (League): one row ("Head-to-head —
+  You lead 1 of 6 rivalries · 2 of 6 rivals met") opens a sheet of
+  you vs the 6 BOT rivals (W-L, net coins, streak, last meeting),
+  first-meeting rows "No meetings yet", void/live named excluded,
+  row tap opens that rival's Tale of the Tape (close returns to
+  the matrix). One shared client headToHead() derivation now feeds
+  both matrix and Tale. Verified 390px, hand-computed from the 9
+  duels: Nova 1W-2L +400 lost-last-2 last Nova won -1.2-+0.1 pts
+  Dec 19; HodlQueen 3W-1L +200 won-last-1 last you won 70.8-67.4
+  Dec 12; BearTrap no meetings + 1 void excluded; KasKing/
+  SteadyEddie/PixelPete no meetings. Nova/HodlQueen/BearTrap taps
+  landed on matching Tale figures. No coins/duels moved.
+- Upgrade 3 Beat Buy-and-Hold (Home): "Vs holding BTC — Ahead by
+  60 coins" row opens a sheet comparing real total coins (free +
+  BTC marked at live Coinbase) vs the Season-1-start total
+  converted to BTC at the Dec 17 Detroit-midnight Coinbase price
+  and held. Server getBuyHoldComparison derives start free coins
+  from the ledger (0 free today minus net -95 across 9 entries
+  since start = 95), start qty from trades (0.01853361 BTC x
+  $44,962.15 = 833), start total 928; both lines charted at each
+  Detroit midnight from real Coinbase hourly opens plus the live
+  point; verdict, derivation, marking label, and past-does-not-
+  predict line printed. Read-only, nothing stored. Verified 390px:
+  Ahead by 60 (you 1,056-1,057 vs holding 997 as spot moved),
+  chart endpoints match sheet, start price $44,962.15 confirmed by
+  direct Coinbase fetch, hold-now 928.3 x live/44962.15 and
+  you-now 0.02188473 x live hand-recomputed. No coins moved.
+- Step 0 gaps: 31 Order Book live again (bid $48,301.52, ask
+  $48,301.53, spread $0.0100) — unavailable/stale state still
+  unobserved. 33 Volume Profile POC $48,598.14 / VAH $49,722.63 /
+  VAL $48,193.33 (24H, value area 71.3%); sheet still covers the
+  chart, gutter-tag pixels unobserved. 25 Power Rankings ranked
+  pills: Nova up 1, You up 1, HodlQueen down 2; provisional rows
+  show the dash — no ranked dash pill seen, not closed. 3/51/48
+  fire toast: price-alert level cannot be pinned near spot in the
+  probe (scrub pins center-chart $49,728.74; invoke-sandbox alerts
+  do not reach the probe game — separate sandbox copies), drawing
+  ray same constraint; trailing-stop fill DID stage in the probe
+  sandbox (0.1% trail, stop $48,288.06 ratcheted to $48,314.72,
+  filled SELL 0.0219 @ $48,308.62 = 1,057 coins in trade history)
+  but the toast auto-dismissed before capture; a second 0.1%
+  trail (stop $48,311.22) did not touch in ~90s of polling.
+  Toast visual moment still unobserved. 44 Series Review 2-1 +
+  no-lap frames not staged: no finished 2-1 series exists and
+  staging one means playing a full best-of-3 with an uncontrollable
+  outcome. Gaps 6/10 not attempted.
+- Production untouched: baseline Commissioner/Detroit, wallet 0,
+  ledger 33, BTC 0.02188473, 9 duels, 9 trades, fox/teal/default/
+  violet, saved_looks empty — same after (all staging in sandbox
+  copies only; the trailing-stop sale and 50-coin rebuy happened
+  in the probe sandbox, never production). Nothing deployed.
+  Audit: zero console errors, 0px mobile overflow, no clipped
+  text at 390px.
+
+## Dec 30 nightly build — upgrade 1: Pattern Rush 60s (Home)
+
+- One Home row ("Pattern Rush" + today's best or "60 seconds ·
+  beat your best", +10 XP / Practice chip) opens the rush sheet.
+  Rule printed in the sheet and implemented exactly: 12 closed
+  hourly candles shown, answer = move from last shown close to
+  the close 3 hourly candles later — Up > +0.15%, Down < −0.15%,
+  else Sideways. Server deals a shuffled pool (~40 windows from
+  four parallel 300-hour Coinbase chunks, windows spaced 30h so
+  no shown window can contain another's reveal; top-up chunk if a
+  fast reader nears the pool end) into rush_sessions (migration
+  0041) and sends only the current 12 shown candles, timestamps
+  stripped; each answer returns correctness + that window's 3
+  reveal candles with real dates + the next 12 shown. Future
+  candles never reach the device pre-tap. Server clock:
+  started_at stamped at deal time, answers after expiry + 1.5s
+  grace refused (and finish the run), finish exactly-once
+  (conditional update), quit scores/earns/updates nothing.
+  Practice only, no coins ever; first completed rush per Detroit
+  day +10 Trader XP via rush_credits unique day_key, counted in
+  computeTraderLevel as "Pattern Rush scored days" (no
+  double-count); later rushes labeled practice-only on the row,
+  intro, in-run footer, and end screen. Personal/today's best
+  derive from completed runs only, persist server-side. Reduced
+  motion: reveal is a static swap, verdict in text, clock bar
+  transition off.
+- Verified in sandbox probe at 390px, clicked through: row →
+  intro (rule exact, Scored rush +10 XP) → start (60s, 12
+  candles, gold cut, flame 0) → 6 reads, score 2 (reveals seen:
+  Correct −2.39% Jan 13 2025 4:00 AM ET $92,978.10→$90,760.43;
+  streak flame 2) → late tap after expiry refused, end screen
+  2 correct of 6, best streak 2, +10 XP earned, today's/
+  personal best 2/2, Run again · practice; Next Up XP gap
+  53→43 and Trader Levels 247→257 XP with "Pattern Rush scored
+  days +10 XP each · 1 on your record · 10 XP". Second run
+  practice-only in footer; quit mid-run closed sheet, bests
+  unchanged; reload kept row "Today's best 2 correct" + Practice
+  chip and intro bests/last-rush line. Payload check via sandbox
+  actions: start returned exactly 12 shown candles, no
+  timestamps, no reveal; hand-checked vs direct Coinbase fetch —
+  shown window ending Mar 19 2022 close $41,922.53, reveal closes
+  $41,887.57 / $41,887.04 / $41,791.78 (Mar 20 2022 07:00–09:00
+  UTC), −0.31% = Down, candle-for-candle match. Wallet/position
+  untouched in probe (free 0, 0.0219 BTC, bankroll 1,023 at live
+  mark). Zero console errors, 0px overflow, no clipped text in
+  rush sheet. Natural clock-expiry finish (client timer firing
+  at 0 without a tap) not separately observed — the probe page
+  timers froze while idle, so expiry was observed via the
+  server-refused late tap; the finish action path is the same.
+- Step 0 gaps re-attempted in same probe: 54 Season finale
+  OBSERVED on final day — Day 14/14, "Final 48 hours — Season 1
+  finale" countdown 23h 50m 17s to midnight Detroit after Dec
+  30, 55 pts, 2 of 10 milestones claimed, none waiting, next
+  League regular 100 pts (45 to go, 25 coins), Veteran flair
+  200 (145 short), expiry copy, Season 2 preview Dec 31–Jan 13;
+  ceremony did NOT fire before close. 31 Order Book live again
+  (bid $48,334.45, ask $48,334.46, spread $0.0100, buys 128.12
+  vs sells 126.45 BTC); unavailable state still unobserved. 33
+  Volume Profile values observed (24H, 24 closed candles: POC
+  $48,071.43, VAH $48,170.89, VAL $47,773.03, value area 71.4%);
+  sheet still covers the chart, gutter-tag pixels unobserved.
+  25 Power Rankings ranked pills observed (Nova ▲1, You ▲1,
+  HodlQueen ▼2); ranked dash pill still unseen (all movements
+  nonzero). 3/51/48 fire/fill toast not staged (same constraints
+  as Dec 28 — still open). 44 Series Review 2-1/no-lap not
+  staged (no finished 2-1 series; duel caps not burned — still
+  open).
+- Production untouched: all staging/testing in sandbox copies;
+  migration 0041 adds two empty tables only. Nothing deployed.
+
+## Chart Note Pins (2026-12-30 nightly upgrade 2 of 3)
+
+- New `chart_notes` table (migration 0042): anchor_t (pinned candle epoch seconds), anchor_price (the close the scrub readout showed), text (player's own words, max 80 chars enforced server-side with the count named on refusal), max 10 notes (11th refused server-side).
+- Entry: scrub pin menu "Note" chip beside "+ Alert"; gold pin markers at anchors (rendered only while the anchor is inside the visible window and drawn scale, across 24H/7D/1M); management inside the existing My Levels sheet plus the note sheet (edit/delete).
+- Distance % in the note sheet is (anchor − live Coinbase spot) / spot, using the existing `getBtcSpot` read — no new external source. Notes are annotations only: no coins, orders, or scoring path reads them.
+
+## Season 2 Contract — Pick Your 3 Goals (2026-12-30 nightly upgrade 3 of 3)
+
+- New `season_contracts` table (migration 0043): season_id PK, goal_keys JSON (exactly 3, enforced server-side — 2/4/unknown/repeat refused with the count or goal named, nothing saved), saved_at, flair_granted_at. Picks live inside the existing season sheet (no new Home row), reachable during the Season 1 finale / Season 2 preview frames.
+- Fixed printed menu with exact targets before picking: Win 5 wagered duels; 10 correct Daily Picks; Close 3 trades green; 7-day play streak; Reach the next Trader Level (printed from the real record — Level 3 Trader 247 XP → Level 4 Sharpshooter at 300 XP, 53 XP gained inside Season 2); Finish a Gauntlet (play a Gauntlet round to a result).
+- Lock derives from the stored season window (Season 1 Dec 17–30, 2026 → Season 2 Dec 31, 2026–Jan 13, 2027): picks change freely until Dec 31, 2026 at 12:00 AM Detroit, then lock; post-lock saves refused server-side with the lock reason. Season dates never invented or mutated.
+- Progress only from the real in-window record, same derivations: completed wagered duel wins; settled correct Daily Picks on their day_key; Trade Journal FIFO green closes (computeTradeJournal); longest counted-day run (trade/duel days + freeze saves + covered head gap, as Personal Records reads it); Trader Level XP gained in-window (computeTraderLevel with an as-of cutoff — baseline read as of Season 2 day 1, pre-season XP is the starting line and counts 0); completed Gauntlet rounds. Unpicked goals show no progress claim; partial progress stays visible after season end.
+- All 3 complete → dated "Contract Kept — Season 2" flair on Profile + one title-history row (event contract_kept), granted exactly once via conditional flair_granted_at stamp. Cosmetic only; no coins move on pick/progress/flair.
+- Verified in sandbox probe at 390px, clicked through: Home season row (Day 14/14, finale countdown, Season 2 preview Dec 31–Jan 13) → contract section with all 6 targets + lock date printed; saving 2 picks refused on screen naming the count, saving 4 refused the same; picked 3 (green closes/streak/next level), saved, progress 0 of 3 / 0 of 7 / 0 of 53 XP with "progress starts when Season 2 starts" (existing 5 duel wins, 6 counted streak days, 247 XP count 0); reload kept picks; changed picks before lock (next level → Gauntlet), saved, reload kept new picks (0 of 1 Gauntlet round); Profile showed no Contract Kept flair before 3/3 and wallet stayed 0 free coins. Zero console errors, zero clipped text, 0px overflow.
+- Open gaps (not staged, would require mutating season dates or the record): post-lock change refusal at/after Dec 31 12:00 AM Detroit, in-window progress counting during Season 2, and the 3/3 flair + title-history grant. Server paths exist (lock check, in-window derivations, exactly-once stamp) but were not observed live.
+- Production untouched: all picks/staging in sandbox only; migration 0043 adds one empty table. Nothing deployed.
+
+## Dec 31 nightly build — combo alerts, coin allocation, Pattern Hunter Archive
+
+- Combo alert (Trade, inside the existing bell sheet, no new chip):
+  new `combo_alerts` table (migration 0044). Price level + direction
+  AND RSI cross of 30/70 at the RSI period bound at set time (the
+  player's live period shown in the set-flow; later chart changes
+  never move it). Both conditions must be true at the same
+  evaluation — price vs live Coinbase spot, RSI from closed hourly
+  candles at the bound period. A combo counts inside BOTH existing
+  caps (price max 3 and indicator max 3, no raise; the price/
+  indicator/drawing creates count combos too). Rows show both
+  conditions, bound period, and honest per-condition met/not-met
+  state with live values. `fireComboAlert` re-verifies both
+  conditions server-side from fresh Coinbase reads before deleting
+  the row (exactly-once claim; deleted combo never fires; not-both
+  or feed-down leaves it armed). No order, no coins.
+- Where your coins are (Home): tapping the hero coin total opens
+  the allocation sheet — free / BTC position (qty, coins at cost,
+  live coin value at Coinbase spot, unrealized) / own coins in
+  live duels (wager + own bounty escrow). The hero total now
+  includes escrow and marks the position at the live spot (same
+  `getBtcSpot` read as the watchers; stored price until it lands,
+  labeled), position slice rounded to 0.1 coin, so the printed
+  slices reconcile exactly to the hero with as-of time printed.
+  Slice taps: position → Trade, escrow → Battle, free → Road Back
+  under 100 (quests at 100+). Zeros shown as zero.
+- Pattern Hunter Archive (inside the existing Hunter sheet, no new
+  Home row): last 14 past Detroit days. Played days read stored
+  rows exactly (reveal shows the original answer); never-played
+  days are generated from that day's seed as of its Detroit close
+  and labeled not played, no original invented. Practice only:
+  the answer action writes nothing — no coins, XP, streak, quest,
+  or season credit — and future candles are withheld until the
+  practice answer, same as live Hunter. PRACTICE / ARCHIVE chip on
+  every frame; quit mid-round records nothing.
+- No new external source: live spot and hourly candles are the
+  existing free Coinbase public APIs already documented above.
+
+## Jan 1 2027 nightly build — Year in the League, Donchian Channels, Trader Skills
+
+- One shared read-only server derivation `loadRecordYear` +
+  action `getRecordYear` feeds both Year cards and Skills bars.
+  It reuses existing formulas only: `derivePersonalRecords`
+  verbatim, `computeTradeJournal` FIFO walk (all slices),
+  `rushBests`, `computeSeasonPoints` + stored Season 1 row,
+  `computeStreak(ctx, false)`, Receipts title-moment filter
+  (title ≠ season, event ≠ opened, to/from kind = "you"). It
+  never settles picks, never calls `ensureSeasons`, writes
+  nothing, pays no coins/XP. No migration.
+- Year in the League 2026 (Home row through Jan 31, 2027, then
+  archived via gold button on Season 1 archive card): swipeable
+  story cards from the real record only, window "since you
+  joined · Nov 2026" (joined_day_key 2026-11-13). Cards with no
+  real event omitted, never zero-filled: on the real record 7
+  cards (duels 5–3, biggest pot 800 / best score 95.0 vs Nova
+  BOT, title shot 0–2; streak 2-day Dec 17–18, Perfect-days
+  line omitted at 0; Daily Pick 1/1 +10; Pattern Hunter 2/10,
+  best day 1/3, Rush line omitted at 0 completed runs; trades
+  9, 4 closed, best Coach grade C 47/100 via existing
+  coachGrade/receiptTradeGrade; Season 1 55 pts, 2/10 claimed,
+  25 kept, 8 expired; title-moments card omitted, none exist).
+  Final card shares via existing Share Card copy/device-share;
+  nothing auto-posted. Read-only.
+- Donchian Channels (Trade, sky MAIN chip DC·N, ships off,
+  default period 20, adjustable 5–100, persisted in indicator
+  settings JSON so Templates/presets carry it): upper = highest
+  high, lower = lowest low, mid = average over prior N CLOSED
+  Coinbase hourly candles from the existing 800-candle hourly
+  fetch; forming candle excluded, no repaint. Exact-cent gutter
+  tags DC HI / DC LO, legend states upper/mid/lower/position/
+  width. Gear sheet plain-words read (inside / new N-hour high /
+  new low, distance % to each edge, width %) — range facts,
+  never a promise. Read My Chart cites it at 0 points only
+  while on. Hand-checked vs direct Coinbase fetch: period 20
+  upper 51170.28 / lower 48800 / mid 49985.14 / width 4.74%;
+  period 10 upper 49656.21 / lower 49020.40 / mid 49338.31 /
+  width 1.29% — exact both times; label, reload persistence,
+  template save/apply restore, Read citation on/off all
+  observed in sandbox probe at 390px.
+- Trader Skills (Profile row → sheet): five tappable bars from
+  printed real counts with threshold ladders shown — Dueling
+  (finished duels 1/5/10/25/50), Chart Reading (Hunter correct
+  1/5/10/25/50), Discipline (plan-followed 3/5/10/20/40, locked
+  below 3 tagged closes, same gate as Journal), Timing (correct
+  picks 1/3/5/10/20), Consistency (best play streak
+  2/3/7/14/30). No composite rating, no percentile vs bots, no
+  coins/XP. Each bar tap opens its source (Battle / Pattern
+  Hunter / Journal / Daily Pick / streak calendar). Discipline
+  locked at 0/3 on real record; unlocked at exactly 3 tagged
+  closes staged in sandbox only (2 plan-followed of 3).
+- Step 0 gaps attempted in sandbox: 54 ceremony fired once
+  (55 pts, 2/10, 25 kept, 8 expired), reload no re-fire,
+  archive card + Year button opened; 59 Contract locked with
+  no picks saved ("no contract to track"), Season 2 at 0 pts —
+  in-window counting still unobserved, nothing to count; 31
+  Order Book live (best bid ~$49,109.80, best ask $49,109.81,
+  spread $0.01), failure state still open; 33 Volume Profile
+  values seen (POC $49,179.17, VAH $50,750, VAL $48,800, value
+  area 76.6%), gutter tags occluded by sheet, not visually
+  confirmed; 25 Power Rankings pills seen (▲1 Nova, ▲1
+  Commissioner, ▼2 HodlQueen, provisional dash); 3 combo-alert
+  fire toast observed ("Combo alert — BTC $49,087.44 is at or
+  below $60,000.00 AND RSI(3) is 27.8, at or below 70…"),
+  51 trailing-stop and 48 drawing-cross toasts still open;
+  44 Series Review only 0–2 exists, 2–1 still open.
+- Production untouched: profile The Commissioner/Detroit,
+  wallet 0, ledger 33 rows, BTC 0.02188473, 9 duels, 9 trades,
+  DC ships off at period 20. Sandbox-only staging: ceremony
+  claimed, DC period 10 then off, template "DC check", 3
+  journal tags, one combo alert set and fired. Nothing
+  deployed. No new external source: Coinbase hourly candles
+  already documented above.

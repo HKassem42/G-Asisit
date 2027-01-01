@@ -55,8 +55,12 @@ type TradeJournal = ApiResponse<typeof api, "getTradeJournal">;
 type JournalSlice = TradeJournal["slices"][number];
 type SeasonState = ApiResponse<typeof api, "getSeasonState">;
 type SeasonView = SeasonState["current"];
+type SeasonCeremony = NonNullable<SeasonState["ceremony"]>;
+type BuyHoldState = ApiResponse<typeof api, "getBuyHoldComparison">;
 type ReplayStatus = ApiResponse<typeof api, "getReplayStatus">;
 type ReplaySession = ApiResponse<typeof api, "startReplay">;
+type RushStatus = ApiResponse<typeof api, "getRushStatus">;
+type RushRun = ApiResponse<typeof api, "startRush">;
 type GauntletState = ApiResponse<typeof api, "getGauntletState">;
 type GauntletPathRound = GauntletState["path"][number];
 type ChartTemplatesState = ApiResponse<typeof api, "getChartTemplates">;
@@ -4534,6 +4538,1321 @@ function ReceiptsSheet({
   );
 }
 
+// ---------- Year in the League 2026 + Trader Skills ----------
+// Two read-only sheets over ONE server derivation (getRecordYear):
+// Personal Records figures verbatim, journal closes/tags, settled
+// picks, Hunter/Rush bests, stored Season 1 finish, title moments.
+// The Year sheet deals swipeable story cards only for categories
+// with a real event — a quiet category is absent, never
+// zero-filled — and the final card shares through the existing
+// Share Card copy/device-share path (nothing auto-posted). The
+// Skills sheet shows five bars, each from its printed counts with
+// its threshold ladder shown; there is deliberately NO composite
+// rating and no percentile against the bots. Neither sheet pays
+// coins or XP. The best Coach grade is recomputed here with the
+// Coach's Review's exact inputs (receiptTradeGrade over every
+// closed slice), so it is the grade the review itself shows.
+
+type RecordYear = ApiResponse<typeof api, "getRecordYear">;
+type YearRecord = RecordYear["records"][number];
+
+function yearRecord(y: RecordYear, key: string): YearRecord | null {
+  return y.records.find((r) => r.key === key) ?? null;
+}
+
+function monthYearLabel(dayKey: string): string {
+  return new Date(`${dayKey}T12:00:00Z`).toLocaleDateString("en-US", {
+    timeZone: "UTC",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+// Best Coach grade across every closed slice, graded exactly as
+// the Coach's Review grades each one. Null until the candles the
+// rubric reads have loaded — a grade is never shown half-computed.
+function bestCoachGrade(
+  data: State,
+  candles: Candle[],
+  candlesReady: boolean,
+): { letter: string; score: number; sellId: number } | null {
+  if (!candlesReady) return null;
+  const settings =
+    data.profile?.indicator_settings ?? DEFAULT_INDICATOR_SETTINGS;
+  const walk = buildCoachWalk(data.trades);
+  let best: { letter: string; score: number; sellId: number } | null = null;
+  for (const slice of walk.slices.values()) {
+    if (slice.matchedQty <= 0) continue;
+    const g = receiptTradeGrade(slice, candles, settings);
+    if (best == null || g.score >= best.score) {
+      best = { letter: g.letter, score: g.score, sellId: slice.sellId };
+    }
+  }
+  return best;
+}
+
+type YearLine = { label: string; value: string; detail?: string };
+type YearCard = {
+  key: string;
+  kicker: string;
+  title: string;
+  icon: IconName;
+  accent: string;
+  big: string;
+  bigSub: string;
+  lines: YearLine[];
+};
+
+function buildYearCards(
+  y: RecordYear,
+  grade: { letter: string; score: number } | null,
+  gradePending: boolean,
+): { cards: YearCard[]; summary: Array<{ label: string; value: string }> } {
+  const cards: YearCard[] = [];
+  const summary: Array<{ label: string; value: string }> = [];
+  const rec = (key: string) => yearRecord(y, key);
+
+  // Duels — W-L, biggest pot, best score, title shot.
+  if (y.duels.finished > 0) {
+    const pot = rec("biggest_pot");
+    const score = rec("best_duel_score");
+    const streak = rec("duel_win_streak");
+    const lines: YearLine[] = [];
+    if (pot && pot.value != null && pot.value > 0) {
+      lines.push({
+        label: "Biggest pot won",
+        value: `${pot.value.toLocaleString()} coins`,
+        detail: [pot.source.label, pot.source.detail]
+          .filter(Boolean)
+          .join(" · "),
+      });
+    }
+    if (score && score.value != null) {
+      lines.push({
+        label: "Best duel score",
+        value: score.value.toFixed(1),
+        detail: [score.source.label, score.source.detail]
+          .filter(Boolean)
+          .join(" · "),
+      });
+    }
+    if (streak && streak.value != null && streak.value > 0) {
+      lines.push({
+        label: "Longest win streak",
+        value: `${streak.value} straight`,
+        detail: streak.source.detail ?? undefined,
+      });
+    }
+    if (y.duels.title_shot) {
+      const t = y.duels.title_shot;
+      lines.push({
+        label: "Title shot",
+        value: `You ${t.your_wins}–${t.opp_wins} ${t.opponent} (BOT)`,
+        detail: `Champion Belt series · ${t.games} game${t.games === 1 ? "" : "s"} · ${t.date_label}`,
+      });
+    }
+    cards.push({
+      key: "duels",
+      kicker: "Duels",
+      title: "In the arena",
+      icon: "swords",
+      accent: "var(--accent)",
+      big: `${y.duels.wins}–${y.duels.losses}`,
+      bigSub: `${y.duels.finished} finished duels · ${y.duels.win_pct != null ? `${Math.round(y.duels.win_pct)}% won` : ""}${y.duels.voided > 0 ? ` · ${y.duels.voided} void` : ""} — every rival a labeled BOT`,
+      lines,
+    });
+    summary.push({
+      label: "Duels",
+      value: `${y.duels.wins}–${y.duels.losses}${pot?.value ? ` · biggest pot ${pot.value.toLocaleString()} coins` : ""}${score?.value != null ? ` · best score ${score.value.toFixed(1)}` : ""}`,
+    });
+  }
+
+  // Play streak + Perfect days (perfect line only when real).
+  const playStreak = rec("play_streak");
+  if (playStreak && playStreak.value != null && playStreak.value > 0) {
+    const lines: YearLine[] = [
+      {
+        label: "Best run",
+        value: playStreak.source.label ?? `${playStreak.value} days`,
+        detail: playStreak.source.detail ?? undefined,
+      },
+    ];
+    if (y.streak.perfect_pattern_days > 0) {
+      lines.push({
+        label: "Perfect days",
+        value: `${y.streak.perfect_pattern_days} Pattern Hunter perfect day${y.streak.perfect_pattern_days === 1 ? "" : "s"}`,
+        detail: "3 of 3 chart reads correct in one day",
+      });
+    }
+    if (y.streak.current > 0) {
+      lines.push({
+        label: "Current streak",
+        value: `${y.streak.current} day${y.streak.current === 1 ? "" : "s"}`,
+        detail: "A trade or duel entered each counted day",
+      });
+    }
+    cards.push({
+      key: "streak",
+      kicker: "Play streak",
+      title: "Showing up",
+      icon: "flame",
+      accent: "var(--gold)",
+      big: `${playStreak.value}-day`,
+      bigSub: "Longest play streak — a trade or duel entered every counted day",
+      lines,
+    });
+    summary.push({
+      label: "Streak",
+      value: `${playStreak.value}-day best${y.streak.perfect_pattern_days > 0 ? ` · ${y.streak.perfect_pattern_days} perfect day${y.streak.perfect_pattern_days === 1 ? "" : "s"}` : ""}`,
+    });
+  }
+
+  // Daily Pick record.
+  if (y.picks.settled > 0) {
+    const pickStreak = rec("daily_pick_streak");
+    const lines: YearLine[] = [
+      {
+        label: "Record",
+        value: `${y.picks.correct} correct · ${y.picks.missed} missed`,
+        detail: `${y.picks.settled} settled pick${y.picks.settled === 1 ? "" : "s"} · +${y.picks.coins_earned} coins earned`,
+      },
+    ];
+    if (pickStreak && pickStreak.value != null && pickStreak.value > 0) {
+      lines.push({
+        label: "Longest pick streak",
+        value: `${pickStreak.value} correct in a row`,
+        detail: [pickStreak.source.label, pickStreak.source.detail]
+          .filter(Boolean)
+          .join(" · "),
+      });
+    }
+    cards.push({
+      key: "picks",
+      kicker: "Daily Direction Pick",
+      title: "Calling the day",
+      icon: "target",
+      accent: "var(--accent)",
+      big: `${y.picks.correct}/${y.picks.settled}`,
+      bigSub: "Settled Daily Picks called right — BTC up or down by midnight Detroit",
+      lines,
+    });
+    summary.push({
+      label: "Daily Pick",
+      value: `${y.picks.correct}/${y.picks.settled} correct · +${y.picks.coins_earned} coins`,
+    });
+  }
+
+  // Pattern Hunter / Rush bests.
+  if (y.pattern.answered > 0 || y.rush.completed > 0) {
+    const bestDay = rec("pattern_best_day");
+    const lines: YearLine[] = [];
+    if (y.pattern.answered > 0) {
+      lines.push({
+        label: "Pattern Hunter",
+        value: `${y.pattern.correct} correct of ${y.pattern.answered} answered`,
+        detail: `${y.pattern.days_played} quiz day${y.pattern.days_played === 1 ? "" : "s"} played${y.pattern.perfect_days > 0 ? ` · ${y.pattern.perfect_days} perfect (3 of 3)` : ""}`,
+      });
+      if (bestDay && bestDay.value != null && bestDay.value > 0) {
+        lines.push({
+          label: "Best Hunter day",
+          value: `${bestDay.value} correct`,
+          detail: [bestDay.source.label, bestDay.source.detail]
+            .filter(Boolean)
+            .join(" · "),
+        });
+      }
+    }
+    if (y.rush.completed > 0 && y.rush.best != null) {
+      lines.push({
+        label: "Pattern Rush best",
+        value: `${y.rush.best} correct in 60 seconds`,
+        detail: `${y.rush.completed} completed run${y.rush.completed === 1 ? "" : "s"}${y.rush.best_streak != null ? ` · best streak ${y.rush.best_streak}` : ""}`,
+      });
+    }
+    const big =
+      bestDay && bestDay.value != null && bestDay.value > 0
+        ? `${bestDay.value}/3`
+        : y.rush.best != null
+          ? `${y.rush.best}`
+          : `${y.pattern.correct}/${y.pattern.answered}`;
+    cards.push({
+      key: "pattern",
+      kicker: "Chart reading",
+      title: "Pattern Hunter & Rush",
+      icon: "candles",
+      accent: "var(--gold)",
+      big,
+      bigSub:
+        bestDay && bestDay.value != null && bestDay.value > 0
+          ? "Best Pattern Hunter day — correct reads of 3"
+          : "Best Pattern Rush score — correct reads in 60 seconds",
+      lines,
+    });
+    summary.push({
+      label: "Patterns",
+      value: [
+        y.pattern.answered > 0
+          ? `Hunter ${y.pattern.correct}/${y.pattern.answered} correct`
+          : null,
+        y.rush.completed > 0 && y.rush.best != null
+          ? `Rush best ${y.rush.best}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    });
+  }
+
+  // Trades + best Coach grade.
+  if (y.trades.count > 0) {
+    const bestClose = rec("best_closed_trade");
+    const lines: YearLine[] = [
+      {
+        label: "BTC trades",
+        value: `${y.trades.buys} buys · ${y.trades.sells} sells`,
+        detail:
+          y.trades.closed > 0
+            ? `${y.trades.closed} closed · ${y.trades.close_wins} green · ${y.trades.close_losses} red (FIFO journal)`
+            : "No closed trade yet — open BTC doesn't count until it closes",
+      },
+    ];
+    if (bestClose && bestClose.value != null) {
+      lines.push({
+        label: "Best closed trade",
+        value: `${fmtSignedCoins(bestClose.value)} booked`,
+        detail: [bestClose.source.label, bestClose.source.detail]
+          .filter(Boolean)
+          .join(" · "),
+      });
+    }
+    if (grade) {
+      lines.push({
+        label: "Best Coach grade",
+        value: `${grade.letter} · ${grade.score}/100`,
+        detail: "Graded by the Coach's Review rubric over your closed trades",
+      });
+    } else if (gradePending && y.trades.closed > 0) {
+      lines.push({
+        label: "Best Coach grade",
+        value: "Grading…",
+        detail: "Reading the real Coinbase candles the Coach grades from",
+      });
+    }
+    cards.push({
+      key: "trades",
+      kicker: "BTC/USD trades",
+      title: "Your book",
+      icon: "chart",
+      accent: "var(--teal)",
+      big: `${y.trades.count} trades`,
+      bigSub: "Every fill on the record — coins in, coins out, nothing invented",
+      lines,
+    });
+    summary.push({
+      label: "Trades",
+      value: `${y.trades.count} BTC trades · ${y.trades.closed} closed${grade ? ` · best Coach grade ${grade.letter}` : ""}`,
+    });
+  }
+
+  // Season 1 finish.
+  if (y.season1 && (y.season1.points > 0 || y.season1.milestones_claimed > 0)) {
+    const s = y.season1;
+    const lines: YearLine[] = [
+      {
+        label: "Milestones",
+        value: `${s.milestones_claimed} of ${s.milestones_total} claimed`,
+        detail: `${s.coins_claimed} coins claimed and kept${s.milestones_expired > 0 ? ` · ${s.milestones_expired} unclaimed expired at season end` : ""}`,
+      },
+      {
+        label: "Season flair",
+        value: s.flair_claimed
+          ? "Season 1 Veteran — earned and kept"
+          : s.flair_earned
+            ? "Earned but never claimed — expired at season end"
+            : `Finished ${s.flair_threshold - s.points} pts short of the ${s.flair_threshold}-pt flair`,
+        detail: `${fmtShareDayKey(s.start_day)} – ${fmtShareDayKey(s.end_day)} · free track`,
+      },
+    ];
+    cards.push({
+      key: "season1",
+      kicker: "Season 1 finish",
+      title: "The first season",
+      icon: "trophy",
+      accent: "var(--gold)",
+      big: `${s.points} pts`,
+      bigSub: `Season 1 final points · ${fmtShareDayKey(s.start_day)} – ${fmtShareDayKey(s.end_day)}`,
+      lines,
+    });
+    summary.push({
+      label: "Season 1",
+      value: `${s.points} pts · ${s.milestones_claimed}/${s.milestones_total} milestones claimed`,
+    });
+  }
+
+  // Title moments — only when the ledger holds one involving you.
+  if (y.title_moments.length > 0) {
+    cards.push({
+      key: "titles",
+      kicker: "Title moments",
+      title: "Belt & crown",
+      icon: "medal",
+      accent: "var(--gold)",
+      big: `${y.title_moments.length} moment${y.title_moments.length === 1 ? "" : "s"}`,
+      bigSub: "From the title-history ledger — earned, never bought",
+      lines: y.title_moments.slice(0, 4).map((m) => ({
+        label: m.title === "belt" ? "Champion Belt" : "Richest Crown",
+        value: m.detail,
+        detail: m.date_label,
+      })),
+    });
+    summary.push({
+      label: "Titles",
+      value: `${y.title_moments.length} title moment${y.title_moments.length === 1 ? "" : "s"}`,
+    });
+  }
+
+  return { cards, summary };
+}
+
+function YearSheet({
+  data,
+  identity,
+  onClose,
+}: {
+  data: State;
+  identity: ShareIdentity;
+  onClose: () => void;
+}) {
+  const reduced = usePrefersReducedMotion();
+  const yearQ = useQuery({
+    queryKey: ["recordYear"],
+    queryFn: () => api.getRecordYear({}),
+    retry: 2,
+  });
+  const candlesQ = useCandles("24H", 300, true);
+  const candles: Candle[] = candlesQ.data?.ok ? candlesQ.data.candles : [];
+  const grade = bestCoachGrade(data, candles, candlesQ.data?.ok === true);
+  const [shareCard, setShareCard] = useState<ShareCardData | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [index, setIndex] = useState(0);
+
+  const y = yearQ.data?.ok ? yearQ.data : null;
+  const { cards, summary } = y
+    ? buildYearCards(y, grade, candlesQ.isPending)
+    : { cards: [], summary: [] };
+  const windowLabel = y?.joined_day_key
+    ? `since you joined · ${monthYearLabel(y.joined_day_key)}`
+    : "from your real record";
+  // Story cards + the final share card.
+  const total = cards.length + (cards.length > 0 ? 1 : 0);
+
+  const goToCard = (i: number) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const card = el.children[0] as HTMLElement | undefined;
+    const step = card ? card.offsetWidth + 12 : el.clientWidth;
+    el.scrollTo({ left: i * step, behavior: reduced ? "auto" : "smooth" });
+    setIndex(i);
+  };
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const card = el.children[0] as HTMLElement | undefined;
+    const step = card ? card.offsetWidth + 12 : el.clientWidth;
+    if (step > 0) setIndex(clamp(Math.round(el.scrollLeft / step), 0, total - 1));
+  };
+
+  const openShare = () => {
+    if (!y) return;
+    const copyLines = summary.map((r) => `${r.label}: ${r.value}`);
+    const card: Omit<ShareCardData, "ariaLabel"> = {
+      kicker: "Your 2026 in the League",
+      headline: "MY 2026",
+      tone: "title",
+      object: "coin",
+      bigLine: windowLabel,
+      rows: summary,
+      copyText: `${identity.name} — Your 2026 in the League (${windowLabel})\n${copyLines.join("\n")}\nPaper Trading League — Earned. Never bought.`,
+    };
+    setShareCard({ ...card, ariaLabel: shareAriaLabel(card) });
+  };
+
+  return (
+    <BottomSheet
+      label="Your 2026 in the League"
+      title="Your 2026 in the League"
+      subtitle={`${windowLabel} — swipe or tap through your year. Every card is your real record; a category with nothing true to say isn't dealt.`}
+      onClose={onClose}
+    >
+      {yearQ.isPending ? (
+        <p className="mono mt-4 text-[12px] font-semibold text-[var(--dim)]" role="status">
+          Reading your record — duels, streaks, picks, patterns, trades, Season 1…
+        </p>
+      ) : !y ? (
+        <div className="mt-4 flex items-center gap-3">
+          <p className="min-w-0 flex-1 text-sm text-[var(--dim)]">
+            Your 2026 couldn't load — nothing was guessed. Your record itself is untouched.
+          </p>
+          <button
+            type="button"
+            className={`${ghostBtn} shrink-0`}
+            onClick={() => yearQ.refetch()}
+            aria-label="Retry loading Your 2026 in the League"
+          >
+            Retry
+          </button>
+        </div>
+      ) : cards.length === 0 ? (
+        <p className="mt-4 text-sm leading-relaxed text-[var(--dim)]">
+          No story cards yet — finish a duel, call a Daily Pick, or close a
+          trade and your 2026 starts dealing itself. Nothing is padded out
+          to fill the deck.
+        </p>
+      ) : (
+        <>
+          <div
+            ref={scrollRef}
+            onScroll={onScroll}
+            className="briefing-scroll -mx-5 mt-4 flex snap-x snap-mandatory gap-3 overflow-x-auto px-5 pb-1"
+            aria-label={`Your 2026 story cards, ${total} cards. Swipe sideways, tap a card for the next, or use the previous and next buttons.`}
+          >
+            {cards.map((card, i) => (
+              <article
+                key={card.key}
+                aria-label={`2026 card ${i + 1} of ${total}: ${card.kicker} — ${card.title}. ${card.big}. ${card.bigSub}`}
+                className="purple-card flex w-[84%] shrink-0 snap-center cursor-pointer flex-col rounded-[var(--radius)] p-4"
+                onClick={() => goToCard(Math.min(total - 1, i + 1))}
+              >
+                <div className="flex items-center gap-2">
+                  <span
+                    className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-[var(--surface2)]"
+                    aria-hidden
+                  >
+                    <Icon name={card.icon} size={19} className="text-[var(--gold)]" />
+                  </span>
+                  <div className="min-w-0">
+                    <p
+                      className="mono text-[10px] font-black tracking-[0.18em] uppercase"
+                      style={{ color: card.accent }}
+                    >
+                      {card.kicker}
+                    </p>
+                    <h3 className="font-display text-[17px] leading-tight font-black break-words">
+                      {card.title}
+                    </h3>
+                  </div>
+                  <span className="mono ml-auto shrink-0 rounded-full bg-[var(--surface3)] px-2 py-0.5 text-[10px] font-bold text-[var(--dim)]">
+                    {i + 1}/{total}
+                  </span>
+                </div>
+                <p className="score-number font-display mt-3 text-[34px] leading-none break-words text-white">
+                  {card.big}
+                </p>
+                <p className="mono mt-1.5 text-[12px] leading-relaxed font-semibold text-[#d8cff7]">
+                  {card.bigSub}
+                </p>
+                <div className="mt-2 mb-3">
+                  {card.lines.map((line) => (
+                    <div key={line.label} className="border-t border-[var(--border)] py-2.5">
+                      <span className="mono block text-[10px] font-black tracking-[0.14em] text-[var(--dim)] uppercase">
+                        {line.label}
+                      </span>
+                      <span className="mt-0.5 block text-[14px] leading-snug font-extrabold break-words">
+                        {line.value}
+                      </span>
+                      {line.detail ? (
+                        <span className="mono mt-0.5 block text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+                          {line.detail}
+                        </span>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+                <p className="mono mt-auto text-center text-[11px] font-bold text-[var(--dim)]">
+                  Tap for the next card →
+                </p>
+              </article>
+            ))}
+            {/* Final card — the shareable summary. */}
+            <article
+              aria-label={`2026 card ${total} of ${total}: your year in one card. ${summary.map((r) => `${r.label}: ${r.value}`).join(". ")}`}
+              className="purple-card flex w-[84%] shrink-0 snap-center flex-col rounded-[var(--radius)] p-4"
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-[var(--surface2)]"
+                  aria-hidden
+                >
+                  <Icon name="trophy" size={19} className="text-[var(--gold)]" />
+                </span>
+                <div className="min-w-0">
+                  <p className="mono text-[10px] font-black tracking-[0.18em] text-[var(--gold)] uppercase">
+                    Your 2026
+                  </p>
+                  <h3 className="font-display text-[17px] leading-tight font-black break-words">
+                    The year in one card
+                  </h3>
+                </div>
+                <span className="mono ml-auto shrink-0 rounded-full bg-[var(--surface3)] px-2 py-0.5 text-[10px] font-bold text-[var(--dim)]">
+                  {total}/{total}
+                </span>
+              </div>
+              <p className="mono mt-2 text-[12px] leading-relaxed font-semibold text-[#d8cff7]">
+                {windowLabel} — only the cards your record earned, nothing padded.
+              </p>
+              <div className="mt-2 mb-3">
+                {summary.map((r) => (
+                  <div key={r.label} className="border-t border-[var(--border)] py-2.5">
+                    <span className="mono block text-[10px] font-black tracking-[0.14em] text-[var(--dim)] uppercase">
+                      {r.label}
+                    </span>
+                    <span className="mt-0.5 block text-[14px] leading-snug font-extrabold break-words">
+                      {r.value}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={openShare}
+                aria-label="Share your 2026 summary — copy the text or use your device share sheet. Nothing is posted for you."
+                className="mono mt-auto flex w-full items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] px-4 py-2.5 text-[13px] font-black text-[var(--accent-ink)]"
+              >
+                <Icon name="share" size={15} strokeWidth={2.6} />
+                Share your 2026
+              </button>
+            </article>
+          </div>
+          <div className="mt-3 flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => goToCard(Math.max(0, index - 1))}
+              disabled={index === 0}
+              aria-label="Previous 2026 card"
+              className="mono rounded-full bg-[var(--surface3)] px-3.5 py-2 text-[12px] font-black text-[var(--text)] disabled:opacity-35"
+            >
+              ← Prev
+            </button>
+            <div className="flex items-center gap-1.5">
+              {Array.from({ length: total }, (_, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  onClick={() => goToCard(i)}
+                  aria-label={`Go to 2026 card ${i + 1} of ${total}`}
+                  aria-current={i === index ? "true" : undefined}
+                  className="grid h-6 w-6 place-items-center rounded-full"
+                >
+                  <span
+                    aria-hidden
+                    className="block h-2 rounded-full transition-all"
+                    style={{
+                      width: i === index ? 18 : 8,
+                      background: i === index ? "var(--accent)" : "var(--surface3)",
+                    }}
+                  />
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => goToCard(Math.min(total - 1, index + 1))}
+              disabled={index >= total - 1}
+              aria-label="Next 2026 card"
+              className="mono rounded-full bg-[var(--surface3)] px-3.5 py-2 text-[12px] font-black text-[var(--text)] disabled:opacity-35"
+            >
+              Next →
+            </button>
+          </div>
+          <p className="mono mt-3 text-[11px] leading-relaxed text-[var(--dim)]">
+            Read-only — looking at your year moves no coins and earns no XP.
+            On Home through January, then archived with Season 1 in the
+            season sheet.
+          </p>
+        </>
+      )}
+      {shareCard ? (
+        <ResultCardSheet
+          card={shareCard}
+          identity={identity}
+          onClose={() => setShareCard(null)}
+        />
+      ) : null}
+    </BottomSheet>
+  );
+}
+
+// Piecewise fill between printed rungs: each rung-to-rung stretch
+// is one equal segment, so the bar and the ladder under it always
+// agree. Above the top rung the bar is full and says so.
+function skillFillPct(value: number, ladder: number[]): number {
+  if (value <= 0 || ladder.length === 0) return 0;
+  const top = ladder[ladder.length - 1]!;
+  if (value >= top) return 100;
+  let prev = 0;
+  for (let i = 0; i < ladder.length; i++) {
+    const rung = ladder[i]!;
+    if (value < rung) {
+      const seg = (value - prev) / Math.max(rung - prev, 1);
+      return ((i + seg) / ladder.length) * 100;
+    }
+    prev = rung;
+  }
+  return 100;
+}
+
+type SkillSource = "dueling" | "chart" | "discipline" | "timing" | "consistency";
+
+function TraderSkillsSheet({
+  data,
+  onClose,
+  onOpenSource,
+}: {
+  data: State;
+  onClose: () => void;
+  onOpenSource: (source: SkillSource) => void;
+}) {
+  const yearQ = useQuery({
+    queryKey: ["recordYear"],
+    queryFn: () => api.getRecordYear({}),
+    retry: 2,
+  });
+  const candlesQ = useCandles("24H", 300, true);
+  const candles: Candle[] = candlesQ.data?.ok ? candlesQ.data.candles : [];
+  const grade = bestCoachGrade(data, candles, candlesQ.data?.ok === true);
+  const y = yearQ.data?.ok ? yearQ.data : null;
+
+  type Skill = {
+    key: SkillSource;
+    title: string;
+    icon: IconName;
+    accent: string;
+    value: number | null; // null = locked
+    ladder: number[];
+    ladderUnit: string;
+    counts: string[];
+    lockedNote?: string;
+    sourceLabel: string;
+  };
+  const skills: Skill[] = [];
+  if (y) {
+    const bestScore = yearRecord(y, "best_duel_score");
+    const bestDay = yearRecord(y, "pattern_best_day");
+    const playStreak = yearRecord(y, "play_streak");
+    const disciplineLocked = y.trades.tagged < y.trades.tag_unlock_at;
+    skills.push(
+      {
+        key: "dueling",
+        title: "Dueling",
+        icon: "swords",
+        accent: "var(--accent)",
+        value: y.duels.finished,
+        ladder: [1, 5, 10, 25, 50],
+        ladderUnit: "finished duels",
+        counts: [
+          `${y.duels.finished} finished · ${y.duels.wins}W–${y.duels.losses}L${y.duels.win_pct != null ? ` · ${Math.round(y.duels.win_pct)}% won` : ""}`,
+          bestScore && bestScore.value != null
+            ? `Best score ${bestScore.value.toFixed(1)}${bestScore.source.label ? ` · ${bestScore.source.label}` : ""}`
+            : "No finished duel has a stamped score yet",
+        ],
+        sourceLabel: "Open your duel list on Battle",
+      },
+      {
+        key: "chart",
+        title: "Chart Reading",
+        icon: "candles",
+        accent: "var(--gold)",
+        value: y.pattern.correct,
+        ladder: [1, 5, 10, 25, 50],
+        ladderUnit: "correct Hunter reads",
+        counts: [
+          `Pattern Hunter ${y.pattern.correct} correct of ${y.pattern.answered} answered · ${y.pattern.days_played} day${y.pattern.days_played === 1 ? "" : "s"}${bestDay && bestDay.value != null && bestDay.value > 0 ? ` · best day ${bestDay.value}/3` : ""}`,
+          y.rush.completed > 0 && y.rush.best != null
+            ? `Pattern Rush best ${y.rush.best} correct · ${y.rush.completed} completed run${y.rush.completed === 1 ? "" : "s"}`
+            : "Pattern Rush — no completed run yet",
+        ],
+        sourceLabel: "Open Pattern Hunter",
+      },
+      {
+        key: "discipline",
+        title: "Discipline",
+        icon: "target",
+        accent: "var(--teal)",
+        value: disciplineLocked ? null : y.trades.plan_followed,
+        ladder: [3, 5, 10, 20, 40],
+        ladderUnit: "plan-followed tagged closes",
+        counts: disciplineLocked
+          ? [
+              `${y.trades.tagged} of ${y.trades.tag_unlock_at} closes tagged · ${y.trades.plan_followed} plan-followed · ${y.trades.plan_not_followed} not followed`,
+            ]
+          : [
+              `${y.trades.plan_followed} plan-followed of ${y.trades.tagged} tagged closes · ${y.trades.plan_not_followed} not followed`,
+            ],
+        lockedNote: disciplineLocked
+          ? `Locked — tag ${y.trades.tag_unlock_at} closes in the Journal to unlock (the Journal's own tag gate).`
+          : undefined,
+        sourceLabel: "Open the Trade Journal to tag closes",
+      },
+      {
+        key: "timing",
+        title: "Timing",
+        icon: "clock",
+        accent: "#b79cff",
+        value: y.picks.correct,
+        ladder: [1, 3, 5, 10, 20],
+        ladderUnit: "correct Daily Picks",
+        counts: [
+          `Daily Pick ${y.picks.correct} correct · ${y.picks.missed} missed · ${y.picks.settled} settled`,
+          grade
+            ? `Best Coach grade ${grade.letter} · ${grade.score}/100`
+            : y.trades.closed > 0
+              ? "Best Coach grade — grading from Coinbase candles…"
+              : "No closed trade to grade yet",
+        ],
+        sourceLabel: "Open the Daily Pick and its history",
+      },
+      {
+        key: "consistency",
+        title: "Consistency",
+        icon: "flame",
+        accent: "var(--gold)",
+        value: playStreak?.value ?? 0,
+        ladder: [2, 3, 7, 14, 30],
+        ladderUnit: "best play-streak days",
+        counts: [
+          `Best play streak ${playStreak?.value ?? 0} day${(playStreak?.value ?? 0) === 1 ? "" : "s"}${playStreak?.source.label ? ` · ${playStreak.source.label}` : ""} · current ${y.streak.current}`,
+          `${y.quests.daily_claimed + y.quests.weekly_claimed} quests claimed (${y.quests.daily_claimed} daily · ${y.quests.weekly_claimed} weekly) · ${y.quests.coins_earned} coins`,
+        ],
+        sourceLabel: "Open the streak calendar",
+      },
+    );
+  }
+
+  return (
+    <BottomSheet
+      label="Trader Skills"
+      title="Trader Skills"
+      subtitle="Five honest bars — each one only its own printed counts, ladder shown. Tap a bar to open its source."
+      onClose={onClose}
+    >
+      {yearQ.isPending ? (
+        <p className="mono mt-4 text-[12px] font-semibold text-[var(--dim)]" role="status">
+          Reading your record…
+        </p>
+      ) : !y ? (
+        <div className="mt-4 flex items-center gap-3">
+          <p className="min-w-0 flex-1 text-sm text-[var(--dim)]">
+            Trader Skills couldn't load — nothing was guessed.
+          </p>
+          <button
+            type="button"
+            className={`${ghostBtn} shrink-0`}
+            onClick={() => yearQ.refetch()}
+            aria-label="Retry loading Trader Skills"
+          >
+            Retry
+          </button>
+        </div>
+      ) : (
+        <div className="mt-4 space-y-2.5">
+          {skills.map((skill) => {
+            const locked = skill.value == null;
+            const fill = locked ? 0 : skillFillPct(skill.value!, skill.ladder);
+            const nextRung = locked
+              ? null
+              : (skill.ladder.find((r) => skill.value! < r) ?? null);
+            return (
+              <button
+                key={skill.key}
+                type="button"
+                onClick={() => onOpenSource(skill.key)}
+                aria-label={`${skill.title} skill${locked ? `, locked. ${skill.lockedNote ?? ""}` : ""}. ${skill.counts.join(". ")}. Ladder: ${skill.ladder.join(", ")} ${skill.ladderUnit}. ${skill.sourceLabel}.`}
+                className={`${cardCls} block w-full p-4 text-left`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <span
+                    className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl"
+                    style={{
+                      background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)",
+                    }}
+                    aria-hidden
+                  >
+                    <span style={{ color: skill.accent }} className="grid place-items-center">
+                      <Icon name={locked ? "lock" : skill.icon} size={20} />
+                    </span>
+                  </span>
+                  <span className="font-display min-w-0 flex-1 text-[16px] leading-tight font-extrabold">
+                    {skill.title}
+                  </span>
+                  <span className="mono shrink-0 text-[11px] font-bold text-[var(--dim)]">
+                    {locked
+                      ? "Locked"
+                      : nextRung != null
+                        ? `${skill.value} · next rung ${nextRung}`
+                        : `${skill.value} · top rung held`}
+                  </span>
+                  <Icon name="chevron" size={16} className="shrink-0 text-[var(--faint)]" />
+                </span>
+                <span
+                  className="relative mt-3 block h-2.5 overflow-hidden rounded-full bg-[var(--surface3)]"
+                  aria-hidden
+                >
+                  <span
+                    className="block h-full rounded-full transition-all"
+                    style={{
+                      width: `${fill}%`,
+                      background: locked ? "var(--surface3)" : skill.accent,
+                    }}
+                  />
+                  {skill.ladder.slice(0, -1).map((_, i) => (
+                    <span
+                      key={i}
+                      className="absolute top-0 h-full w-px bg-[var(--bg)] opacity-70"
+                      style={{ left: `${((i + 1) / skill.ladder.length) * 100}%` }}
+                    />
+                  ))}
+                </span>
+                <span className="mono mt-1.5 flex items-center justify-between text-[10px] font-bold text-[var(--faint)]" aria-hidden>
+                  {skill.ladder.map((rung) => (
+                    <span
+                      key={rung}
+                      style={
+                        !locked && skill.value! >= rung
+                          ? { color: skill.accent }
+                          : undefined
+                      }
+                    >
+                      {rung}
+                    </span>
+                  ))}
+                </span>
+                <span className="mono block text-[10px] font-semibold text-[var(--faint)]">
+                  Ladder: {skill.ladderUnit}
+                  {!locked && nextRung != null
+                    ? ` · ${nextRung - skill.value!} to the next rung`
+                    : ""}
+                </span>
+                {skill.counts.map((line) => (
+                  <span
+                    key={line}
+                    className="mono mt-1 block text-[12px] leading-relaxed font-semibold break-words text-[var(--dim)]"
+                  >
+                    {line}
+                  </span>
+                ))}
+                {skill.lockedNote ? (
+                  <span className="mono mt-1 block text-[12px] leading-relaxed font-bold text-[var(--gold)]">
+                    {skill.lockedNote}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
+        No composite rating, no percentile against the bots — five separate
+        counts, each exactly as printed. Looking moves no coins and earns
+        no XP.
+      </p>
+    </BottomSheet>
+  );
+}
+
+// Journal opened from Trader Skills (Discipline's source): the
+// same JournalSheet the Trade tab opens, with its Coach's Review
+// nested the same way.
+function JournalDetailSheet({
+  data,
+  onClose,
+}: {
+  data: State;
+  onClose: () => void;
+}) {
+  const [coachSellId, setCoachSellId] = useState<number | null>(null);
+  return (
+    <>
+      <JournalSheet onClose={onClose} onOpenCoach={setCoachSellId} />
+      {coachSellId != null ? (
+        <CoachReviewSheet
+          target={{ sellId: coachSellId }}
+          trades={data.trades}
+          settings={data.profile?.indicator_settings ?? DEFAULT_INDICATOR_SETTINGS}
+          onClose={() => setCoachSellId(null)}
+        />
+      ) : null}
+    </>
+  );
+}
+
+// ---------- Trophy Showcase Pins (Profile fighter card) ----------
+// Three showcase slots on the fighter card. The server derives
+// the earned set (title moments, Receipts cards, bronze+ medals,
+// claimed season flair) and validates every pin against it —
+// unearned moments are never listed, so there is nothing to fake.
+// Pinned moments render as medallions; tapping one opens its
+// source (share card / Coach's Review / Records / season sheet)
+// nested above the card. Pins are cosmetic identity only.
+
+type ShowcaseState = ApiResponse<typeof api, "getShowcase">;
+type ShowcaseMoment = ShowcaseState["moments"][number];
+
+function ShowcaseGlyph({ moment, size = 40 }: { moment: ShowcaseMoment; size?: number }) {
+  if (moment.glyph === "belt") return <Belt3D size={size + 8} />;
+  if (moment.glyph === "crown") return <RichestCrown3D size={size} />;
+  if (moment.glyph === "medal" && moment.tier) {
+    return <Medal3D tier={moment.tier} size={size - 4} />;
+  }
+  const icon =
+    moment.glyph === "swords"
+      ? "swords"
+      : moment.glyph === "chart"
+        ? "chart"
+        : moment.glyph === "target"
+          ? "target"
+          : moment.glyph === "candles"
+            ? "candles"
+            : "medal";
+  return (
+    <span
+      className="grid shrink-0 place-items-center rounded-full"
+      style={{
+        width: size,
+        height: size,
+        background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)",
+        boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.45)",
+      }}
+      aria-hidden
+    >
+      <Icon
+        name={icon}
+        size={Math.round(size * 0.52)}
+        className={
+          moment.glyph === "chart"
+            ? "text-[var(--teal)]"
+            : moment.glyph === "season"
+              ? "text-[var(--gold)]"
+              : "text-[var(--accent)]"
+        }
+      />
+    </span>
+  );
+}
+
+function ShowcaseStrip({
+  data,
+  identity,
+  onOpenRecords,
+  onOpenSeason,
+}: {
+  data: State;
+  identity: ShareIdentity;
+  onOpenRecords: () => void;
+  onOpenSeason: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const showcaseQ = useQuery({
+    queryKey: ["showcase"],
+    queryFn: () => api.getShowcase({}),
+    retry: 2,
+  });
+  const receiptsQ = useQuery({
+    queryKey: ["receipts"],
+    queryFn: () => api.getReceipts({}),
+    retry: 2,
+  });
+  const [pickerSlot, setPickerSlot] = useState<number | null>(null);
+  const [shareCard, setShareCard] = useState<ShareCardData | null>(null);
+  const [coachSellId, setCoachSellId] = useState<number | null>(null);
+  const [status, setStatus] = useState("");
+  const settings =
+    data.profile?.indicator_settings ?? DEFAULT_INDICATOR_SETTINGS;
+
+  const pins = showcaseQ.data?.ok ? showcaseQ.data.pins : [];
+  const moments = showcaseQ.data?.ok ? showcaseQ.data.moments : [];
+  const byId = new Map(moments.map((m) => [m.id, m]));
+  const slots: Array<ShowcaseMoment | null> = [0, 1, 2].map((i) => {
+    const id = pins[i];
+    return id ? (byId.get(id) ?? null) : null;
+  });
+
+  const saveMut = useMutation({
+    mutationFn: (next: Array<string | null>) =>
+      api.setShowcasePins({ pins: next }),
+    onSuccess: (res) => {
+      setStatus(res.message);
+      void queryClient.invalidateQueries({ queryKey: ["showcase"] });
+    },
+    onError: (e) => {
+      setStatus(
+        e instanceof Error
+          ? e.message
+          : "Showcase couldn't save — nothing changed.",
+      );
+    },
+  });
+
+  const pinIntoSlot = (slot: number, momentId: string) => {
+    const next: Array<string | null> = [0, 1, 2].map((i) =>
+      i === slot ? momentId : pins[i] === momentId ? null : (pins[i] ?? null),
+    );
+    saveMut.mutate(next);
+  };
+  const clearSlot = (slot: number) => {
+    saveMut.mutate([0, 1, 2].map((i) => (i === slot ? null : (pins[i] ?? null))));
+  };
+
+  const openMoment = async (m: ShowcaseMoment) => {
+    if (m.category === "medal") {
+      onOpenRecords();
+      return;
+    }
+    if (m.category === "flair") {
+      onOpenSeason();
+      return;
+    }
+    if (m.title_history_id != null) {
+      const row = data.titles.history.find((h) => h.id === m.title_history_id);
+      const card = row ? titleHistoryShareCard(row, identity.name) : null;
+      if (card) setShareCard(card);
+      return;
+    }
+    if (m.duel_id != null) {
+      const duel = data.duels.find((d) => d.id === m.duel_id);
+      if (duel) {
+        setShareCard(duelShareCard(duel, identity.name, seriesInfo(data.duels, duel)));
+      }
+      return;
+    }
+    if (m.sell_id != null) {
+      setCoachSellId(m.sell_id);
+      return;
+    }
+    // Pick streak / Pattern Hunter day / season milestone cards
+    // build from the Receipts derivation.
+    const receipts = receiptsQ.data?.ok
+      ? receiptsQ.data
+      : (await receiptsQ.refetch()).data;
+    if (!receipts?.ok) return;
+    if (m.id === "pick-streak" && receipts.pick_streak) {
+      setShareCard(pickStreakShareCard(receipts.pick_streak, identity.name));
+    } else if (m.id === "pattern-day" && receipts.pattern_best_day) {
+      setShareCard(patternDayShareCard(receipts.pattern_best_day, identity.name));
+    } else if (m.id.startsWith("season-") && receipts.season_milestone) {
+      setShareCard(seasonMilestoneShareCard(receipts.season_milestone, identity.name));
+    }
+  };
+
+  return (
+    <div className="mt-4">
+      <div className="flex items-center justify-between">
+        <p className="mono text-[10px] font-black tracking-[0.18em] text-[var(--dim)] uppercase">
+          Showcase
+        </p>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setStatus("");
+            setPickerSlot(slots.findIndex((s) => s == null) >= 0 ? slots.findIndex((s) => s == null) : 0);
+          }}
+          className="mono flex items-center gap-1 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-[10px] font-black tracking-wide uppercase"
+          style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+          aria-label="Edit showcase pins — choose which earned moments sit on your fighter card"
+        >
+          <Icon name="pencil" size={11} /> Edit
+        </button>
+      </div>
+      {showcaseQ.isPending ? (
+        <p className="mono mt-2.5 text-center text-[11px] font-semibold text-[var(--dim)]" role="status">
+          Loading your showcase…
+        </p>
+      ) : showcaseQ.isError ? (
+        <div className="mt-2.5 flex items-center justify-center gap-3">
+          <p className="text-xs text-[var(--dim)]">Showcase couldn't load.</p>
+          <button
+            type="button"
+            className={ghostBtn}
+            onClick={(e) => {
+              e.stopPropagation();
+              void showcaseQ.refetch();
+            }}
+            aria-label="Retry loading your showcase"
+          >
+            Retry
+          </button>
+        </div>
+      ) : (
+        <div className="mt-2.5 grid grid-cols-3 gap-2">
+          {slots.map((moment, i) =>
+            moment ? (
+              <button
+                key={`slot-${i}`}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void openMoment(moment);
+                }}
+                className="flex min-h-[104px] flex-col items-center justify-start gap-1.5 rounded-2xl bg-[var(--surface2)] px-2 py-3"
+                style={{ boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.4)" }}
+                aria-label={`Showcase slot ${i + 1}: ${moment.kicker} — ${moment.headline}. ${moment.detail}. Opens its source.`}
+              >
+                <ShowcaseGlyph moment={moment} size={40} />
+                <span className="text-center text-[10px] leading-tight font-bold break-words">
+                  {moment.short}
+                </span>
+              </button>
+            ) : (
+              <button
+                key={`slot-${i}`}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setStatus("");
+                  setPickerSlot(i);
+                }}
+                className="flex min-h-[104px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-[var(--border-strong)] px-2 py-3 text-[var(--dim)]"
+                aria-label={`Showcase slot ${i + 1} is empty — pin a moment you have already earned`}
+              >
+                <Icon name="sparkle" size={18} className="text-[var(--faint)]" />
+                <span className="text-center text-[10px] leading-tight font-bold">
+                  Pin a moment
+                </span>
+              </button>
+            ),
+          )}
+        </div>
+      )}
+
+      {pickerSlot != null ? (
+        <BottomSheet
+          label="Showcase picker"
+          title="Showcase"
+          subtitle="Pin up to 3 moments you have already earned to your fighter card. Only earned moments are listed — nothing unearned, nothing padded."
+          onClose={() => setPickerSlot(null)}
+        >
+          <div className="mt-4 flex gap-2" role="group" aria-label="Choose a showcase slot">
+            {[0, 1, 2].map((i) => {
+              const occupant = slots[i];
+              const selected = pickerSlot === i;
+              return (
+                <button
+                  key={i}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setPickerSlot(i)}
+                  className="min-w-0 flex-1 rounded-2xl px-2 py-2.5 text-center"
+                  style={{
+                    background: selected ? "var(--accent)" : "var(--surface2)",
+                    color: selected ? "var(--accent-ink)" : "var(--text)",
+                    boxShadow: selected
+                      ? "none"
+                      : "inset 0 0 0 1px var(--border)",
+                  }}
+                  aria-label={`Slot ${i + 1}${occupant ? `: ${occupant.short}` : ": empty"}${selected ? " (selected)" : ""}`}
+                >
+                  <span className="mono block text-[10px] font-black tracking-widest uppercase">
+                    Slot {i + 1}
+                  </span>
+                  <span className="mt-0.5 block text-[11px] leading-tight font-bold break-words">
+                    {occupant ? occupant.short : "Empty"}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          {slots[pickerSlot] ? (
+            <button
+              type="button"
+              disabled={saveMut.isPending}
+              onClick={() => clearSlot(pickerSlot)}
+              className={`${ghostBtn} mt-3 w-full`}
+              aria-label={`Unpin slot ${pickerSlot + 1} — remove ${slots[pickerSlot]?.short ?? "the moment"} from your showcase`}
+            >
+              Unpin slot {pickerSlot + 1}
+            </button>
+          ) : null}
+          {status ? (
+            <p className="mono mt-3 text-[11px] leading-relaxed font-semibold text-[var(--dim)]" role="status">
+              {status}
+            </p>
+          ) : null}
+          {moments.length > 0 ? (
+            <div className="mt-4 space-y-2.5">
+              {moments.map((m) => {
+                const pinnedAt = pins.indexOf(m.id);
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    disabled={saveMut.isPending}
+                    onClick={() => pinIntoSlot(pickerSlot, m.id)}
+                    aria-label={`Pin to slot ${pickerSlot + 1}: ${m.kicker} — ${m.headline}. ${m.detail}.${pinnedAt >= 0 ? ` Currently pinned in slot ${pinnedAt + 1}.` : ""}`}
+                    className={`${cardCls} flex w-full items-center gap-3 p-4 text-left`}
+                    style={
+                      pinnedAt >= 0
+                        ? { boxShadow: "inset 0 0 0 1px rgba(255,201,60,0.45)" }
+                        : undefined
+                    }
+                  >
+                    <span className="grid w-12 shrink-0 place-items-center" aria-hidden>
+                      <ShowcaseGlyph moment={m} size={40} />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="mono block text-[10px] font-black tracking-[0.16em] text-[var(--dim)] uppercase">
+                        {m.kicker}
+                      </span>
+                      <span className="font-display mt-0.5 block text-[15px] leading-tight font-extrabold break-words">
+                        {m.headline}
+                      </span>
+                      <span className="mono mt-0.5 block text-xs font-semibold break-words text-[var(--dim)]">
+                        {m.detail}
+                      </span>
+                    </span>
+                    {pinnedAt >= 0 ? (
+                      <span className="mono shrink-0 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
+                        Slot {pinnedAt + 1}
+                      </span>
+                    ) : (
+                      <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="mt-4 text-sm leading-relaxed text-[var(--dim)]">
+              No earned moments yet. Win a duel, close a trade, earn a
+              medal, or take a title — the moment becomes pinnable here
+              on its own.
+            </p>
+          )}
+          <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
+            Pins are cosmetic identity only — no coins, no XP, no
+            scoring path reads them. Tap a pinned medallion on your
+            card to open its source.
+          </p>
+        </BottomSheet>
+      ) : null}
+      {shareCard ? (
+        <ResultCardSheet
+          card={shareCard}
+          identity={identity}
+          onClose={() => setShareCard(null)}
+        />
+      ) : null}
+      {coachSellId != null ? (
+        <CoachReviewSheet
+          target={{ sellId: coachSellId }}
+          trades={data.trades}
+          settings={settings}
+          onClose={() => setCoachSellId(null)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
 // ---------- Personal Records + Tiered Medals (Profile row → sheet) ----------
 // Eight personal records from the real record, each with its
 // gold/silver/bronze thresholds printed and the exact gap to the
@@ -5234,6 +6553,751 @@ function PersonalRecordsRow({ onOpen }: { onOpen: () => void }) {
   );
 }
 
+// ---------- Next Up — Closest Wins (Home row → sheet) ----------
+// One Home row carrying only the nearest goal's headline, opening
+// a sheet of the nearest real unlocks across the game: title shot,
+// next Trader Level, next season milestone, nearest medal tier,
+// division promotion. Every number is read from the SAME response
+// its home sheet renders (getState.titles, getTraderLevel,
+// getSeasonState, getPersonalRecords, getDivisionState) — this
+// section derives no second formula, stores nothing, and opening
+// it moves no coins or XP. A goal that is already earned, finished,
+// or impossible right now is absent from the ranked list and named
+// with its reason under "Not on the list" — never zero-filled.
+//
+// Closeness = the share of the goal's step still to go
+// (gap ÷ step), smallest first. The step is each system's own
+// interval: the 3-win title shot, the current level's XP span,
+// the points between season milestones, the medal tier interval,
+// and for division the 3 finished duels a move requires (then the
+// weekly points up to the #2 row). Each row prints its step, and
+// the sheet footer restates the rule plainly.
+
+type NextUpKind = "title" | "level" | "season" | "medal" | "division";
+
+type NextUpGoal = {
+  kind: NextUpKind;
+  headline: string;
+  title: string;
+  gapLine: string;
+  detail: string;
+  stepLine: string;
+  remainingPct: number;
+  progressPct: number;
+  icon: IconName;
+  iconColor: string;
+  actionLabel: string;
+};
+
+type NextUpAbsent = {
+  kind: NextUpKind;
+  label: string;
+  reason: string;
+  actionLabel: string | null;
+};
+
+const NEXT_UP_KIND_ORDER: Record<NextUpKind, number> = {
+  title: 0,
+  level: 1,
+  season: 2,
+  medal: 3,
+  division: 4,
+};
+
+// How a medal record is actually earned next, in plain words —
+// a longest-run record needs a fresh run at the threshold, not
+// one more day added to a run that already ended. The threshold
+// and gap themselves are the records sheet's own figures.
+function medalEarnNote(record: PersonalRecordRow): string {
+  const nextTier = record.next_tier;
+  if (nextTier == null) return "";
+  const at = record.thresholds[nextTier];
+  switch (record.key) {
+    case "best_duel_score":
+      return `one duel score of ${at.toFixed(1)} or better earns it`;
+    case "biggest_pot":
+      return `one pot of ${at.toLocaleString()} coins or more earns it`;
+    case "duel_win_streak":
+      return `a fresh run of ${at} straight duel wins earns it`;
+    case "best_closed_trade":
+      return `one closed trade at +${at.toFixed(2)} coins or better earns it`;
+    case "daily_pick_streak":
+      return `a fresh run of ${at} correct Daily Picks in a row earns it`;
+    case "pattern_best_day":
+      return `${at} correct in one Pattern Hunter day earns it`;
+    case "season_points":
+      return `${at} Season Points in one season earns it`;
+    case "play_streak":
+      return `a fresh ${at}-day run — a trade or duel entered each day — earns it`;
+    default:
+      return `reaching ${at} earns it`;
+  }
+}
+
+function buildNextUpGoals(inputs: {
+  titles: Titles;
+  traderLevel: TraderLevel | null;
+  seasonState: SeasonState | null;
+  records: PersonalRecordsState | null;
+  division: DivisionState | null;
+  failed: Record<Exclude<NextUpKind, "title">, boolean>;
+}): { goals: NextUpGoal[]; absent: NextUpAbsent[] } {
+  const goals: NextUpGoal[] = [];
+  const absent: NextUpAbsent[] = [];
+  const { titles, traderLevel, seasonState, records, division, failed } =
+    inputs;
+
+  // --- Title shot (getState.titles — the Battle hero's figures) ---
+  {
+    const { belt, shot } = titles;
+    if (belt.holder_is_you) {
+      absent.push({
+        kind: "title",
+        label: "Champion Belt",
+        reason: belt.challenger_name
+          ? `You hold the belt — next is your defense vs ${belt.challenger_name} (BOT), not a shot to earn.`
+          : "You hold the belt — a defense is next, not a shot to earn.",
+        actionLabel: "Opens the Battle title path",
+      });
+    } else if (shot.qualified) {
+      absent.push({
+        kind: "title",
+        label: "Title shot",
+        reason: `Title shot earned — ${shotNextStep(titles)}. The fight is waiting in Battle; there is no gap left to close.`,
+        actionLabel: "Opens the Battle title path",
+      });
+    } else if (shot.needs_different_rival) {
+      goals.push({
+        kind: "title",
+        headline: "1 win vs a different rival earns a title shot",
+        title: "Title shot",
+        gapLine: "1 more win — against a different rival",
+        detail: `${shot.streak} straight wagered wins, all vs one rival · beating a different rival qualifies · or reach #1 Power Ranking${shot.power_rank != null ? ` (you're #${shot.power_rank})` : ""} · ${belt.holder_name} (BOT) holds the belt`,
+        stepLine: "Step: 3 straight wins vs 2+ rivals",
+        remainingPct: (1 / 3) * 100,
+        progressPct: (2 / 3) * 100,
+        icon: "trophy",
+        iconColor: "var(--gold)",
+        actionLabel: "Opens the Battle title path",
+      });
+    } else {
+      const left = 3 - shot.progress;
+      goals.push({
+        kind: "title",
+        headline: `${left} win${left === 1 ? "" : "s"} from a title shot`,
+        title: "Title shot",
+        gapLine: `${left} more straight win${left === 1 ? "" : "s"}`,
+        detail: `${shot.progress} of 3 · ${shot.streak} straight wagered win${shot.streak === 1 ? "" : "s"} vs ${shot.rivals_beaten} rival${shot.rivals_beaten === 1 ? "" : "s"} · 3 straight vs 2+ rivals qualifies${left === 1 && shot.rivals_beaten < 2 ? " — that win must be vs a different rival" : ""}, or reach #1 Power Ranking${shot.power_rank != null ? ` (you're #${shot.power_rank})` : ""} · ${belt.holder_name} (BOT) holds the belt`,
+        stepLine: "Step: 3 straight wins vs 2+ rivals",
+        remainingPct: (left / 3) * 100,
+        progressPct: (shot.progress / 3) * 100,
+        icon: "trophy",
+        iconColor: "var(--gold)",
+        actionLabel: "Opens the Battle title path",
+      });
+    }
+  }
+
+  // --- Trader Level (getTraderLevel — the levels sheet's figures) ---
+  if (!traderLevel) {
+    absent.push({
+      kind: "level",
+      label: "Trader Level",
+      reason: failed.level
+        ? "Your XP couldn't load, so no level gap is shown — nothing was guessed."
+        : "Reading your XP…",
+      actionLabel: null,
+    });
+  } else if (
+    traderLevel.next_threshold == null ||
+    traderLevel.next_level == null ||
+    traderLevel.next_level_name == null ||
+    traderLevel.xp_span == null ||
+    traderLevel.xp_span <= 0
+  ) {
+    absent.push({
+      kind: "level",
+      label: "Trader Level",
+      reason: `Level ${traderLevel.level} ${traderLevel.level_name} is the top of the ladder — no next level to earn.`,
+      actionLabel: "Opens your Trader Levels",
+    });
+  } else {
+    const gap = traderLevel.next_threshold - traderLevel.xp;
+    const unlock = traderLevel.ladder.find(
+      (r) => r.level === traderLevel.next_level,
+    )?.unlock_item_name;
+    goals.push({
+      kind: "level",
+      headline: `${gap.toLocaleString()} XP from Level ${traderLevel.next_level} ${traderLevel.next_level_name}`,
+      title: `Trader Level ${traderLevel.next_level} · ${traderLevel.next_level_name}`,
+      gapLine: `${gap.toLocaleString()} XP to go`,
+      detail: `${traderLevel.xp.toLocaleString()} XP total · Level ${traderLevel.level} ${traderLevel.level_name} · ${traderLevel.xp_into_level}/${traderLevel.xp_span} XP toward ${traderLevel.next_level_name}${unlock ? ` · unlocks ${unlock}, free` : ""}`,
+      stepLine: `Step: ${traderLevel.xp_span.toLocaleString()} XP, the Level ${traderLevel.level} → ${traderLevel.next_level} span`,
+      remainingPct: (gap / traderLevel.xp_span) * 100,
+      progressPct: (traderLevel.xp_into_level / traderLevel.xp_span) * 100,
+      icon: "bolt",
+      iconColor: "var(--accent)",
+      actionLabel: "Opens your Trader Levels",
+    });
+  }
+
+  // --- Season milestone (getSeasonState — the season sheet's figures) ---
+  let seasonGoalBuilt = false;
+  if (!seasonState) {
+    absent.push({
+      kind: "season",
+      label: "Season milestone",
+      reason: failed.season
+        ? "The season track couldn't load, so no milestone gap is shown — nothing was guessed."
+        : "Reading the season track…",
+      actionLabel: null,
+    });
+  } else {
+    const current = seasonState.current;
+    const lockedIdx = current.milestones.findIndex(
+      (m) => m.state === "locked",
+    );
+    const next = lockedIdx >= 0 ? current.milestones[lockedIdx] : undefined;
+    const claimable = current.milestones.filter(
+      (m) => m.state === "claimable",
+    ).length;
+    if (!current.is_current || current.days_left <= 0) {
+      absent.push({
+        kind: "season",
+        label: "Season milestone",
+        reason: `Season ${current.season} has ended — its milestones no longer earn, so no gap is shown.`,
+        actionLabel: "Opens the season track",
+      });
+    } else if (!next) {
+      absent.push({
+        kind: "season",
+        label: "Season milestone",
+        reason:
+          claimable > 0
+            ? `Every Season ${current.season} milestone is earned — ${claimable} still ready to claim in the season sheet. No gap left.`
+            : `Season ${current.season} track complete — every milestone earned and claimed. No gap left.`,
+        actionLabel: "Opens the season track",
+      });
+    } else {
+      const prevThreshold =
+        lockedIdx > 0
+          ? (current.milestones[lockedIdx - 1]?.threshold ?? 0)
+          : 0;
+      const prevName =
+        lockedIdx > 0 ? current.milestones[lockedIdx - 1]?.name : undefined;
+      const step = next.threshold - prevThreshold;
+      seasonGoalBuilt = true;
+      goals.push({
+        kind: "season",
+        headline: `${next.points_to_go} pts from ${next.name}`,
+        title: `Season ${current.season} · ${next.name}`,
+        gapLine: `${next.points_to_go} Season Points to go`,
+        detail: `${current.points} pts · Day ${current.day_number} of 14 · ${current.days_left} day${current.days_left === 1 ? "" : "s"} left · ${next.name} at ${next.threshold} pts ${next.flair_label ? `earns the ${next.flair_label} flair` : `pays ${next.coins} coins`}${claimable > 0 ? ` · ${claimable} milestone${claimable === 1 ? "" : "s"} ready to claim in the season sheet` : ""}`,
+        stepLine:
+          step > 0
+            ? `Step: ${step} pts, from ${prevName ? `${prevName} (${prevThreshold})` : "0"} to ${next.name} (${next.threshold})`
+            : `Step: ${next.threshold} pts to ${next.name}`,
+        remainingPct:
+          step > 0 ? (next.points_to_go / step) * 100 : 100,
+        progressPct:
+          step > 0
+            ? clamp(((current.points - prevThreshold) / step) * 100, 0, 100)
+            : 0,
+        icon: "coin",
+        iconColor: "var(--gold)",
+        actionLabel: "Opens the season track",
+      });
+    }
+  }
+
+  // --- Nearest medal tier (getPersonalRecords — the records sheet's
+  // thresholds and server-computed gaps). The Season Points medal
+  // is skipped while the season milestone row stands: both would
+  // print the same points. A record with no event has no gap and
+  // never competes — no gap is measured from an invented zero. ---
+  if (!records) {
+    absent.push({
+      kind: "medal",
+      label: "Medal tier",
+      reason: failed.medal
+        ? "Your records couldn't load, so no medal gap is shown — nothing was guessed."
+        : "Reading your records…",
+      actionLabel: "Opens Personal Records",
+    });
+  } else {
+    const candidates = records.records
+      .filter(
+        (r) =>
+          r.value != null &&
+          r.gap != null &&
+          r.gap > 0 &&
+          r.next_tier != null &&
+          !(seasonGoalBuilt && r.key === "season_points"),
+      )
+      .map((r) => {
+        const nextTier = r.next_tier as "bronze" | "silver" | "gold";
+        const step =
+          nextTier === "bronze"
+            ? r.thresholds.bronze
+            : nextTier === "silver"
+              ? r.thresholds.silver - r.thresholds.bronze
+              : r.thresholds.gold - r.thresholds.silver;
+        return { record: r, nextTier, step, remainingPct: step > 0 ? ((r.gap as number) / step) * 100 : Infinity };
+      })
+      .filter((c) => c.step > 0)
+      .sort((a, b) => a.remainingPct - b.remainingPct);
+    const best = candidates[0];
+    if (!best) {
+      const allGold = records.records.every((r) => r.tier === "gold");
+      absent.push({
+        kind: "medal",
+        label: "Medal tier",
+        reason: allGold
+          ? "Every Personal Record already holds gold — no medal tier left to earn."
+          : "No medal gap on your record yet — a record with no event shows “none yet”, never a gap measured from zero.",
+        actionLabel: "Opens Personal Records",
+      });
+    } else {
+      const r = best.record;
+      const gapPhrase = recordGapPhrase(r);
+      const gapShort = recordGapPhrase(r, false);
+      goals.push({
+        kind: "medal",
+        headline: `${gapShort ?? gapPhrase ?? "Next medal"} — ${r.label} ${best.nextTier} medal`,
+        title: `${r.label} · ${RECORD_TIER_LABEL[best.nextTier]} medal`,
+        gapLine: gapPhrase ?? `${r.gap} to ${best.nextTier}`,
+        detail: `Best so far ${r.value != null ? formatRecordValue(r.key, r.value) : "none yet"} · ${RECORD_TIER_LABEL[best.nextTier].toLowerCase()} at ${recordThresholdText(r.key, r.thresholds[best.nextTier])} · ${medalEarnNote(r)}`,
+        stepLine:
+          best.nextTier === "bronze"
+            ? `Step: ${recordThresholdText(r.key, r.thresholds.bronze)}, from no medal to bronze`
+            : `Step: ${recordThresholdText(r.key, r.thresholds[best.nextTier])} minus ${recordThresholdText(r.key, r.thresholds[best.nextTier === "silver" ? "bronze" : "silver"])}, the ${best.nextTier === "silver" ? "bronze → silver" : "silver → gold"} interval`,
+        remainingPct: best.remainingPct,
+        progressPct: clamp(100 - best.remainingPct, 0, 100),
+        icon: "medal",
+        iconColor: RECORD_TIER_COLOR[best.nextTier],
+        actionLabel: "Opens Personal Records",
+      });
+    }
+  }
+
+  // --- Division promotion (getDivisionState — the ladder sheet's
+  // table, zones, and move rule). Promotion needs BOTH a top-2
+  // finish and 3+ finished duels, judged Sunday midnight Detroit;
+  // the row names whichever condition is still open. ---
+  if (!division) {
+    absent.push({
+      kind: "division",
+      label: "Division promotion",
+      reason: failed.division
+        ? "The division ladder couldn't load, so no promotion gap is shown — nothing was guessed."
+        : "Reading the division ladder…",
+      actionLabel: "Opens the Weekly Division Ladder",
+    });
+  } else if (!division.next_division) {
+    absent.push({
+      kind: "division",
+      label: "Division promotion",
+      reason: `${division.division} is the top of the ladder — there is no division above it to promote to.`,
+      actionLabel: "Opens the Weekly Division Ladder",
+    });
+  } else if (
+    new Date(division.closes_at).getTime() <=
+    new Date(division.server_now).getTime()
+  ) {
+    absent.push({
+      kind: "division",
+      label: "Division promotion",
+      reason: `This league week (${division.week_label}) has closed and been judged — no promotion gap is open until the new week.`,
+      actionLabel: "Opens the Weekly Division Ladder",
+    });
+  } else if (
+    division.your_finished >= division.min_duels &&
+    division.your_rank <= 2
+  ) {
+    absent.push({
+      kind: "division",
+      label: "Division promotion",
+      reason: `On pace to promote to ${division.next_division}: #${division.your_rank} of ${division.rows.length} with ${division.your_finished} finished duels. No gap to close — hold a top-2 finish to Sunday midnight Detroit.`,
+      actionLabel: "Opens the Weekly Division Ladder",
+    });
+  } else if (division.your_finished < division.min_duels) {
+    const gapDuels = division.min_duels - division.your_finished;
+    const second = division.rows[1];
+    goals.push({
+      kind: "division",
+      headline: `${gapDuels} more finished duel${gapDuels === 1 ? "" : "s"} to be promotion-eligible`,
+      title: `${division.division} → ${division.next_division} promotion`,
+      gapLine: `${gapDuels} more finished duel${gapDuels === 1 ? "" : "s"} this week`,
+      detail: `${division.division} · #${division.your_rank} of ${division.rows.length} this week · ${fmtDivisionPts(division.your_points)} weekly pts · ${division.your_finished} finished · a top-2 finish with ${division.min_duels}+ finished promotes to ${division.next_division}, judged Sunday midnight Detroit${division.your_rank > 2 && second ? ` · #2 ${second.name}${second.bot ? " (BOT)" : ""} sits at ${fmtDivisionPts(second.points)} pts` : ""}`,
+      stepLine: `Step: ${division.min_duels} finished duels, the minimum for a move`,
+      remainingPct: (gapDuels / division.min_duels) * 100,
+      progressPct: (division.your_finished / division.min_duels) * 100,
+      icon: "shield",
+      iconColor: "var(--teal)",
+      actionLabel: "Opens the Weekly Division Ladder",
+    });
+  } else {
+    const second = division.rows[1];
+    const targetPts = second?.points ?? 0;
+    const gapPts = targetPts - division.your_points;
+    goals.push({
+      kind: "division",
+      headline:
+        gapPts > 0
+          ? `${fmtDivisionPts(gapPts)} weekly pts from the promotion zone`
+          : "Level on points with the promotion zone — tie-breaks hold you out",
+      title: `${division.division} → ${division.next_division} promotion`,
+      gapLine:
+        gapPts > 0
+          ? `${fmtDivisionPts(gapPts)} weekly pts to catch #2`
+          : "0 pts behind #2 — behind on the tie-break",
+      detail: `${division.division} · #${division.your_rank} of ${division.rows.length} this week · ${fmtDivisionPts(division.your_points)} weekly pts · ${division.your_finished} finished${second ? ` · #2 ${second.name}${second.bot ? " (BOT)" : ""} at ${fmtDivisionPts(second.points)} pts` : ""} · top-2 finish promotes to ${division.next_division} Sunday midnight Detroit · weekly pts are your best ${division.best_n} duel scores${division.your_finished >= division.best_n ? ", so a new duel only adds if it beats a counting score" : ""}${gapPts <= 0 ? " · ties break on best single score, then finished duels, then you over a bot" : ""}`,
+      stepLine:
+        targetPts > 0
+          ? `Step: ${fmtDivisionPts(targetPts)} weekly pts, the #2 row's total`
+          : "Step: the #2 row's weekly points",
+      remainingPct: targetPts > 0 ? (Math.max(gapPts, 0) / targetPts) * 100 : 0,
+      progressPct:
+        targetPts > 0
+          ? clamp((division.your_points / targetPts) * 100, 0, 100)
+          : 100,
+      icon: "shield",
+      iconColor: "var(--teal)",
+      actionLabel: "Opens the Weekly Division Ladder",
+    });
+  }
+
+  goals.sort(
+    (a, b) =>
+      a.remainingPct - b.remainingPct ||
+      NEXT_UP_KIND_ORDER[a.kind] - NEXT_UP_KIND_ORDER[b.kind],
+  );
+  return { goals, absent };
+}
+
+function nextUpRemainingLabel(goal: NextUpGoal): string {
+  return `${Math.round(goal.remainingPct)}% of step left`;
+}
+
+// The ONE Home row: "Next up" + the nearest goal's headline only —
+// no other stat rides on it; the ranked list lives in the sheet.
+function NextUpRow({
+  goals,
+  settled,
+  onOpen,
+}: {
+  goals: NextUpGoal[];
+  settled: boolean;
+  onOpen: () => void;
+}) {
+  const nearest = goals[0];
+  const headline = !settled
+    ? "Reading your closest wins…"
+    : nearest
+      ? nearest.headline
+      : "No closest win open right now — tap for why";
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={
+        settled && nearest
+          ? `Open Next Up — closest wins. Nearest: ${nearest.headline}. ${goals.length} goal${goals.length === 1 ? "" : "s"} ranked by share of their step still to go.`
+          : "Open Next Up — closest wins across the title shot, Trader Level, season, medals, and division"
+      }
+      className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+    >
+      <span
+        className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+        style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+        aria-hidden
+      >
+        <Icon name="target" size={22} className="text-[var(--accent)]" />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="font-display block text-[15px] leading-tight font-extrabold">
+          Next up
+        </span>
+        <span className="mono mt-0.5 block text-xs font-semibold break-words text-[var(--dim)]">
+          {headline}
+        </span>
+      </span>
+      {settled && nearest ? (
+        <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold whitespace-nowrap text-[var(--accent)]">
+          {Math.round(nearest.remainingPct)}% left
+        </span>
+      ) : null}
+      <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+    </button>
+  );
+}
+
+// The Next Up sheet: ranked goal rows, each tapping into its own
+// system's existing sheet nested above this one (closing that sheet
+// returns here). The title row goes to the Battle title path — the
+// same doorway the Home belt strip uses. Absent goals are named
+// with their reason; earned/on-pace ones stay tappable.
+function NextUpSheet({
+  goals,
+  absent,
+  settled,
+  traderLevel,
+  seasonState,
+  divisionData,
+  divisionLoadError,
+  onRetryDivision,
+  data,
+  identity,
+  displayName,
+  avatarId,
+  ring,
+  owned,
+  onClose,
+  onOpenTitle,
+  onOpenShop,
+  onOpenScout,
+  onOpenPlayer,
+  setFeedback,
+  showToast,
+  refresh,
+  onEnterDuel,
+  onSeasonPaid,
+}: {
+  goals: NextUpGoal[];
+  absent: NextUpAbsent[];
+  settled: boolean;
+  traderLevel: TraderLevel | null;
+  seasonState: SeasonState | null;
+  divisionData: DivisionState | null;
+  divisionLoadError: boolean;
+  onRetryDivision: () => void;
+  data: State;
+  identity: ShareIdentity;
+  displayName: string;
+  avatarId: AvatarId;
+  ring: string;
+  owned: string[];
+  onClose: () => void;
+  onOpenTitle: () => void;
+  onOpenShop: () => void;
+  onOpenScout: (name: string) => void;
+  onOpenPlayer: () => void;
+  setFeedback: (s: string) => void;
+  showToast: (s: string) => void;
+  refresh: () => void;
+  onEnterDuel: (duelId: number) => void;
+  onSeasonPaid: (
+    message: string,
+    gainOrigin?: { x: number; y: number } | null,
+  ) => void;
+}) {
+  const [nested, setNested] = useState<Exclude<NextUpKind, "title"> | null>(
+    null,
+  );
+  const openKind = (kind: NextUpKind) => {
+    if (kind === "title") onOpenTitle();
+    else setNested(kind);
+  };
+  return (
+    <BottomSheet
+      label="Next Up — Closest Wins"
+      title="Next up"
+      subtitle="Your nearest unlocks, closest first — every gap from its own sheet's numbers."
+      onClose={onClose}
+    >
+      {!settled ? (
+        <p
+          className="mono mt-4 text-[11px] font-semibold text-[var(--dim)]"
+          role="status"
+        >
+          Reading your title shot, XP, season, records, and division…
+        </p>
+      ) : goals.length === 0 ? (
+        <p className="mt-4 rounded-[var(--radius)] bg-[var(--surface2)] p-4 text-sm leading-relaxed text-[var(--dim)]">
+          No closest win is open right now — every system below says
+          why. Nothing here is zero-filled.
+        </p>
+      ) : (
+        <div className="mt-4 space-y-2.5">
+          {goals.map((goal, i) => (
+            <button
+              key={goal.kind}
+              type="button"
+              onClick={() => openKind(goal.kind)}
+              aria-label={`${goal.title}. ${goal.gapLine}. ${goal.detail}. ${nextUpRemainingLabel(goal)}. ${goal.actionLabel}.`}
+              className={`${cardCls} block w-full p-4 text-left`}
+              style={
+                i === 0
+                  ? { boxShadow: "inset 0 0 0 1px rgba(198,241,53,0.5)" }
+                  : undefined
+              }
+            >
+              <span className="flex items-start gap-3">
+                <span
+                  className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                  style={{
+                    background:
+                      "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)",
+                  }}
+                  aria-hidden
+                >
+                  <span style={{ color: goal.iconColor }}>
+                    <Icon name={goal.icon} size={22} />
+                  </span>
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-start justify-between gap-2">
+                    <span className="font-display block text-[15px] leading-tight font-extrabold break-words">
+                      {goal.title}
+                      {i === 0 ? (
+                        <span className="mono ml-2 rounded-full bg-[var(--accent)] px-1.5 py-0.5 align-middle text-[9px] font-black whitespace-nowrap text-[var(--accent-ink)] uppercase">
+                          Closest
+                        </span>
+                      ) : null}
+                    </span>
+                    <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2 py-1 text-[10px] font-black whitespace-nowrap text-[var(--accent)]">
+                      {nextUpRemainingLabel(goal)}
+                    </span>
+                  </span>
+                  <span className="mt-0.5 block text-sm font-black break-words text-[var(--accent)]">
+                    {goal.gapLine}
+                  </span>
+                  <span className="mono mt-0.5 block text-[11px] leading-relaxed font-semibold break-words text-[var(--dim)]">
+                    {goal.detail}
+                  </span>
+                  <span
+                    className="mt-2 block h-2 overflow-hidden rounded-full bg-[var(--surface3)]"
+                    role="img"
+                    aria-label={`${Math.round(goal.progressPct)}% of the step covered`}
+                  >
+                    <span
+                      className="bar-anim block h-full rounded-full bg-[var(--accent)]"
+                      style={{
+                        width: `${goal.progressPct <= 0 ? 0 : Math.max(3, Math.min(100, goal.progressPct))}%`,
+                      }}
+                    />
+                  </span>
+                  <span className="mono mt-1.5 flex items-center justify-between gap-2 text-[10px] font-semibold text-[var(--faint)]">
+                    <span className="min-w-0 break-words">{goal.stepLine}</span>
+                    <span className="flex shrink-0 items-center gap-0.5 font-bold text-[var(--dim)]">
+                      Open
+                      <Icon name="chevron" size={12} />
+                    </span>
+                  </span>
+                </span>
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {settled && absent.length > 0 ? (
+        <>
+          <p className={`${labelCls} mt-5`}>Not on the list</p>
+          <div className="space-y-2">
+            {absent.map((entry) => {
+              const inner = (
+                <>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-display block text-sm leading-tight font-extrabold break-words">
+                      {entry.label}
+                    </span>
+                    <span className="mono mt-0.5 block text-[11px] leading-relaxed font-semibold break-words text-[var(--dim)]">
+                      {entry.reason}
+                    </span>
+                  </span>
+                  {entry.actionLabel ? (
+                    <Icon
+                      name="chevron"
+                      size={16}
+                      className="mt-0.5 shrink-0 text-[var(--faint)]"
+                    />
+                  ) : null}
+                </>
+              );
+              return entry.actionLabel ? (
+                <button
+                  key={entry.kind}
+                  type="button"
+                  onClick={() => openKind(entry.kind)}
+                  aria-label={`${entry.label}. ${entry.reason} ${entry.actionLabel}.`}
+                  className="flex w-full items-start gap-3 rounded-2xl bg-[var(--surface2)] px-3.5 py-3 text-left"
+                  style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+                >
+                  {inner}
+                </button>
+              ) : (
+                <div
+                  key={entry.kind}
+                  className="flex w-full items-start gap-3 rounded-2xl bg-[var(--surface2)] px-3.5 py-3"
+                  style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+                >
+                  {inner}
+                </div>
+              );
+            })}
+          </div>
+        </>
+      ) : null}
+
+      <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
+        How “closest” is ranked: smallest share of its step still to
+        go, gap ÷ step. The step is each system's own interval — the
+        3-win title shot, your current level's XP span, the points
+        between season milestones, the medal tier interval, and for
+        division the finished duels a move requires (then weekly
+        points up to #2). Every row prints its own step. Tap a row
+        for its full sheet; closing that sheet comes back here.
+        Read-only — opening this sheet moves no coins or XP.
+      </p>
+
+      {nested === "level" && traderLevel ? (
+        <LevelsSheet
+          info={traderLevel}
+          name={displayName}
+          avatarId={avatarId}
+          ring={ring}
+          owned={owned}
+          onClose={() => setNested(null)}
+          onOpenShop={onOpenShop}
+        />
+      ) : null}
+      {nested === "season" && seasonState ? (
+        <SeasonSheet
+          seasonState={seasonState}
+          onClose={() => setNested(null)}
+          onPaid={onSeasonPaid}
+        />
+      ) : null}
+      {nested === "medal" ? (
+        <PersonalRecordsSheet
+          data={data}
+          identity={identity}
+          onClose={() => setNested(null)}
+          setFeedback={setFeedback}
+          showToast={showToast}
+          refresh={refresh}
+          onEnterDuel={onEnterDuel}
+        />
+      ) : null}
+      {nested === "division" ? (
+        <DivisionSheet
+          data={divisionData}
+          loadError={divisionLoadError}
+          onRetry={onRetryDivision}
+          handle={displayName}
+          youAvatarId={avatarId}
+          youRing={ring}
+          youLevel={traderLevel?.level ?? null}
+          onClose={() => setNested(null)}
+          onOpenScout={onOpenScout}
+          onOpenPlayer={onOpenPlayer}
+        />
+      ) : null}
+    </BottomSheet>
+  );
+}
+
 // ---------- bottom tab bar objects (full color) ----------
 // Kass's preferred tab look, drawn as crisp multi-color rendered
 // objects (not emoji, not monochrome line icons): red-roof house,
@@ -5737,6 +7801,45 @@ function indicatorCrossed(
   return null;
 }
 
+// One-shot BTC/USD combo alerts (Trade chart): a price condition
+// AND an RSI condition, both true at the same evaluation or it
+// doesn't fire. Same storage rule as the other alerts; the RSI
+// period is bound at set time and never follows later chart
+// changes. Evaluation: price vs live Coinbase spot, RSI from
+// CLOSED hourly candles at the bound period; the server claim
+// re-verifies both before firing.
+type ComboAlert = ApiResponse<typeof api, "getComboAlerts">["alerts"][number];
+
+function comboAlertLabel(a: ComboAlert): string {
+  return `BTC ${a.direction === "up" ? "at or above" : "at or below"} $${fmtPrice(a.level)} AND RSI(${a.rsi_period}) ${a.rsi_direction === "up" ? "at or above" : "at or below"} ${a.rsi_threshold}`;
+}
+
+// RSI reading from closed hourly candles only — the forming hour
+// never counts, matching the server claim's own read.
+function closedHourlyRsi(candles: Candle[], period: number): number | null {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const closed = candles.filter((c) => c.t + 3600 <= nowSec);
+  if (closed.length <= period) return null;
+  return lastNum(rsiSeries(closed.map((c) => c.close), period));
+}
+
+function comboConditions(
+  a: ComboAlert,
+  spot: number | null,
+  rsi: number | null,
+): { priceMet: boolean | null; rsiMet: boolean | null } {
+  return {
+    priceMet:
+      spot == null ? null : a.direction === "up" ? spot >= a.level : spot <= a.level,
+    rsiMet:
+      rsi == null
+        ? null
+        : a.rsi_direction === "up"
+          ? rsi >= a.rsi_threshold
+          : rsi <= a.rsi_threshold,
+  };
+}
+
 // One-shot BTC/USD limit orders (Trade chart). Same storage rule as
 // alerts: a stored row is an active order; the server deletes the
 // row when it fills, when the player deletes it, or when a fill-time
@@ -5764,7 +7867,39 @@ type TrailingStop = NonNullable<
 // renders at the same prices across ranges and reloads. Local
 // chart job only — drawings place no orders and move no coins.
 type ChartDrawing = ApiResponse<typeof api, "getChartDrawings">["drawings"][number];
+
+// A saved chart note pin (Trade chart): the player's own words
+// anchored to one candle's time + close, drawn as a gold pin at
+// that anchor. Annotations only — notes place no orders, move no
+// coins, and no scoring path reads them.
+type ChartNote = ApiResponse<typeof api, "getChartNotes">["notes"][number];
 type DrawTool = "ray" | "trendline";
+
+// Drawing-cross alerts: a price alert linked to a drawing watches
+// the drawing's line instead of a static level. The line price at
+// any moment comes from the drawing's time+price anchors (never
+// candle index): a ray is fixed, a trendline extrapolates.
+function drawingLineAt(
+  d: { kind: "ray" | "trendline"; t1: number; p1: number; t2: number | null; p2: number | null },
+  atSec: number,
+): number {
+  if (d.kind === "trendline" && d.t2 != null && d.p2 != null && d.t2 !== d.t1) {
+    return d.p1 + ((d.p2 - d.p1) * (atSec - d.t1)) / (d.t2 - d.t1);
+  }
+  return d.p1;
+}
+function alertLineAt(a: PriceAlert, atSec: number): number {
+  if (a.drawing_kind != null && a.drawing_t1 != null && a.drawing_p1 != null) {
+    return drawingLineAt(
+      { kind: a.drawing_kind, t1: a.drawing_t1, p1: a.drawing_p1, t2: a.drawing_t2, p2: a.drawing_p2 },
+      atSec,
+    );
+  }
+  return a.level;
+}
+function drawingName(kind: "ray" | "trendline"): string {
+  return kind === "ray" ? "horizontal ray" : "trendline";
+}
 
 // A limit order touches when the live price crosses INTO its level
 // between two consecutive live spot reads: a buy fills on a cross
@@ -5803,7 +7938,7 @@ function useCandles(range: CandleRange, limit?: number, enabled = true) {
 // ---------- indicator settings (persisted server-side on the
 // player card via updateIndicatorSettings; getState returns them) --
 type IndicatorSettings = NonNullable<State["profile"]>["indicator_settings"];
-type IndicatorSection = "ema" | "rsi" | "macd" | "bb" | "stoch" | "vwap" | "fib" | "st" | "adx" | "cloud";
+type IndicatorSection = "ema" | "rsi" | "macd" | "bb" | "stoch" | "vwap" | "fib" | "st" | "adx" | "obv" | "cloud" | "pivot" | "structure" | "dc";
 
 const DEFAULT_INDICATOR_SETTINGS: IndicatorSettings = {
   emaOn: true,
@@ -5840,12 +7975,32 @@ const DEFAULT_INDICATOR_SETTINGS: IndicatorSettings = {
   // classic Wilder period 14 on closed hourly candles.
   adxOn: false,
   adxPeriod: 14,
+  // OBV factory setup (mirrors the server defaults): pane off,
+  // EMA9 smoothing on closed hourly candles (0 would be Raw).
+  obvOn: false,
+  obvEmaPeriod: 9,
   // Ichimoku Cloud factory setup (mirrors the server defaults):
   // cloud off, classic 9 / 26 / 52 on closed hourly candles.
   cloudOn: false,
   cloudTenkan: 9,
   cloudKijun: 26,
   cloudSenkou: 52,
+  // Pivot Points factory setup (mirrors the server defaults):
+  // levels off, daily period (prior UTC day).
+  pivotOn: false,
+  pivotPeriod: "daily",
+  // My Trade Markers factory setup (mirrors the server default):
+  // on, so a profile stored before markers existed loads with its
+  // own fills already drawn.
+  tradeMarkersOn: true,
+  // Market Structure Map factory setup (mirrors the server
+  // defaults): map off, swing length 5.
+  structureOn: false,
+  structureLength: 5,
+  // Donchian Channels factory setup (mirrors the server defaults):
+  // channel off, classic 20 prior closed hourly candles.
+  dcOn: false,
+  dcPeriod: 20,
 };
 
 // Labels ALWAYS carry the live settings — never a bare "RSI".
@@ -5879,11 +8034,29 @@ const stLabel = (s: IndicatorSettings) =>
 // The ADX chip always names its Wilder period ("ADX·14") — the
 // period IS the setting, so a bare "ADX" would hide it.
 const adxLabel = (s: IndicatorSettings) => `ADX·${s.adxPeriod}`;
+// The OBV chip always names its smoothing ("OBV·EMA9" / "OBV·Raw")
+// — the smoothing IS the line, so a bare "OBV" would hide it.
+const obvLabel = (s: IndicatorSettings) =>
+  s.obvEmaPeriod >= 2 ? `OBV·EMA${s.obvEmaPeriod}` : "OBV·Raw";
 // The Cloud chip always names its three periods ("Cloud·9·26·52")
 // — Tenkan, Kijun and Senkou ARE the cloud, so a bare "Cloud"
 // would hide which one is drawn.
 const cloudLabel = (s: IndicatorSettings) =>
   `Cloud·${s.cloudTenkan}·${s.cloudKijun}·${s.cloudSenkou}`;
+// The Pivot chip always names its period (\"Pivot·Daily\" = prior
+// UTC day, \"Pivot·Weekly\" = prior UTC week) — the period IS the
+// setting, so a bare \"Pivot\" would hide which levels are drawn.
+const pivotLabel = (s: IndicatorSettings) =>
+  s.pivotPeriod === "weekly" ? "Pivot·Weekly" : "Pivot·Daily";
+// The Structure chip always names its swing length
+// ("Structure·5" = a swing must beat 5 closed hourly candles on
+// each side) — the length IS the setting.
+const structureLabel = (s: IndicatorSettings) =>
+  `Structure·${s.structureLength}`;
+// The Donchian chip always names its period ("DC·20" = the prior
+// 20 closed hourly candles set the edges) — the period IS the
+// channel, so a bare "DC" would hide which range is drawn.
+const dcLabel = (s: IndicatorSettings) => `DC·${s.dcPeriod}`;
 
 function BtcSparkline() {
   const q = useCandles("24H");
@@ -6660,6 +8833,475 @@ function fibPlainRead(fib: FibResult): string {
   return "Price is above the 0.786 level — most of the down-swing has retraced; levels are watched prices, not promises.";
 }
 
+// ---------- Pivot Points (Trade chart, main-chart overlay) ----------
+// Classic floor pivots P / R1–R3 / S1–S3 from the PRIOR period's
+// real Coinbase DAILY candles: daily = the prior UTC day's candle,
+// weekly = the prior UTC week's seven daily candles (Mon–Sun UTC,
+// high = week's highest high, low = week's lowest low, close =
+// Sunday's close). UTC on purpose and labeled UTC everywhere it
+// shows — these are not Detroit days. The prior period is closed
+// history, so the levels are fixed for the whole current period
+// and never repaint; the still-forming day/week never counts.
+// Strict coverage: the exact prior-period candle(s) must be in
+// the fetch, matched by UTC-midnight start time — a missing day
+// means no levels at all, never a shorter period wearing the
+// name. Display-only: nothing here alerts, orders, or moves
+// coins (the price alert covers alerting).
+
+type PivotLevel = { name: "R3" | "R2" | "R1" | "P" | "S1" | "S2" | "S3"; price: number };
+
+type PivotResult = {
+  period: "daily" | "weekly";
+  // Prior period bounds, epoch seconds (UTC midnights).
+  periodStart: number;
+  periodEnd: number; // exclusive; also the current period's start
+  high: number;
+  low: number;
+  close: number;
+  candleCount: number; // 1 daily, 7 weekly
+  // R3 → S3, high to low.
+  levels: PivotLevel[];
+};
+
+function computePivots(
+  daily: Candle[],
+  period: "daily" | "weekly",
+  nowMs: number,
+): PivotResult | null {
+  const now = new Date(nowMs);
+  const todayStart =
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1000;
+  // Monday-start UTC week: getUTCDay() is 0=Sunday … 6=Saturday.
+  const daysSinceMonday = (now.getUTCDay() + 6) % 7;
+  const currentStart =
+    period === "daily" ? todayStart : todayStart - daysSinceMonday * 86400;
+  const span = period === "daily" ? 86400 : 7 * 86400;
+  const periodStart = currentStart - span;
+  const periodEnd = currentStart;
+  const byStart = new Map(daily.map((c) => [c.t, c]));
+  const candles: Candle[] = [];
+  for (let t = periodStart; t < periodEnd; t += 86400) {
+    const c = byStart.get(t);
+    if (!c) return null;
+    candles.push(c);
+  }
+  const high = Math.max(...candles.map((c) => c.high));
+  const low = Math.min(...candles.map((c) => c.low));
+  const close = candles[candles.length - 1]!.close;
+  if (!(high > low) || !(close > 0)) return null;
+  const p = (high + low + close) / 3;
+  const range = high - low;
+  return {
+    period,
+    periodStart,
+    periodEnd,
+    high,
+    low,
+    close,
+    candleCount: candles.length,
+    levels: [
+      { name: "R3", price: high + 2 * (p - low) },
+      { name: "R2", price: p + range },
+      { name: "R1", price: 2 * p - low },
+      { name: "P", price: p },
+      { name: "S1", price: 2 * p - high },
+      { name: "S2", price: p - range },
+      { name: "S3", price: low - 2 * (high - p) },
+    ],
+  };
+}
+
+// "Dec 25, 2026" for a UTC-midnight epoch second — the pivot
+// period label, always paired with the word UTC where it shows.
+function fmtUtcDay(sec: number): string {
+  return new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(new Date(sec * 1000));
+}
+
+function pivotPeriodLine(pivots: PivotResult): string {
+  return pivots.period === "daily"
+    ? `prior UTC day ${fmtUtcDay(pivots.periodStart)}`
+    : `prior UTC week Mon ${fmtUtcDay(pivots.periodStart)} – Sun ${fmtUtcDay(pivots.periodEnd - 86400)}`;
+}
+
+// The plain-words read: where spot sits against P and the nearest
+// resistance/support, e.g. "Spot $49,943.37 is between P
+// ($49,869.50) and R1 ($50,685.11), closer to P." Levels are
+// watched prices, not promises — the sentence says so.
+function pivotPlainRead(pivots: PivotResult, spot: number): string {
+  const levels = pivots.levels; // R3 → S3
+  const top = levels[0]!;
+  const bottom = levels[levels.length - 1]!;
+  if (spot > top.price) {
+    return `Spot $${fmtPrice(spot)} is above R3 ($${fmtPrice(top.price)}) — past every pivot level; levels are watched prices, not promises.`;
+  }
+  if (spot < bottom.price) {
+    return `Spot $${fmtPrice(spot)} is below S3 ($${fmtPrice(bottom.price)}) — past every pivot level; levels are watched prices, not promises.`;
+  }
+  for (let i = 0; i < levels.length - 1; i++) {
+    const upper = levels[i]!;
+    const lower = levels[i + 1]!;
+    if (spot <= upper.price && spot >= lower.price) {
+      if (Math.abs(spot - upper.price) < 0.005) {
+        return `Spot $${fmtPrice(spot)} is right at ${upper.name} ($${fmtPrice(upper.price)}); levels are watched prices, not promises.`;
+      }
+      if (Math.abs(spot - lower.price) < 0.005) {
+        return `Spot $${fmtPrice(spot)} is right at ${lower.name} ($${fmtPrice(lower.price)}); levels are watched prices, not promises.`;
+      }
+      const dUpper = upper.price - spot;
+      const dLower = spot - lower.price;
+      const closer =
+        Math.abs(dUpper - dLower) < 0.005
+          ? "midway between them"
+          : `closer to ${dLower < dUpper ? lower.name : upper.name}`;
+      return `Spot $${fmtPrice(spot)} is between ${lower.name} ($${fmtPrice(lower.price)}) and ${upper.name} ($${fmtPrice(upper.price)}), ${closer}; levels are watched prices, not promises.`;
+    }
+  }
+  return `Spot $${fmtPrice(spot)} — pivot levels are watched prices, not promises.`;
+}
+
+
+// ---------- Market Structure Map (Trade chart, main overlay) --
+// Swing structure from real Coinbase HOURLY candles, CLOSED only
+// — the still-forming hour never counts, so a label can never
+// repaint or move mid-hour. The rule, exactly as the gear sheet
+// states it so every label can be hand-checked:
+//   swing high (length N) = a closed hourly candle whose high is
+//     STRICTLY higher than the highs of the N closed hourly
+//     candles on EACH side of it; swing low mirrors it (low
+//     strictly lower than N lows each side).
+//   A swing is only CONFIRMED — and only then labeled — once its
+//     N right-side candles have closed. Until then it does not
+//     exist on the map, which is why labels never repaint: by the
+//     time a label prints, every candle that defines it is final.
+//   Labels compare against the previous confirmed swing of the
+//     same kind: a strictly higher high is HH, otherwise LH; a
+//     strictly higher low is HL, otherwise LL (an exactly equal
+//     swing earns no "higher" — it made no progress). The first
+//     swing of each kind has nothing to compare against and stays
+//     unlabeled. HH/HL draw lime, LH/LL red; the chart shows the
+//     newest labeled swings inside the visible window, at most 8,
+//     skipping older ones that would collide at phone width.
+//   Breaks are CLOSE-only: a closed hourly candle closing
+//     through the latest confirmed, not-yet-broken swing high
+//     (crossing from at-or-below it) is a break up; through the
+//     swing low, a break down. A wick through the level is not a
+//     break. The broken swing is consumed — the next break on
+//     that side needs a newly confirmed swing. A break WITH the
+//     standing direction is a BOS (break of structure, dashed
+//     lime up / red down); a break AGAINST it is a CHoCH (change
+//     of character, solid GOLD — gold is used only to tell a
+//     character change apart from a continuation break) and it
+//     flips the direction. The last 3 breaks draw.
+//   Direction starts as "range"; the first time the latest
+//     labeled pair agrees (HH + HL, or LH + LL) it seeds
+//     bullish/bearish, and after that only a close-through break
+//     changes it — labels alone never flip it. A first break
+//     with no seeded direction counts as a BOS and sets it.
+//   The flip level is the pending swing whose close-through
+//     would flip the direction (bullish: the latest unbroken
+//     swing low; bearish: the latest unbroken swing high; range:
+//     both), drawn as a sky dotted line with a FLIP gutter tag.
+// Pure derivation from the fetched candles — nothing is stored
+// beyond the on/off + swing-length settings, and drawing the map
+// places no order and moves no coins. Too few closed candles
+// means no map at all, never a shorter swing wearing the name.
+
+type StructureSwing = {
+  kind: "high" | "low";
+  t: number; // epoch seconds the swing candle started
+  price: number; // the swing candle's high (or low)
+  label: "HH" | "LH" | "HL" | "LL" | null; // null = first of its kind
+  confirmT: number; // epoch seconds the confirming candle closed
+};
+
+type StructureBreak = {
+  kind: "BOS" | "CHoCH";
+  direction: "up" | "down";
+  price: number; // the broken swing's price
+  swingT: number; // epoch seconds the broken swing candle started
+  breakT: number; // epoch seconds the breaking candle started
+  breakClose: number; // that candle's close (the close that broke it)
+};
+
+type StructureFlip = {
+  to: "bullish" | "bearish";
+  side: "above" | "below"; // a close above/below price flips it
+  price: number;
+  swingT: number;
+  // Signed distance from the last hourly close to the flip
+  // price, % of that close (+ above price, − below it).
+  distPct: number;
+};
+
+type StructureResult = {
+  length: number; // swing length N (3 | 5 | 8)
+  direction: "bullish" | "bearish" | "range";
+  // Every labeled confirmed swing, oldest first (the chart and
+  // gear sheet take their last-8 views from this).
+  labeledSwings: StructureSwing[];
+  latestHighLabel: "HH" | "LH" | null;
+  latestLowLabel: "HL" | "LL" | null;
+  breaks: StructureBreak[]; // last 3 breaks, oldest first
+  lastBreak: StructureBreak | null;
+  flips: StructureFlip[]; // 1 normally, 2 in a range, 0 while waiting
+  // Newest hourly candle's close (the still-forming hour
+  // included) — the price the flip % is measured from, same
+  // fetch. The swings/breaks themselves never use it.
+  price: number;
+  asOfSec: number; // close of the newest closed hourly candle
+  candleCount: number; // closed hourly candles the map ran on
+  formingExcluded: boolean;
+};
+
+function computeStructure(
+  hourly: Candle[],
+  length: number,
+  nowMs: number,
+): StructureResult | null {
+  const nowSec = Math.floor(nowMs / 1000);
+  const sorted = [...hourly].sort((a, b) => a.t - b.t);
+  const closed = sorted.filter((c) => c.t + 3600 <= nowSec);
+  if (closed.length < 2 * length + 2 || sorted.length === 0) return null;
+
+  // Find every swing and the closed-candle index at which it
+  // confirms (its Nth right-side candle). Labels are assigned in
+  // swing-time order against the previous swing of the same kind.
+  const confirmsAt = new Map<number, StructureSwing[]>();
+  const prevPrice: Record<"high" | "low", number | null> = {
+    high: null,
+    low: null,
+  };
+  let swingCount = 0;
+  for (let i = length; i < closed.length - length; i++) {
+    const c = closed[i]!;
+    let isHigh = true;
+    let isLow = true;
+    for (let j = i - length; j <= i + length; j++) {
+      if (j === i) continue;
+      if (closed[j]!.high >= c.high) isHigh = false;
+      if (closed[j]!.low <= c.low) isLow = false;
+    }
+    const confirmIdx = i + length;
+    const confirmT = closed[confirmIdx]!.t + 3600;
+    if (isHigh) {
+      const prev = prevPrice.high;
+      const swing: StructureSwing = {
+        kind: "high",
+        t: c.t,
+        price: c.high,
+        label: prev == null ? null : c.high > prev ? "HH" : "LH",
+        confirmT,
+      };
+      prevPrice.high = c.high;
+      swingCount++;
+      const list = confirmsAt.get(confirmIdx);
+      if (list) list.push(swing);
+      else confirmsAt.set(confirmIdx, [swing]);
+    }
+    if (isLow) {
+      const prev = prevPrice.low;
+      const swing: StructureSwing = {
+        kind: "low",
+        t: c.t,
+        price: c.low,
+        label: prev == null ? null : c.low > prev ? "HL" : "LL",
+        confirmT,
+      };
+      prevPrice.low = c.low;
+      swingCount++;
+      const list = confirmsAt.get(confirmIdx);
+      if (list) list.push(swing);
+      else confirmsAt.set(confirmIdx, [swing]);
+    }
+  }
+  if (swingCount === 0) return null;
+
+  // Walk the closed candles once, in time order: confirm swings
+  // as their right side completes, seed the direction from the
+  // first agreeing label pair, and record close-through breaks
+  // of the pending (latest confirmed, unbroken) swing levels.
+  let direction: StructureResult["direction"] = "range";
+  let pendingHigh: StructureSwing | null = null;
+  let pendingLow: StructureSwing | null = null;
+  let latestHighLabel: StructureResult["latestHighLabel"] = null;
+  let latestLowLabel: StructureResult["latestLowLabel"] = null;
+  const labeledSwings: StructureSwing[] = [];
+  const allBreaks: StructureBreak[] = [];
+  for (let j = 0; j < closed.length; j++) {
+    for (const swing of confirmsAt.get(j) ?? []) {
+      if (swing.kind === "high") {
+        pendingHigh = swing;
+        if (swing.label === "HH" || swing.label === "LH")
+          latestHighLabel = swing.label;
+      } else {
+        pendingLow = swing;
+        if (swing.label === "HL" || swing.label === "LL")
+          latestLowLabel = swing.label;
+      }
+      if (swing.label) labeledSwings.push(swing);
+      if (direction === "range" && latestHighLabel && latestLowLabel) {
+        if (latestHighLabel === "HH" && latestLowLabel === "HL")
+          direction = "bullish";
+        else if (latestHighLabel === "LH" && latestLowLabel === "LL")
+          direction = "bearish";
+      }
+    }
+    if (j === 0) continue;
+    const candle = closed[j]!;
+    const prevClose = closed[j - 1]!.close;
+    // Crossing semantics: the previous close sat on the near
+    // side of the level and this close landed past it. A swing
+    // confirming on this very candle cannot break here — its
+    // right-side candles (this one included) all printed inside
+    // the swing extreme by definition.
+    const breakUp =
+      pendingHigh != null &&
+      prevClose <= pendingHigh.price &&
+      candle.close > pendingHigh.price
+        ? pendingHigh
+        : null;
+    const breakDown =
+      pendingLow != null &&
+      prevClose >= pendingLow.price &&
+      candle.close < pendingLow.price
+        ? pendingLow
+        : null;
+    // Both can only trigger together when the pending low sits
+    // above the pending high (a higher low over an old lower
+    // high); the level nearer the previous close is the one
+    // price reached first.
+    let broken: StructureSwing | null = null;
+    let breakDirection: "up" | "down" = "up";
+    if (breakUp && breakDown) {
+      if (
+        Math.abs(breakUp.price - prevClose) <=
+        Math.abs(breakDown.price - prevClose)
+      ) {
+        broken = breakUp;
+        breakDirection = "up";
+      } else {
+        broken = breakDown;
+        breakDirection = "down";
+      }
+    } else if (breakUp) {
+      broken = breakUp;
+      breakDirection = "up";
+    } else if (breakDown) {
+      broken = breakDown;
+      breakDirection = "down";
+    }
+    if (!broken) continue;
+    const against =
+      (direction === "bearish" && breakDirection === "up") ||
+      (direction === "bullish" && breakDirection === "down");
+    allBreaks.push({
+      kind: against ? "CHoCH" : "BOS",
+      direction: breakDirection,
+      price: broken.price,
+      swingT: broken.t,
+      breakT: candle.t,
+      breakClose: candle.close,
+    });
+    direction = breakDirection === "up" ? "bullish" : "bearish";
+    if (breakDirection === "up") pendingHigh = null;
+    else pendingLow = null;
+  }
+  labeledSwings.sort((a, b) => a.t - b.t);
+
+  const price = sorted[sorted.length - 1]!.close;
+  const flips: StructureFlip[] = [];
+  const addFlip = (
+    to: "bullish" | "bearish",
+    swing: StructureSwing | null,
+  ) => {
+    if (!swing || !(price > 0)) return;
+    flips.push({
+      to,
+      side: to === "bullish" ? "above" : "below",
+      price: swing.price,
+      swingT: swing.t,
+      distPct: ((swing.price - price) / price) * 100,
+    });
+  };
+  if (direction === "bullish") addFlip("bearish", pendingLow);
+  else if (direction === "bearish") addFlip("bullish", pendingHigh);
+  else {
+    addFlip("bullish", pendingHigh);
+    addFlip("bearish", pendingLow);
+  }
+
+  return {
+    length,
+    direction,
+    labeledSwings,
+    latestHighLabel,
+    latestLowLabel,
+    breaks: allBreaks.slice(-3),
+    lastBreak: allBreaks[allBreaks.length - 1] ?? null,
+    flips,
+    price,
+    asOfSec: closed[closed.length - 1]!.t + 3600,
+    candleCount: closed.length,
+    formingExcluded: sorted.some((c) => c.t + 3600 > nowSec),
+  };
+}
+
+// Exact cents for structure prices — a swing price hand-checks
+// against the raw candle, so $49,500.00 never rounds to $49,500.
+function fmtPriceExact(n: number): string {
+  return n.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+// "Dec 25, 2026" in Detroit time — the break date the plain
+// read names (the gear list gives the break candle's full
+// Detroit time beside it).
+function fmtDetroitDay(epochSec: number): string {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Detroit",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  }).format(new Date(epochSec * 1000));
+}
+
+function fmtStructurePct(pct: number): string {
+  return `${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(2)}%`;
+}
+
+// The plain-words read for the gear sheet, legend and Read My
+// Chart — one wording everywhere so the surfaces can never
+// disagree: direction with its latest label pair, the flip
+// level with its % distance from the last hourly close, and the
+// last break with its Detroit date.
+function structurePlainRead(st: StructureResult): string {
+  const pair =
+    st.latestHighLabel && st.latestLowLabel
+      ? `${st.latestHighLabel} + ${st.latestLowLabel}`
+      : "not enough confirmed swings yet";
+  let flipLine: string;
+  const firstFlip = st.flips[0];
+  const secondFlip = st.flips[1];
+  if (firstFlip && secondFlip) {
+    flipLine = `Flips bullish above $${fmtPriceExact(firstFlip.price)} (${fmtStructurePct(firstFlip.distPct)}) or bearish below $${fmtPriceExact(secondFlip.price)} (${fmtStructurePct(secondFlip.distPct)}) from $${fmtPriceExact(st.price)}.`;
+  } else if (firstFlip) {
+    flipLine = `Flips ${firstFlip.to} ${firstFlip.side} $${fmtPriceExact(firstFlip.price)} (${fmtStructurePct(firstFlip.distPct)} from $${fmtPriceExact(st.price)}).`;
+  } else {
+    flipLine = `No flip level yet — waiting for the next confirmed swing ${st.direction === "bearish" ? "high" : "low"}.`;
+  }
+  const breakLine = st.lastBreak
+    ? `Last break: ${st.lastBreak.kind} ${st.lastBreak.direction} at $${fmtPriceExact(st.lastBreak.price)} on ${fmtDetroitDay(st.lastBreak.breakT)}.`
+    : "Last break: none in the fetched hourly history yet.";
+  return `Structure: ${st.direction} (${pair}). ${flipLine} ${breakLine} Structure describes the past; it does not predict.`;
+}
+
 // ---------- Supertrend (Trade chart, main-chart overlay) ----------
 // A trailing band that rides under price in an uptrend and over
 // it in a downtrend, flipping sides only when an hourly candle
@@ -6969,6 +9611,144 @@ function cloudPlainRead(cloud: CloudResult): string {
   return `Price is inside the ${cloud.color} cloud (${range}) — no clear trend; the cloud is the battleground until price closes out of it.`;
 }
 
+
+// ---------- Donchian Channels (Trade chart, main overlay) -----
+// The breakout channel, computed ENTIRELY from real Coinbase
+// HOURLY candles, CLOSED only — the still-forming hour never
+// counts, so the edges can never repaint mid-hour; they move
+// once, at the close. The rule, exactly as the gear sheet states
+// it so every edge can be hand-checked:
+//   upper = highest high of the prior N closed hourly candles
+//   lower = lowest low of the same N candles
+//   mid   = (upper + lower) / 2
+// "Prior" is the whole point: the candle being judged is never
+// inside its own window, so a close beyond the upper edge is a
+// true new N-hour high (and below the lower, a true new N-hour
+// low) — never the candle grading itself. Each plotted point
+// carries the slot it judges: the point under a candle is the
+// channel of the N closed candles before it, and the current
+// channel sits under the forming hour, built from the newest N
+// closed candles. Pure derivation — nothing is stored beyond the
+// on/off + period settings, and drawing the channel places no
+// order and moves no coins. Fewer than N closed candles means no
+// channel at all, never a shorter window wearing the period's
+// name.
+
+type DonchianPoint = {
+  t: number; // epoch seconds the judged hourly slot started
+  upper: number;
+  lower: number;
+  mid: number;
+};
+
+type DonchianResult = {
+  period: number;
+  points: DonchianPoint[];
+  // The current channel: prior N closed candles, judged against
+  // the forming hour's last price.
+  upper: number;
+  lower: number;
+  mid: number;
+  price: number; // newest candle close (the forming hour's last)
+  position: "above" | "inside" | "below";
+  // Signed distances from price to each edge, % of price:
+  // toUpper > 0 means the upper edge sits that far overhead;
+  // toLower > 0 means price sits that far over the lower edge.
+  toUpperPct: number;
+  toLowerPct: number;
+  widthPct: number; // (upper − lower) / mid, %
+  // The exact window behind the current edges, for hand-checks.
+  windowStartT: number; // start of the oldest candle in the window
+  windowEndT: number; // start of the newest closed candle
+  asOfSec: number; // close time of the newest closed candle
+  candleCount: number; // closed hourly candles the math ran on
+  formingExcluded: boolean;
+};
+
+function computeDonchian(
+  hourly: Candle[],
+  period: number,
+  nowMs: number,
+): DonchianResult | null {
+  if (period < 5 || hourly.length === 0) return null;
+  const nowSec = Math.floor(nowMs / 1000);
+  const sorted = [...hourly].sort((a, b) => a.t - b.t);
+  const closed = sorted.filter((c) => c.t + 3600 <= nowSec);
+  if (closed.length < period) return null;
+  const channelOf = (endIdx: number): { upper: number; lower: number } => {
+    // Window = the `period` closed candles ending at endIdx.
+    let upper = -Infinity;
+    let lower = Infinity;
+    for (let i = endIdx - period + 1; i <= endIdx; i++) {
+      const c = closed[i]!;
+      if (c.high > upper) upper = c.high;
+      if (c.low < lower) lower = c.low;
+    }
+    return { upper, lower };
+  };
+  const points: DonchianPoint[] = [];
+  // One point per judged slot: slot i is judged by the window
+  // ending at i−1, so a candle never grades itself.
+  for (let i = period; i < closed.length; i++) {
+    const { upper, lower } = channelOf(i - 1);
+    points.push({
+      t: closed[i]!.t,
+      upper,
+      lower,
+      mid: (upper + lower) / 2,
+    });
+  }
+  const lastIdx = closed.length - 1;
+  const { upper, lower } = channelOf(lastIdx);
+  const mid = (upper + lower) / 2;
+  const forming = sorted[sorted.length - 1]!;
+  const hasForming = forming.t + 3600 > nowSec;
+  // The current channel judges the forming hour; with no forming
+  // candle in the fetch it judges the next slot, which simply
+  // isn't drawn yet — the legend and gear sheet state it exact.
+  points.push({
+    t: hasForming ? forming.t : closed[lastIdx]!.t + 3600,
+    upper,
+    lower,
+    mid,
+  });
+  const price = forming.close;
+  return {
+    period,
+    points,
+    upper,
+    lower,
+    mid,
+    price,
+    position: price > upper ? "above" : price < lower ? "below" : "inside",
+    toUpperPct: price > 0 ? ((upper - price) / price) * 100 : 0,
+    toLowerPct: price > 0 ? ((price - lower) / price) * 100 : 0,
+    widthPct: mid > 0 ? ((upper - lower) / mid) * 100 : 0,
+    windowStartT: closed[lastIdx - period + 1]!.t,
+    windowEndT: closed[lastIdx]!.t,
+    asOfSec: closed[lastIdx]!.t + 3600,
+    candleCount: closed.length,
+    formingExcluded: hasForming,
+  };
+}
+
+// The plain-words read for the gear sheet and Read My Chart:
+// inside the channel, or breaking to a new N-hour high/low, with
+// the distance to each edge and the channel width. Range facts
+// only — the edges say where the last N closed hours traded,
+// never where price goes next.
+function donchianPlainRead(dc: DonchianResult): string {
+  const label = `DC·${dc.period}`;
+  const width = `Channel width ${dc.widthPct.toFixed(2)}% of mid ($${fmtPrice(dc.mid)}).`;
+  if (dc.position === "above") {
+    return `Price $${fmtPrice(dc.price)} is breaking to a new ${dc.period}-hour high — ${Math.abs(dc.toUpperPct).toFixed(2)}% above the ${label} upper edge $${fmtPrice(dc.upper)}, the highest high of the prior ${dc.period} closed hourly candles. The lower edge sits $${fmtPrice(dc.lower)}, ${dc.toLowerPct.toFixed(2)}% under price. ${width} A range fact, not a promise.`;
+  }
+  if (dc.position === "below") {
+    return `Price $${fmtPrice(dc.price)} is breaking to a new ${dc.period}-hour low — ${Math.abs(dc.toLowerPct).toFixed(2)}% below the ${label} lower edge $${fmtPrice(dc.lower)}, the lowest low of the prior ${dc.period} closed hourly candles. The upper edge sits $${fmtPrice(dc.upper)}, ${dc.toUpperPct.toFixed(2)}% overhead. ${width} A range fact, not a promise.`;
+  }
+  return `Price $${fmtPrice(dc.price)} is inside the ${label} channel ($${fmtPrice(dc.lower)} – $${fmtPrice(dc.upper)}) — ${dc.toUpperPct.toFixed(2)}% under the upper edge, ${dc.toLowerPct.toFixed(2)}% over the lower. ${width} Range facts only — the edges say where the last ${dc.period} closed hours traded, not where price goes next.`;
+}
+
 // ---------- ADX trend strength (Trade chart, sub-chart pane) ----
 // Wilder's Average Directional Index with its +DI / −DI lines,
 // computed ENTIRELY from real Coinbase HOURLY candles, CLOSED only
@@ -7105,6 +9885,119 @@ function adxPlainRead(a: AdxResult): string {
   if (a.adx < 25)
     return `ADX·${a.period} reads ${a.adx.toFixed(1)}${trendWord} — a trend may be forming, but it isn't proven yet (${dir}).`;
   return `ADX·${a.period} reads ${a.adx.toFixed(1)}${trendWord} — a real trend, ${dir}.`;
+}
+
+
+// ---------- OBV + Volume pane (Trade chart, sub-chart pane) ----
+// On-Balance Volume with the raw volume bars under it, computed
+// ENTIRELY from real Coinbase HOURLY candles, CLOSED only — the
+// still-forming hour never counts, so the line and bars move once,
+// at the close, and never repaint mid-hour. Classic OBV math:
+//   close > prev close: OBV += volume
+//   close < prev close: OBV -= volume
+//   close = prev close: OBV unchanged
+// seeded at 0 on the first closed candle of the fetched history.
+// Optional EMA smoothing (period 2-50; 0 = Raw) runs over the OBV
+// series, seeded with the first OBV value — the label always names
+// which one is drawn (OBV·Raw / OBV·EMA9). Pure derivation from the
+// fetched candles; nothing stored beyond on/off + smoothing, and
+// drawing the pane places no order and moves no coins.
+
+type ObvPoint = {
+  t: number; // epoch seconds the closed hourly candle started
+  obv: number; // raw cumulative OBV at that candle's close
+  line: number; // drawn value: raw OBV, or its EMA when smoothing
+  volume: number; // that candle's real BTC volume
+  up: boolean; // close >= open (bar color)
+  close: number;
+};
+
+type ObvResult = {
+  emaPeriod: number; // 0 = Raw
+  points: ObvPoint[]; // one per closed candle
+  current: number; // drawn line value at the newest closed candle
+  rawCurrent: number; // raw OBV at the newest closed candle
+  lastVolume: number; // newest closed candle's volume
+  asOfSec: number; // close of the newest closed hourly candle
+  candleCount: number; // closed hourly candles the math ran on
+  formingExcluded: boolean;
+};
+
+function computeObv(
+  hourly: Candle[],
+  emaPeriod: number,
+  nowMs: number,
+): ObvResult | null {
+  if (hourly.length === 0) return null;
+  const nowSec = Math.floor(nowMs / 1000);
+  const closed = hourly
+    .filter((c) => c.t + 3600 <= nowSec)
+    .sort((a, b) => a.t - b.t);
+  if (closed.length < 2) return null;
+  const points: ObvPoint[] = [];
+  let obv = 0;
+  let ema: number | null = null;
+  const k = emaPeriod >= 2 ? 2 / (emaPeriod + 1) : 0;
+  for (let i = 0; i < closed.length; i++) {
+    const c = closed[i]!;
+    if (i > 0) {
+      const prev = closed[i - 1]!;
+      if (c.close > prev.close) obv += c.volume;
+      else if (c.close < prev.close) obv -= c.volume;
+    }
+    ema = ema == null ? obv : obv * k + ema * (1 - k);
+    points.push({
+      t: c.t,
+      obv,
+      line: emaPeriod >= 2 ? ema : obv,
+      volume: c.volume,
+      up: c.close >= c.open,
+      close: c.close,
+    });
+  }
+  const last = points[points.length - 1]!;
+  return {
+    emaPeriod,
+    points,
+    current: last.line,
+    rawCurrent: last.obv,
+    lastVolume: last.volume,
+    asOfSec: closed[closed.length - 1]!.t + 3600,
+    candleCount: closed.length,
+    formingExcluded: hourly.some((c) => c.t + 3600 > nowSec),
+  };
+}
+
+const fmtObv = (n: number) =>
+  `${n < 0 ? "−" : ""}${Math.abs(Math.round(n)).toLocaleString("en-US")}`;
+
+// The plain-words read for the gear sheet and Read My Chart: OBV
+// direction vs price direction over the last 24 closed hourly
+// candles (the visible day), exact start/end values cited. Volume
+// confirms or argues with price — it does not predict.
+function obvPlainRead(o: ObvResult): string {
+  const win = o.points.slice(-24);
+  const first = win[0]!;
+  const last = win[win.length - 1]!;
+  const obvDelta = last.line - first.line;
+  const priceDeltaPct =
+    first.close > 0 ? ((last.close - first.close) / first.close) * 100 : 0;
+  const obvWord =
+    obvDelta > 0 ? "rising" : obvDelta < 0 ? "falling" : "flat";
+  const priceWord =
+    priceDeltaPct > 0.05
+      ? `price rose ${priceDeltaPct.toFixed(2)}%`
+      : priceDeltaPct < -0.05
+        ? `price fell ${Math.abs(priceDeltaPct).toFixed(2)}%`
+        : "price was flat";
+  const agree =
+    (obvDelta > 0 && priceDeltaPct > 0.05) ||
+    (obvDelta < 0 && priceDeltaPct < -0.05)
+      ? "volume confirms the move"
+      : obvDelta === 0 || Math.abs(priceDeltaPct) <= 0.05
+        ? "neither side is making a case"
+        : "volume argues with price — the move is running on thinning participation";
+  return `OBV ${obvWord} over the last ${win.length} closed hours (${fmtObv(first.line)} → ${fmtObv(last.line)} BTC) while ${priceWord} ($${fmtPrice(first.close)} → $${fmtPrice(last.close)}) — ${agree}. Volume confirms or argues with price — it does not predict.`;
 }
 
 // ---------- Pattern Radar (Trade chart) ----------
@@ -7348,6 +10241,9 @@ type ChartRead = {
   // ADX trend strength, cited only while its pane is on (null
   // when off or uncomputable) — context, never a vote.
   adx: { label: string; value: number; plusDi: number; minusDi: number } | null;
+  // OBV + volume, cited only while its pane is on (null when off
+  // or uncomputable) — context, never a vote.
+  obv: { label: string; value: number; readLine: string } | null;
   // Ichimoku Cloud position, cited only while the cloud is on
   // (null when off or uncomputable) — context, never a vote.
   // Top/bottom are the displaced spans under the newest closed
@@ -7358,6 +10254,27 @@ type ChartRead = {
     color: "green" | "red";
     top: number;
     bottom: number;
+  } | null;
+  // Market Structure Map direction + flip, cited only while the
+  // map is on (null when off or uncomputable) — context, never a
+  // vote. The read line is structurePlainRead verbatim, so this
+  // sheet and the gear sheet can never disagree.
+  structure: {
+    label: string;
+    direction: "bullish" | "bearish" | "range";
+    readLine: string;
+  } | null;
+  // Donchian Channels position, cited only while the channel is
+  // on (null when off or uncomputable) — context, never a vote.
+  // The read line is donchianPlainRead verbatim, so this sheet
+  // and the gear sheet can never disagree.
+  donchian: {
+    label: string;
+    position: "above" | "inside" | "below";
+    upper: number;
+    lower: number;
+    mid: number;
+    readLine: string;
   } | null;
   pattern: PatternHit | null;
   verdict: "buy" | "sell" | "wait";
@@ -7377,7 +10294,10 @@ function computeChartRead(
   fib: FibResult | null,
   supertrend: SupertrendResult | null,
   adx: AdxResult | null,
+  obv: ObvResult | null,
   cloud: CloudResult | null,
+  structure: StructureResult | null,
+  donchian: DonchianResult | null,
 ): ChartRead | null {
   if (visible.length < 6 || full.length < 6) return null;
   const last = visible[visible.length - 1]!;
@@ -7537,6 +10457,17 @@ function computeChartRead(
       `${adxPlainRead(adx)} ADX confirms late and says strength, not direction (0)`,
     );
   }
+  // OBV context (0 points, same discipline as VWAP/Fib/ST/ADX):
+  // volume direction vs price from closed hourly candles, cited
+  // only while its pane is on. The citation is the gear sheet's
+  // plain-words read word for word.
+  const obvRead =
+    settings.obvOn && obv
+      ? { label: obvLabel(settings), value: obv.current, readLine: obvPlainRead(obv) }
+      : null;
+  if (obvRead) {
+    reasons.push(`${obvRead.label}: ${obvRead.readLine} (0)`);
+  }
   // Ichimoku Cloud context (0 points, same discipline as
   // VWAP/Fib/ST/ADX): price against the displaced cloud from
   // closed hourly candles, cited only while the cloud is on.
@@ -7565,6 +10496,45 @@ function computeChartRead(
           ? `Price is below your ${cloudRead.label} ${cloudRead.color} cloud ($${fmtPrice(cloudRead.bottom)} – $${fmtPrice(cloudRead.top)}) — the cloud caps price as resistance (0)`
           : `Price is inside your ${cloudRead.label} ${cloudRead.color} cloud ($${fmtPrice(cloudRead.bottom)} – $${fmtPrice(cloudRead.top)}) — no clear trend until it closes out (0)`,
     );
+  }
+  // Market Structure context (0 points, same discipline as
+  // VWAP/Fib/ST/ADX/Cloud): the swing map from closed hourly
+  // candles, cited only while it is on the chart. The citation
+  // is the gear sheet's plain-words read word for word.
+  const structureRead =
+    settings.structureOn && structure
+      ? {
+          label: structureLabel(settings),
+          direction: structure.direction,
+          readLine: structurePlainRead(structure),
+        }
+      : null;
+  if (structureRead) {
+    reasons.push(`${structureRead.readLine} (0)`);
+  }
+  // Donchian context (0 points, same discipline as the other
+  // overlays): price against the breakout channel from the prior
+  // N closed hourly candles, cited only while it is on the chart.
+  const donchianRead =
+    settings.dcOn && donchian
+      ? {
+          label: dcLabel(settings),
+          position: (lastPrice > donchian.upper
+            ? "above"
+            : lastPrice < donchian.lower
+              ? "below"
+              : "inside") as "above" | "inside" | "below",
+          upper: donchian.upper,
+          lower: donchian.lower,
+          mid: donchian.mid,
+          readLine: donchianPlainRead({ ...donchian, price: lastPrice,
+            position: lastPrice > donchian.upper ? "above" : lastPrice < donchian.lower ? "below" : "inside",
+            toUpperPct: lastPrice > 0 ? ((donchian.upper - lastPrice) / lastPrice) * 100 : 0,
+            toLowerPct: lastPrice > 0 ? ((lastPrice - donchian.lower) / lastPrice) * 100 : 0 }),
+        }
+      : null;
+  if (donchianRead) {
+    reasons.push(`${donchianRead.readLine} (0)`);
   }
   const verdict: ChartRead["verdict"] =
     score >= 3 ? "buy" : score <= -3 ? "sell" : "wait";
@@ -7597,7 +10567,10 @@ function computeChartRead(
     fib: fibRead,
     supertrend: stRead,
     adx: adxRead,
+    obv: obvRead,
     cloud: cloudRead,
+    structure: structureRead,
+    donchian: donchianRead,
     pattern,
     verdict,
     confidence,
@@ -8168,8 +11141,16 @@ function MarketChart({
   supertrendLoading,
   cloud,
   cloudLoading,
+  pivots,
+  pivotLoading,
+  structure,
+  structureLoading,
+  donchian,
+  donchianLoading,
   adx,
   adxLoading,
+  obv,
+  obvLoading,
   entryPrice,
   entryDrawKey = 0,
   candleTheme = "classic",
@@ -8181,6 +11162,11 @@ function MarketChart({
   onDrawTap,
   onDeleteDrawing,
   highlightLevel,
+  tradeMarkers,
+  onTradeMarkerTap,
+  notes,
+  onNoteTap,
+  onAddNote,
 }: {
   // Full fetched history (up to 300 real Coinbase candles): the
   // indicators compute over ALL of it so long periods (RSI(100),
@@ -8274,6 +11260,34 @@ function MarketChart({
   // does not move until the hour closes.
   cloud?: CloudResult | null;
   cloudLoading?: boolean;
+  // Pivot Points computed from the prior UTC period's real
+  // Coinbase daily candles (see computePivots) — drawn on the
+  // main chart only while settings.pivotOn, as horizontal level
+  // lines with exact-price gutter tags. Levels far from this
+  // window join the scale only under the near-level rule (within
+  // one candle span, like alerts) so R3/S3 never squash the
+  // candles flat; the legend, gear sheet and My Levels always
+  // state every level to the cent.
+  pivots?: PivotResult | null;
+  pivotLoading?: boolean;
+  // Market Structure Map computed from the real CLOSED hourly
+  // candles (see computeStructure) — drawn on the main chart
+  // only while settings.structureOn: HH/HL lime and LH/LL red
+  // swing label pills at their swing candles (newest in-window
+  // labels, at most 8, spaced so pills never collide), the last
+  // 3 BOS (dashed) / CHoCH (solid gold) break lines at the
+  // broken swing prices, and the sky dotted flip level with its
+  // FLIP gutter tag. Break/flip levels join the scale only
+  // under the near-level rule, like pivots.
+  structure?: StructureResult | null;
+  structureLoading?: boolean;
+  // Donchian Channels computed from the real CLOSED hourly
+  // candles (see computeDonchian) — drawn on the main chart only
+  // while settings.dcOn, mapped onto the display candles by plot
+  // time like the cloud. The channel under the forming candle is
+  // built from the prior N closed candles and cannot repaint.
+  donchian?: DonchianResult | null;
+  donchianLoading?: boolean;
   // ADX trend strength computed from the real CLOSED hourly
   // candles (see computeAdx) — its own sub-chart pane under the
   // oscillator pane, drawn only while settings.adxOn, mapped onto
@@ -8282,6 +11296,11 @@ function MarketChart({
   // the hour closes.
   adx?: AdxResult | null;
   adxLoading?: boolean;
+  // OBV + Volume pane computed from the real CLOSED hourly
+  // candles (see computeObv) — drawn only while settings.obvOn,
+  // mapped onto the display candles by time like ADX.
+  obv?: ObvResult | null;
+  obvLoading?: boolean;
   // The open position's average entry (real avg_cost from stored
   // state): drawn as a solid white line with an AVG gutter tag
   // while a position is open. entryDrawKey is the fill moment's
@@ -8322,6 +11341,30 @@ function MarketChart({
   // line so the eye lands on exactly that level. Always joins the
   // scale — the player tapped it to see it. Local chart state only.
   highlightLevel?: { price: number; label: string } | null;
+  // My Trade Markers: the player's own BTC fills (exact time +
+  // fill price), drawn only while settings.tradeMarkersOn and only
+  // for fills inside the visible window. Buys sit below their
+  // candle (lime B), sells above (red S); fills whose labels
+  // would overlap cluster into one ×N marker. Tapping a marker
+  // (no tool armed) hands its fills to the parent, which opens
+  // that trade's Coach's Review — or a small list first for a
+  // cluster. Measure / Draw keep tap priority: while either is
+  // armed the markers are inert and taps fall through to the
+  // tool. A drag that starts on a marker scrubs the chart like
+  // any other drag. Display only — no order, no coins.
+  tradeMarkers?: TradeMarker[];
+  onTradeMarkerTap?: (markers: TradeMarker[]) => void;
+  // Chart note pins: the player's own words anchored to a candle's
+  // time + close, drawn as small gold pins at their anchors (only
+  // while the anchor is inside the visible window and drawn
+  // scale). Tapping a pin hands the note to the parent, which
+  // opens its sheet; onAddNote fires from the scrub pin menu's
+  // Note chip with that candle's exact time + close — the same
+  // figures the scrub readout shows. A drag starting on a pin
+  // scrubs, like a trade marker. Annotations only.
+  notes?: ChartNote[];
+  onNoteTap?: (note: ChartNote) => void;
+  onAddNote?: (anchor: { t: number; price: number }) => void;
 }) {
   // Scrubbing (Robinhood grammar via 60fps): finger tracks 1:1, the
   // crosshair snaps to the nearest candle, and the parent swaps its
@@ -8407,6 +11450,8 @@ function MarketChart({
   // anchor get no point — the line starts at the anchor.
   const vwapOn = settings.vwapOn && vwap != null;
   const fibOn = settings.fibOn && fib != null;
+  const pivotOn = settings.pivotOn && pivots != null;
+  const structureOn = settings.structureOn && structure != null;
   const displayGranSec =
     display.length > 1 ? display[1]!.t - display[0]!.t : 3600;
   const vwapDisplay: Array<VwapPoint | null> = display.map((c) => {
@@ -8454,6 +11499,21 @@ function MarketChart({
     }
     return found;
   });
+  // Donchian points mapped onto the display window the same way:
+  // each display candle takes the channel of the last hourly slot
+  // that starts inside it (24H: the candle itself, forming hour
+  // included — that channel was built from the prior N closed
+  // candles and cannot repaint).
+  const dcOn = settings.dcOn && donchian != null;
+  const dcDisplay: Array<DonchianPoint | null> = display.map((c) => {
+    if (!dcOn || !donchian) return null;
+    let found: DonchianPoint | null = null;
+    for (const pt of donchian.points) {
+      if (pt.t < c.t + displayGranSec) found = pt;
+      else break;
+    }
+    return found;
+  });
   const lastClose = display[display.length - 1]!.close;
   const highlightSet = new Set(highlightTs ?? []);
   const highlightCount = display.filter((c) => highlightSet.has(c.t)).length;
@@ -8462,7 +11522,7 @@ function MarketChart({
   // The gutter widens while Fib is on: its tags carry the ratio
   // AND the exact cent price ("0.618 84,123.45"), which needs the
   // room; every other tag family keeps the standard gutter.
-  const GUTTER = fibOn ? 88 : 62;
+  const GUTTER = fibOn || pivotOn || dcOn ? 88 : 62;
   const PLOT = W - GUTTER;
   const H = 190;
   const highs = display.map((c) => c.high);
@@ -8494,6 +11554,45 @@ function MarketChart({
   if (fibOn && fib) {
     highs.push(fib.swingHigh);
     lows.push(fib.swingLow);
+  }
+  // Pivot levels join the scale under the near-level rule (within
+  // one candle span, like alerts/VWAP): the levels around price
+  // draw with exact gutter tags, while a far R3/S3 — weekly
+  // especially — never squashes the candles flat. Every level's
+  // exact price still shows in the legend read, gear sheet and
+  // My Levels.
+  if (pivotOn && pivots) {
+    const cMaxP = Math.max(...highs);
+    const cMinP = Math.min(...lows);
+    const cSpanP = Math.max(cMaxP - cMinP, 1);
+    for (const lvl of pivots.levels) {
+      if (lvl.price >= cMinP - cSpanP && lvl.price <= cMaxP + cSpanP) {
+        highs.push(lvl.price);
+        lows.push(lvl.price);
+      }
+    }
+  }
+  // Structure break/flip levels join the scale under the same
+  // near-level rule as pivots: a break level far from this
+  // window never squashes the candles flat — the legend and
+  // gear sheet still state it to the cent.
+  if (structureOn && structure) {
+    // Candle-only span (not the overlay-inflated highs/lows):
+    // an old break level a full window-span away from the
+    // candles themselves stays off-scale.
+    const cMaxS = Math.max(...display.map((c) => c.high));
+    const cMinS = Math.min(...display.map((c) => c.low));
+    const cSpanS = Math.max(cMaxS - cMinS, 1);
+    const levels = [
+      ...structure.breaks.map((b) => b.price),
+      ...structure.flips.map((f) => f.price),
+    ];
+    for (const lvl of levels) {
+      if (lvl >= cMinS - cSpanS && lvl <= cMaxS + cSpanS) {
+        highs.push(lvl);
+        lows.push(lvl);
+      }
+    }
   }
   // Supertrend joins the scale under the same near-level rule as
   // VWAP (within one candle span): a wide-multiplier band far
@@ -8529,6 +11628,24 @@ function MarketChart({
       }
     }
   }
+  // The Donchian edges join the scale under the same near-level
+  // rule as the cloud: a wide channel far from this window's
+  // prices must not squash the candles flat — the legend still
+  // states the exact upper, mid and lower.
+  if (dcOn) {
+    const cMax3 = Math.max(...highs);
+    const cMin3 = Math.min(...lows);
+    const cSpan3 = Math.max(cMax3 - cMin3, 1);
+    for (const pt of dcDisplay) {
+      if (!pt) continue;
+      for (const v of [pt.upper, pt.lower]) {
+        if (v >= cMin3 - cSpan3 && v <= cMax3 + cSpan3) {
+          highs.push(v);
+          lows.push(v);
+        }
+      }
+    }
+  }
   // Alert levels join the scale only when they sit within one chart
   // span of the visible candles — a level set on another range stays
   // in the bell list but never squashes this chart flat.
@@ -8536,6 +11653,9 @@ function MarketChart({
   const candleMin = Math.min(...lows);
   const candleSpan = Math.max(candleMax - candleMin, 1);
   for (const a of alerts ?? []) {
+    // Drawing-cross alerts ride their violet drawing line — no
+    // second gold line, and the drawing anchors already join below.
+    if (a.drawing_id != null) continue;
     if (a.level >= candleMin - candleSpan && a.level <= candleMax + candleSpan) {
       highs.push(a.level);
       lows.push(a.level);
@@ -8707,6 +11827,143 @@ function MarketChart({
       anchorInWindow: x1 >= 0 && x1 <= PLOT,
     };
   });
+  // My Trade Markers geometry — a fill draws only while the
+  // toggle is on and only when its exact time falls inside the
+  // visible window [first candle start, last candle end). The dot
+  // sits at the exact fill time + price; the label pill parks
+  // below the fill's candle for a buy, above it for a sell
+  // (clamped inside the plot, stem joining dot to pill), so the
+  // label never hides the candle it belongs to. Pills that would
+  // overlap merge into one ×N cluster pill — same-side clusters
+  // keep their B / S letter (and OPEN while any buy in them is
+  // still open, matching the Coach's ungraded sheet); a mixed
+  // cluster is violet ×N. Markers never join the price scale:
+  // the fill happened inside its candle, so it is already in
+  // scale, and a far fill can never squash the candles flat.
+  const MARKER_H = 18;
+  type MarkerShape = {
+    markers: TradeMarker[];
+    dots: Array<{ x: number; y: number }>;
+    pillYs: number[];
+    label: string;
+    side: "buy" | "sell" | "mixed";
+    open: boolean;
+    below: boolean;
+    pillX: number;
+    pillY: number;
+    w: number;
+  };
+  const markerShapes: MarkerShape[] = (() => {
+    if (!settings.tradeMarkersOn || !tradeMarkers?.length || display.length === 0)
+      return [];
+    const windowEndSec = lastT + dtSec;
+    const finalize = (s: MarkerShape): MarkerShape => {
+      const buys = s.markers.filter((m) => m.side === "buy").length;
+      const sells = s.markers.length - buys;
+      s.side =
+        sells === 0 ? "buy" : buys === 0 ? "sell" : "mixed";
+      s.open = s.markers.some((m) => m.open);
+      s.below = buys >= sells;
+      const first = s.markers[0]!;
+      s.label =
+        s.markers.length === 1
+          ? `${first.side === "buy" ? "B" : "S"} ${Math.round(first.coins).toLocaleString("en-US")}c${first.open ? " OPEN" : ""}`
+          : `${s.side === "buy" ? "B " : s.side === "sell" ? "S " : ""}×${s.markers.length}${s.open ? " OPEN" : ""}`;
+      // Mono 10px bold ≈ 6 units a character, plus pill padding.
+      s.w = s.label.length * 6 + 14;
+      const dotXAvg =
+        s.dots.reduce((sum, d) => sum + d.x, 0) / Math.max(s.dots.length, 1);
+      s.pillX = clamp(dotXAvg - s.w / 2, 2, Math.max(2, PLOT - s.w - 2));
+      const pillYRaw = s.below
+        ? Math.max(...s.pillYs)
+        : Math.min(...s.pillYs);
+      s.pillY = clamp(pillYRaw, 2, H - MARKER_H - 2);
+      return s;
+    };
+    const placed: MarkerShape[] = tradeMarkers
+      .filter((m) => {
+        const atSec = m.atMs / 1000;
+        return atSec >= firstT && atSec < windowEndSec;
+      })
+      .map((m) => {
+        const atSec = m.atMs / 1000;
+        const idx = clamp(
+          Math.floor((atSec - firstT) / dtSec),
+          0,
+          display.length - 1,
+        );
+        const candle = display[idx]!;
+        const below = m.side === "buy";
+        return finalize({
+          markers: [m],
+          dots: [
+            {
+              x: clamp(xForTime(atSec), 4, PLOT - 4),
+              y: clamp(y(m.price), 6, H - 6),
+            },
+          ],
+          pillYs: [
+            below ? y(candle.low) + 5 : y(candle.high) - 5 - MARKER_H,
+          ],
+          label: "",
+          side: m.side,
+          open: m.open,
+          below,
+          pillX: 0,
+          pillY: 0,
+          w: 0,
+        });
+      })
+      .sort((a, b) => a.pillX - b.pillX || a.pillY - b.pillY);
+    const clusters: MarkerShape[] = [];
+    for (const p of placed) {
+      const hit = clusters.find(
+        (c) =>
+          p.pillX < c.pillX + c.w + 4 &&
+          c.pillX < p.pillX + p.w + 4 &&
+          p.pillY < c.pillY + MARKER_H + 4 &&
+          c.pillY < p.pillY + MARKER_H + 4,
+      );
+      if (!hit) {
+        clusters.push(p);
+        continue;
+      }
+      hit.markers.push(...p.markers);
+      hit.dots.push(...p.dots);
+      hit.pillYs.push(...p.pillYs);
+      finalize(hit);
+    }
+    return clusters;
+  })();
+  const visibleMarkerCount = markerShapes.reduce(
+    (sum, s) => sum + s.markers.length,
+    0,
+  );
+  // Chart note pin geometry — a note draws only while its anchor
+  // candle sits inside the visible window AND its anchor price
+  // inside the drawn scale, so switching 24H / 7D / 1M shows the
+  // gold pin exactly at its anchor where that anchor is in view
+  // and never clamps it to a wrong spot where it is not. Notes
+  // never join the price scale (like trade markers): a far anchor
+  // can never squash the candles flat.
+  const noteShapes = (notes ?? [])
+    .filter(
+      (n) =>
+        n.anchor_t >= firstT &&
+        n.anchor_t < lastT + dtSec &&
+        n.anchor_price >= min &&
+        n.anchor_price <= max,
+    )
+    .map((n) => ({ note: n, x: xForTime(n.anchor_t), y: y(n.anchor_price) }))
+    .filter((sh) => sh.x >= 0 && sh.x <= PLOT);
+  // A press that starts on a marker: a tap opens the Coach's
+  // Review (parent), a drag scrubs the chart exactly like a drag
+  // anywhere else — scrubbing keeps its priority over the tap.
+  const markerPressRef = useRef<{ x: number; y: number; dragged: boolean } | null>(
+    null,
+  );
+  const suppressMarkerClickRef = useRef(false);
+  const chartBoxRef = useRef<HTMLDivElement | null>(null);
   const linePts = display
     .map((c, i) => `${(i * step + step / 2).toFixed(1)},${y(c.close).toFixed(1)}`)
     .join(" ");
@@ -8895,6 +12152,40 @@ function MarketChart({
   const plusDiPts = adxOn ? adxPtsOf((pt) => pt.plusDi) : "";
   const minusDiPts = adxOn ? adxPtsOf((pt) => pt.minusDi) : "";
 
+  // OBV pane geometry: same by-time mapping as ADX (each display
+  // candle takes the last closed-hour point that starts inside
+  // it; the forming hour carries the newest closed values flat).
+  // Volume bars scale to the tallest drawn bar; the OBV line
+  // scales to the drawn line's own min/max so its slope is honest
+  // at any cumulative level.
+  const obvOn = settings.obvOn && obv != null;
+  const obvDisplay: Array<ObvPoint | null> = display.map((c) => {
+    if (!obvOn || !obv) return null;
+    let found: ObvPoint | null = null;
+    for (const pt of obv.points) {
+      if (pt.t < c.t + displayGranSec) found = pt;
+      else break;
+    }
+    return found;
+  });
+  const OH = 62;
+  const obvDrawn = obvDisplay.filter((pt): pt is ObvPoint => pt != null);
+  const obvLineMin = obvDrawn.length ? Math.min(...obvDrawn.map((pt) => pt.line)) : 0;
+  const obvLineMax = obvDrawn.length ? Math.max(...obvDrawn.map((pt) => pt.line)) : 1;
+  const obvLineSpan = Math.max(obvLineMax - obvLineMin, 1);
+  const obvY = (v: number) => 6 + ((obvLineMax - v) / obvLineSpan) * (OH - 12);
+  const obvVolMax = obvDrawn.length ? Math.max(...obvDrawn.map((pt) => pt.volume), 1) : 1;
+  const obvLinePts = obvOn
+    ? obvDisplay
+        .map((pt, i) =>
+          pt == null
+            ? null
+            : `${(i * step + step / 2).toFixed(1)},${obvY(pt.line).toFixed(1)}`,
+        )
+        .filter(Boolean)
+        .join(" ")
+    : "";
+
   // While scrubbing, the crosshair follows the finger; once the
   // scrub is released the pin (if any) holds it on the same candle
   // so the action chips stay put long enough to tap.
@@ -9054,6 +12345,50 @@ function MarketChart({
     for (const t of placed) fibTagTops[t.key] = Math.max(0, t.top);
   }
 
+  // Pivot gutter tags: exact-price tags for the levels inside the
+  // drawn scale, de-collided against each other and the
+  // last-price / AVG tags with the same passes as the Fib tags.
+  // Lines never move — only tags shift. Levels outside the scale
+  // get no tag here; My Levels and the gear sheet list them all.
+  const pivotTagTops: Record<string, number> = {};
+  if (pivotOn && pivots) {
+    const placed = pivots.levels
+      .filter((lvl) => lvl.price >= min && lvl.price <= max)
+      .map((lvl) => ({
+        key: lvl.name,
+        top: Math.max(0, Math.min(H - 15, y(lvl.price) - 7.5)),
+      }))
+      .sort((a, b) => a.top - b.top);
+    const obstacles: Array<{ top: number; bot: number }> = [
+      { top: priceTagTop, bot: priceTagBot },
+    ];
+    if (entryPrice != null) {
+      const avgTop = legTagTop(clamp(entryPrice, min, max));
+      obstacles.push({ top: avgTop, bot: avgTop + 15 });
+    }
+    for (let i = 0; i < placed.length; i++) {
+      const cur = placed[i]!;
+      if (i > 0) cur.top = Math.max(cur.top, placed[i - 1]!.top + 16);
+      for (const ob of obstacles) {
+        if (cur.top < ob.bot && cur.top + 15 > ob.top) cur.top = ob.bot + 1;
+      }
+      if (i > 0 && cur.top < placed[i - 1]!.top + 16) {
+        cur.top = placed[i - 1]!.top + 16;
+      }
+    }
+    for (let i = placed.length - 1; i >= 0; i--) {
+      const cur = placed[i]!;
+      const cap = i === placed.length - 1 ? H - 15 : placed[i + 1]!.top - 16;
+      if (cur.top > cap) cur.top = cap;
+      for (const ob of obstacles) {
+        if (cur.top < ob.bot && cur.top + 15 > ob.top) {
+          cur.top = Math.max(0, ob.top - 16);
+        }
+      }
+    }
+    for (const t of placed) pivotTagTops[t.key] = Math.max(0, t.top);
+  }
+
   // Supertrend gutter tag: same de-collision discipline — starts
   // at the band's true height, shifted only to clear the
   // last-price tag (via legTagTop). Whole dollars, like the
@@ -9063,18 +12398,193 @@ function MarketChart({
   // Cloud gutter tag at the cloud's top edge, same de-collision.
   const cloudTagTop =
     cloudOn && cloud ? legTagTop(clamp(cloud.top, min, max)) : 0;
+  // Donchian step paths: one flat segment per judged slot (the
+  // channel is a step function — it only moves at an hourly
+  // close), vertical jump where the window rolls. Upper/lower
+  // solid sky, mid dashed sky. Gutter tags name the current
+  // edges exact, de-collided against the last-price tag and each
+  // other; lines never move, only tags shift.
+  const dcStepPath = (pick: (pt: DonchianPoint) => number) => {
+    if (!dcOn) return "";
+    let d = "";
+    let prevY: number | null = null;
+    dcDisplay.forEach((pt, i) => {
+      if (!pt) {
+        prevY = null;
+        return;
+      }
+      const x0 = (i * step).toFixed(1);
+      const x1 = ((i + 1) * step).toFixed(1);
+      const yy = y(pick(pt)).toFixed(1);
+      d +=
+        prevY == null
+          ? `M${x0},${yy} L${x1},${yy} `
+          : `L${x0},${yy} L${x1},${yy} `;
+      prevY = pick(pt);
+    });
+    return d.trim();
+  };
+  const dcUpperPath = dcStepPath((pt) => pt.upper);
+  const dcLowerPath = dcStepPath((pt) => pt.lower);
+  const dcMidPath = dcStepPath((pt) => pt.mid);
+  const dcHiTagTop =
+    dcOn && donchian ? legTagTop(clamp(donchian.upper, min, max)) : 0;
+  const dcLoTagTopRaw =
+    dcOn && donchian ? legTagTop(clamp(donchian.lower, min, max)) : 0;
+  const dcLoTagTop =
+    dcOn && Math.abs(dcLoTagTopRaw - dcHiTagTop) < 16
+      ? Math.min(H - 15, dcHiTagTop + 16)
+      : dcLoTagTopRaw;
 
-  const idxFromEvent = (e: ReactPointerEvent<HTMLDivElement>): number => {
-    const rect = e.currentTarget.getBoundingClientRect();
+  // Market Structure geometry. Swing labels: the newest labeled
+  // swings inside the visible window, at most 8, walking newest
+  // first and skipping any whose pill would sit within 30 units
+  // of a kept pill — so pills can never overlap at phone width
+  // on any range (on 1M the hourly swings are minutes apart on
+  // screen, and the spaced subset is what stays legible; the
+  // gear sheet lists the last 8 labels exactly). High labels
+  // park above their swing candle, low labels below, dot on the
+  // swing extreme with a stem to the pill.
+  const structureLabelShapes = (() => {
+    if (!structureOn || !structure) return [];
+    const windowEndSec = lastT + dtSec;
+    const inWindow = structure.labeledSwings.filter(
+      (sw) =>
+        sw.t >= firstT &&
+        sw.t < windowEndSec &&
+        sw.price >= min &&
+        sw.price <= max,
+    );
+    const kept: Array<{ swing: StructureSwing; x: number }> = [];
+    for (let i = inWindow.length - 1; i >= 0 && kept.length < 8; i--) {
+      const swing = inWindow[i]!;
+      const x = xForTime(swing.t);
+      if (kept.every((k) => Math.abs(k.x - x) >= 30)) kept.push({ swing, x });
+    }
+    const W_PILL = 26;
+    const H_PILL = 14;
+    return kept.reverse().map(({ swing, x }) => {
+      const above = swing.kind === "high";
+      const dotY = y(swing.price);
+      return {
+        swing,
+        x,
+        dotY,
+        pillX: clamp(x - W_PILL / 2, 2, Math.max(2, PLOT - W_PILL - 2)),
+        pillY: clamp(
+          above ? dotY - H_PILL - 5 : dotY + 5,
+          2,
+          H - H_PILL - 2,
+        ),
+        w: W_PILL,
+        h: H_PILL,
+        above,
+        lime: swing.label === "HH" || swing.label === "HL",
+      };
+    });
+  })();
+  // Break lines: from the broken swing candle through the
+  // breaking candle at full strength, then continuing faint to
+  // the plot's right edge — the broken level stays on the map
+  // as the level structure broke through, even when the break
+  // itself predates this window (its label then sits at the
+  // left edge). BOS dashed (lime up / red down), CHoCH solid
+  // gold. Labels de-collide against swing pills and each other
+  // by stepping down (or up at the floor) one pill height.
+  const structureBreakShapes = (() => {
+    if (!structureOn || !structure) return [];
+    const windowEndSec = lastT + dtSec;
+    const placed: Array<{ x: number; y: number; w: number; h: number }> =
+      structureLabelShapes.map((sh) => ({
+        x: sh.pillX,
+        y: sh.pillY,
+        w: sh.w,
+        h: sh.h,
+      }));
+    return structure.breaks
+      .filter((br) => br.price >= min && br.price <= max)
+      .map((br) => {
+        const yv = y(br.price);
+        const xSwing = clamp(xForTime(br.swingT), 0, PLOT);
+        const xBreak = clamp(xForTime(br.breakT), 0, PLOT);
+        const breakInWindow = br.breakT >= firstT && br.breakT < windowEndSec;
+        const w = br.kind === "CHoCH" ? 42 : 30;
+        const h = 13;
+        const labelX = clamp(
+          (breakInWindow ? xBreak : 4 + w / 2) - w / 2,
+          2,
+          Math.max(2, PLOT - w - 2),
+        );
+        let labelY = yv >= h + 6 ? yv - h - 3 : yv + 3;
+        for (let step = 0; step < 6; step++) {
+          const hit = placed.some(
+            (r) =>
+              labelX < r.x + r.w + 2 &&
+              r.x < labelX + w + 2 &&
+              labelY < r.y + r.h + 2 &&
+              r.y < labelY + h + 2,
+          );
+          if (!hit) break;
+          labelY =
+            labelY + h + 3 <= H - h - 2 ? labelY + h + 3 : Math.max(2, labelY - h - 3);
+        }
+        labelY = clamp(labelY, 2, H - h - 2);
+        placed.push({ x: labelX, y: labelY, w, h });
+        return {
+          br,
+          yv,
+          xSwing,
+          xBreak,
+          labelX,
+          labelY,
+          w,
+          h,
+          color:
+            br.kind === "CHoCH"
+              ? "var(--gold)"
+              : br.direction === "up"
+                ? "var(--accent)"
+                : "var(--red)",
+        };
+      });
+  })();
+  // Flip level(s): sky dotted line across the plot with a FLIP
+  // gutter tag (whole dollars; exact cents + % in the legend
+  // and gear sheet), tag de-collided against the last-price tag
+  // via legTagTop and against a second flip tag in a range.
+  const structureFlipShapes = (() => {
+    if (!structureOn || !structure) return [];
+    const shapes = structure.flips
+      .filter((f) => f.price >= min && f.price <= max)
+      .map((flip) => ({
+        flip,
+        yv: y(flip.price),
+        tagTop: legTagTop(clamp(flip.price, min, max)),
+      }));
+    const a = shapes[0];
+    const b = shapes[1];
+    if (a && b && Math.abs(a.tagTop - b.tagTop) < 16) {
+      if (b.tagTop >= a.tagTop) b.tagTop = Math.min(H - 15, a.tagTop + 16);
+      else a.tagTop = Math.max(0, b.tagTop - 16);
+    }
+    return shapes;
+  })();
+
+  const idxFromClientX = (clientX: number): number => {
+    const rect = chartBoxRef.current?.getBoundingClientRect();
+    if (!rect) return 0;
     // The plot occupies the left PLOT/W of the svg; the gutter is inert.
     const plotWidth = (rect.width * PLOT) / W;
-    const ratio = clamp((e.clientX - rect.left) / Math.max(plotWidth, 1), 0, 1);
+    const ratio = clamp((clientX - rect.left) / Math.max(plotWidth, 1), 0, 1);
     return clamp(Math.round(ratio * display.length - 0.5), 0, display.length - 1);
   };
+  const idxFromEvent = (e: ReactPointerEvent<HTMLDivElement>): number =>
+    idxFromClientX(e.clientX);
 
   return (
     <div className="chart-enter">
       <div
+        ref={chartBoxRef}
         className="relative touch-pan-y select-none"
         onPointerDown={(e) => {
           if (measureOn || drawTool) {
@@ -9146,7 +12656,7 @@ function MarketChart({
           setScrubIdx(null);
         }}
       >
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label={`BTC/USD ${typeLabel} chart, high ${fmtPrice(max)}, low ${fmtPrice(min)}, last ${fmtPrice(lastClose)}${emaNow != null && settings.emaOn ? `, ${emaLabel(settings)} at ${fmtPrice(emaNow)}` : ""}${settings.bbOn ? `, ${bbLabel(settings)} overlay on` : ""}${vwapNow != null ? `, ${vwapLabel(settings)} at ${fmtPrice(vwapNow)} dollars${settings.vwapBands ? " with plus-minus one sigma bands" : ""}` : settings.vwapOn ? `, ${vwapLabel(settings)} ${vwapLoading ? "loading from Coinbase hourly candles" : "unavailable — hourly candle history does not reach its anchor"}` : ""}${fibOn && fib ? `, ${fibLabel(settings)} retracement levels on: ${fib.levels.map((l) => `${fmtFibRatio(l.ratio)} at ${fmtPrice(l.price)} dollars`).join("; ")}, anchored to swing high ${fmtPrice(fib.swingHigh)} and swing low ${fmtPrice(fib.swingLow)}` : settings.fibOn ? `, ${fibLabel(settings)} ${fibLoading ? "loading from Coinbase hourly candles" : "unavailable — not enough closed hourly candles for the lookback"}` : ""}${stOn && supertrend ? `, ${stLabel(settings)} Supertrend band at ${fmtPrice(supertrend.current)} dollars, ${supertrend.direction === "up" ? "uptrend side, band under price" : "downtrend side, band over price"}, flips only on an hourly close` : settings.stOn ? `, ${stLabel(settings)} Supertrend ${supertrendLoading ? "loading from Coinbase hourly candles" : "unavailable — not enough closed hourly candles for its ATR period"}` : ""}${cloudOn && cloud ? `, ${cloudLabel(settings)} Ichimoku ${cloud.color} cloud from ${fmtPrice(cloud.bottom)} to ${fmtPrice(cloud.top)} dollars, price ${cloud.position} the cloud, Tenkan ${fmtPrice(cloud.tenkan)} dollars, Kijun ${fmtPrice(cloud.kijun)} dollars, displaced from closed hourly candles` : settings.cloudOn ? `, ${cloudLabel(settings)} Ichimoku Cloud ${cloudLoading ? "loading from Coinbase hourly candles" : "unavailable — not enough closed hourly candles for its Senkou period plus displacement"}` : ""}${alerts && alerts.length ? `, ${alerts.length} active price ${alerts.length === 1 ? "alert" : "alerts"}: ${alerts.map((a) => `crossing ${a.direction} at ${fmtPrice(a.level)} dollars`).join("; ")}` : ""}${limitOrders && limitOrders.length ? `, ${limitOrders.length} active limit ${limitOrders.length === 1 ? "order" : "orders"}: ${limitOrders.map((o) => `${o.side} ${o.coins} coins at ${fmtPrice(o.level)} dollars`).join("; ")}` : ""}${bracket ? `, active bracket: take-profit at ${fmtPrice(bracket.take_profit)} dollars, stop-loss at ${fmtPrice(bracket.stop_loss)} dollars` : ""}${trailingStop ? `, active trailing stop: ${trailingStop.trail_pct} percent trail, stop at ${fmtPrice(trailingStop.stop_price)} dollars, high-water mark ${fmtPrice(trailingStop.high_water)} dollars` : ""}${drawings && drawings.length ? `, ${drawings.length} chart ${drawings.length === 1 ? "drawing" : "drawings"}: ${drawings.map((d) => d.kind === "ray" ? `horizontal ray at ${fmtPrice(d.p1)} dollars` : `trendline through ${fmtPrice(d.p1)} and ${fmtPrice(d.p2 ?? d.p1)} dollars`).join("; ")}. Drawings place no orders and move no coins; tap a drawing tag to delete it` : ""}${readLevels ? `, chart read levels: support at ${fmtPrice(readLevels.support)} dollars, resistance at ${fmtPrice(readLevels.resistance)} dollars` : ""}${atrLevels ? `, ATR planner levels: stop at ${fmtPrice(atrLevels.stop)} dollars, 2R target at ${fmtPrice(atrLevels.target2)} dollars` : ""}${vpLevels ? `, volume profile levels: point of control at ${fmtPrice(vpLevels.poc)} dollars, value area high at ${fmtPrice(vpLevels.vah)} dollars, value area low at ${fmtPrice(vpLevels.val)} dollars` : ""}${setupLevels ? `, today's setup copied onto the chart: ${setupLevels.bias} idea, entry zone ${fmtPrice(setupLevels.entryLow)} to ${fmtPrice(setupLevels.entryHigh)} dollars, stop at ${fmtPrice(setupLevels.stop)} dollars, target at ${fmtPrice(setupLevels.target)} dollars` : ""}${highlightCount > 0 ? `, ${highlightCount} pattern ${highlightCount === 1 ? "candle" : "candles"} highlighted in gold by Pattern Radar` : ""}${entryPrice != null ? `, your average entry at ${fmtPrice(entryPrice)} dollars` : ""}${candleTheme === "blue_orange" ? ", candle theme Blue/Orange: blue candles closed up, orange closed down" : candleTheme === "hollow" ? ", candle theme Hollow/Solid: hollow candles closed up, solid candles closed down" : ""}${highlightLevel ? `, My Levels highlight on ${highlightLevel.label} at ${fmtPrice(highlightLevel.price)} dollars` : ""}${measureOn && measure && measureA && measureB ? `. Measure tool: ${measure.move >= 0 ? "plus" : "minus"} ${fmtPrice(Math.abs(measure.move))} dollars, ${measure.pct >= 0 ? "plus" : "minus"} ${Math.abs(measure.pct).toFixed(2)} percent, ${measure.bars} ${Math.abs(measure.bars) === 1 ? "bar" : "bars"}, ${measure.hours} ${Math.abs(measure.hours) === 1 ? "hour" : "hours"}, volume ${measure.volume.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} BTC including both end candles, from ${fmtDetroitTime(measureA.t)} Detroit close ${fmtPrice(measureA.close)} dollars to ${fmtDetroitTime(measureB.t)} Detroit close ${fmtPrice(measureB.close)} dollars. Measuring only — no order placed. Tap the chart again to clear` : drawTool ? `. Draw tool on: ${drawTool === "ray" ? "tap one candle to draw a horizontal ray at its close, running right" : drawPending ? "tap a second candle to finish the trendline through both closes, extended right" : "tap a first candle, then a second, to draw a trendline through both closes, extended right"}. Measure and scrub are off while drawing. Drawing only — no order placed, no coins moved` : measureOn ? ". Measure tool on: tap a first candle, then a second candle, to measure the close-to-close move. Measuring only — no order placed" : ". Press and drag to scrub; release to pin Buy, Sell and Alert chips at a price"}.`}>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label={`BTC/USD ${typeLabel} chart, high ${fmtPrice(max)}, low ${fmtPrice(min)}, last ${fmtPrice(lastClose)}${emaNow != null && settings.emaOn ? `, ${emaLabel(settings)} at ${fmtPrice(emaNow)}` : ""}${settings.bbOn ? `, ${bbLabel(settings)} overlay on` : ""}${vwapNow != null ? `, ${vwapLabel(settings)} at ${fmtPrice(vwapNow)} dollars${settings.vwapBands ? " with plus-minus one sigma bands" : ""}` : settings.vwapOn ? `, ${vwapLabel(settings)} ${vwapLoading ? "loading from Coinbase hourly candles" : "unavailable — hourly candle history does not reach its anchor"}` : ""}${fibOn && fib ? `, ${fibLabel(settings)} retracement levels on: ${fib.levels.map((l) => `${fmtFibRatio(l.ratio)} at ${fmtPrice(l.price)} dollars`).join("; ")}, anchored to swing high ${fmtPrice(fib.swingHigh)} and swing low ${fmtPrice(fib.swingLow)}` : settings.fibOn ? `, ${fibLabel(settings)} ${fibLoading ? "loading from Coinbase hourly candles" : "unavailable — not enough closed hourly candles for the lookback"}` : ""}${stOn && supertrend ? `, ${stLabel(settings)} Supertrend band at ${fmtPrice(supertrend.current)} dollars, ${supertrend.direction === "up" ? "uptrend side, band under price" : "downtrend side, band over price"}, flips only on an hourly close` : settings.stOn ? `, ${stLabel(settings)} Supertrend ${supertrendLoading ? "loading from Coinbase hourly candles" : "unavailable — not enough closed hourly candles for its ATR period"}` : ""}${cloudOn && cloud ? `, ${cloudLabel(settings)} Ichimoku ${cloud.color} cloud from ${fmtPrice(cloud.bottom)} to ${fmtPrice(cloud.top)} dollars, price ${cloud.position} the cloud, Tenkan ${fmtPrice(cloud.tenkan)} dollars, Kijun ${fmtPrice(cloud.kijun)} dollars, displaced from closed hourly candles` : settings.cloudOn ? `, ${cloudLabel(settings)} Ichimoku Cloud ${cloudLoading ? "loading from Coinbase hourly candles" : "unavailable — not enough closed hourly candles for its Senkou period plus displacement"}` : ""}${pivotOn && pivots ? `, ${pivotLabel(settings)} Pivot Points on, classic floor levels from the ${pivotPeriodLine(pivots)}: ${pivots.levels.map((l) => `${l.name} at ${fmtPrice(l.price)} dollars`).join("; ")}. Fixed for the current ${pivots.period === "daily" ? "UTC day" : "UTC week"}, display only` : settings.pivotOn ? `, ${pivotLabel(settings)} Pivot Points ${pivotLoading ? "loading from Coinbase daily candles" : "unavailable — the prior UTC period's Coinbase daily candles are not in the fetch"}` : ""}${structureOn && structure ? `, ${structureLabel(settings)} Market Structure Map on: ${structurePlainRead(structure)} Swing labels in this range: ${structureLabelShapes.length ? structureLabelShapes.map((sh) => `${sh.swing.label} at ${fmtPriceExact(sh.swing.price)} dollars, swing candle ${fmtDetroitTime(sh.swing.t)} Detroit`).join("; ") : "none in this window"}. Break lines drawn: ${structureBreakShapes.length ? structureBreakShapes.map((sh) => `${sh.br.kind} ${sh.br.direction} at ${fmtPriceExact(sh.br.price)} dollars`).join("; ") : "none inside the drawn scale"}` : settings.structureOn ? `, ${structureLabel(settings)} Market Structure Map ${structureLoading ? "loading from Coinbase hourly candles" : "unavailable — not enough closed hourly candles"}` : ""}${dcOn && donchian ? `, ${dcLabel(settings)} Donchian Channels on: upper ${fmtPrice(donchian.upper)} dollars, mid ${fmtPrice(donchian.mid)} dollars, lower ${fmtPrice(donchian.lower)} dollars, from the prior ${donchian.period} closed hourly candles, price ${donchian.position} the channel` : settings.dcOn ? `, ${dcLabel(settings)} Donchian Channels ${donchianLoading ? "loading from Coinbase hourly candles" : "unavailable — not enough closed hourly candles for its period"}` : ""}${alerts && alerts.length ? `, ${alerts.length} active price ${alerts.length === 1 ? "alert" : "alerts"}: ${alerts.map((a) => a.drawing_kind != null ? `${drawingName(a.drawing_kind)} cross alert, line at ${fmtPrice(alertLineAt(a, Date.now() / 1000))} dollars now, crossing ${a.direction}` : `crossing ${a.direction} at ${fmtPrice(a.level)} dollars`).join("; ")}` : ""}${limitOrders && limitOrders.length ? `, ${limitOrders.length} active limit ${limitOrders.length === 1 ? "order" : "orders"}: ${limitOrders.map((o) => `${o.side} ${o.coins} coins at ${fmtPrice(o.level)} dollars`).join("; ")}` : ""}${bracket ? `, active bracket: take-profit at ${fmtPrice(bracket.take_profit)} dollars, stop-loss at ${fmtPrice(bracket.stop_loss)} dollars` : ""}${trailingStop ? `, active trailing stop: ${trailingStop.trail_pct} percent trail, stop at ${fmtPrice(trailingStop.stop_price)} dollars, high-water mark ${fmtPrice(trailingStop.high_water)} dollars` : ""}${drawings && drawings.length ? `, ${drawings.length} chart ${drawings.length === 1 ? "drawing" : "drawings"}: ${drawings.map((d) => d.kind === "ray" ? `horizontal ray at ${fmtPrice(d.p1)} dollars` : `trendline through ${fmtPrice(d.p1)} and ${fmtPrice(d.p2 ?? d.p1)} dollars`).join("; ")}. Drawings place no orders and move no coins; tap a drawing tag to delete it` : ""}${readLevels ? `, chart read levels: support at ${fmtPrice(readLevels.support)} dollars, resistance at ${fmtPrice(readLevels.resistance)} dollars` : ""}${atrLevels ? `, ATR planner levels: stop at ${fmtPrice(atrLevels.stop)} dollars, 2R target at ${fmtPrice(atrLevels.target2)} dollars` : ""}${vpLevels ? `, volume profile levels: point of control at ${fmtPrice(vpLevels.poc)} dollars, value area high at ${fmtPrice(vpLevels.vah)} dollars, value area low at ${fmtPrice(vpLevels.val)} dollars` : ""}${setupLevels ? `, today's setup copied onto the chart: ${setupLevels.bias} idea, entry zone ${fmtPrice(setupLevels.entryLow)} to ${fmtPrice(setupLevels.entryHigh)} dollars, stop at ${fmtPrice(setupLevels.stop)} dollars, target at ${fmtPrice(setupLevels.target)} dollars` : ""}${highlightCount > 0 ? `, ${highlightCount} pattern ${highlightCount === 1 ? "candle" : "candles"} highlighted in gold by Pattern Radar` : ""}${entryPrice != null ? `, your average entry at ${fmtPrice(entryPrice)} dollars` : ""}${candleTheme === "blue_orange" ? ", candle theme Blue/Orange: blue candles closed up, orange closed down" : candleTheme === "hollow" ? ", candle theme Hollow/Solid: hollow candles closed up, solid candles closed down" : ""}${highlightLevel ? `, My Levels highlight on ${highlightLevel.label} at ${fmtPrice(highlightLevel.price)} dollars` : ""}${notes && notes.length ? `, ${notes.length} chart ${notes.length === 1 ? "note" : "notes"} pinned: ${notes.map((n) => `"${n.text}" at ${fmtDetroitTime(n.anchor_t)} Detroit, ${fmtPrice(n.anchor_price)} dollars`).join("; ")}. Tap a gold pin to open its note` : ""}${settings.tradeMarkersOn ? `, my trade markers on: ${visibleMarkerCount} of your BTC ${visibleMarkerCount === 1 ? "trade" : "trades"} in this range${visibleMarkerCount ? ` — ${markerShapes.flatMap((s) => s.markers).map(tradeMarkerName).join("; ")}. Tap a marker for its Coach's Review when no tool is armed` : ""}` : ""}${measureOn && measure && measureA && measureB ? `. Measure tool: ${measure.move >= 0 ? "plus" : "minus"} ${fmtPrice(Math.abs(measure.move))} dollars, ${measure.pct >= 0 ? "plus" : "minus"} ${Math.abs(measure.pct).toFixed(2)} percent, ${measure.bars} ${Math.abs(measure.bars) === 1 ? "bar" : "bars"}, ${measure.hours} ${Math.abs(measure.hours) === 1 ? "hour" : "hours"}, volume ${measure.volume.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} BTC including both end candles, from ${fmtDetroitTime(measureA.t)} Detroit close ${fmtPrice(measureA.close)} dollars to ${fmtDetroitTime(measureB.t)} Detroit close ${fmtPrice(measureB.close)} dollars. Measuring only — no order placed. Tap the chart again to clear` : drawTool ? `. Draw tool on: ${drawTool === "ray" ? "tap one candle to draw a horizontal ray at its close, running right" : drawPending ? "tap a second candle to finish the trendline through both closes, extended right" : "tap a first candle, then a second, to draw a trendline through both closes, extended right"}. Measure and scrub are off while drawing. Drawing only — no order placed, no coins moved` : measureOn ? ". Measure tool on: tap a first candle, then a second candle, to measure the close-to-close move. Measuring only — no order placed" : ". Press and drag to scrub; release to pin Buy, Sell, Alert and Note chips at a price"}.`}>
         {[0.25, 0.5, 0.75].map((f) => (
           <line key={f} x1={0} x2={PLOT} y1={H * f} y2={H * f} stroke="var(--border)" strokeWidth="0.6" strokeDasharray="3 4" />
         ))}
@@ -9283,6 +12793,75 @@ function MarketChart({
               );
             })
           : null}
+        {/* Pivot Points — sky main-chart family. P solid and
+            stronger, R/S levels dashed; every level inside the
+            drawn scale carries a gutter tag naming it and its
+            exact cent price, de-collided above. */}
+        {pivotOn && pivots
+          ? pivots.levels
+              .filter((lvl) => lvl.price >= min && lvl.price <= max)
+              .map((lvl) => {
+                const isP = lvl.name === "P";
+                const tagTop = pivotTagTops[lvl.name] ?? 0;
+                return (
+                  <g key={`pivot-${lvl.name}`} aria-hidden>
+                    <line
+                      x1={0}
+                      x2={W - 2}
+                      y1={y(lvl.price)}
+                      y2={y(lvl.price)}
+                      stroke={isP ? "#7dd3fc" : "#38bdf8"}
+                      strokeWidth={isP ? 1.4 : 1}
+                      strokeDasharray={isP ? undefined : "6 3"}
+                      opacity={isP ? 0.95 : 0.7}
+                    />
+                    <rect x={PLOT + 3} y={tagTop} width={GUTTER - 5} height={15} rx={4} fill={isP ? "#7dd3fc" : "#38bdf8"} />
+                    <text x={PLOT + 3 + (GUTTER - 5) / 2} y={tagTop + 10.5} textAnchor="middle" fontSize="7.5" fontWeight="700" fill="#032a3f" fontFamily="var(--font-mono)">
+                      {lvl.name} {lvl.price.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </text>
+                  </g>
+                );
+              })
+          : null}
+        {/* Market Structure Map — sky MAIN family. Break lines at
+            the broken swing prices (BOS dashed lime/red, CHoCH
+            solid gold), the sky dotted flip level with its FLIP
+            gutter tag, and HH/HL lime / LH/LL red swing label
+            pills with a dot on each swing extreme. Drawn under
+            the trade markers, which render later. */}
+        {structureOn && structure ? (
+          <g aria-hidden>
+            {structureBreakShapes.map((sh) => (
+              <g key={`struct-break-${sh.br.breakT}-${sh.br.price}`}>
+                <line x1={sh.xBreak} x2={PLOT} y1={sh.yv} y2={sh.yv} stroke={sh.color} strokeWidth={sh.br.kind === "CHoCH" ? 1.8 : 1.3} strokeDasharray={sh.br.kind === "BOS" ? "6 3" : undefined} opacity="0.45" />
+                <line x1={sh.xSwing} x2={sh.xBreak} y1={sh.yv} y2={sh.yv} stroke={sh.color} strokeWidth={sh.br.kind === "CHoCH" ? 1.8 : 1.3} strokeDasharray={sh.br.kind === "BOS" ? "6 3" : undefined} opacity="0.95" />
+                <rect x={sh.labelX} y={sh.labelY} width={sh.w} height={sh.h} rx={4} fill={sh.color} />
+                <text x={sh.labelX + sh.w / 2} y={sh.labelY + 9.5} textAnchor="middle" fontSize="8" fontWeight="800" fill={sh.br.kind === "CHoCH" ? "#1a1200" : sh.br.direction === "up" ? "var(--accent-ink)" : "#ffffff"} fontFamily="var(--font-mono)">
+                  {sh.br.kind}
+                </text>
+              </g>
+            ))}
+            {structureFlipShapes.map((sh) => (
+              <g key={`struct-flip-${sh.flip.to}-${sh.flip.price}`}>
+                <line x1={0} x2={W - 2} y1={sh.yv} y2={sh.yv} stroke="#38bdf8" strokeWidth="1.3" strokeDasharray="2 3" opacity="0.95" />
+                <rect x={PLOT + 3} y={sh.tagTop} width={GUTTER - 5} height={15} rx={4} fill="#38bdf8" />
+                <text x={PLOT + 3 + (GUTTER - 5) / 2} y={sh.tagTop + 10.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="#032a3f" fontFamily="var(--font-mono)">
+                  FLIP {Math.round(sh.flip.price).toLocaleString("en-US")}
+                </text>
+              </g>
+            ))}
+            {structureLabelShapes.map((sh) => (
+              <g key={`struct-swing-${sh.swing.t}-${sh.swing.kind}`}>
+                <line x1={sh.x} x2={sh.x} y1={sh.dotY} y2={sh.above ? sh.pillY + sh.h : sh.pillY} stroke={sh.lime ? "var(--accent)" : "var(--red)"} strokeWidth="1" opacity="0.8" />
+                <circle cx={sh.x} cy={sh.dotY} r="2.6" fill={sh.lime ? "var(--accent)" : "var(--red)"} stroke="var(--bg)" strokeWidth="1" />
+                <rect x={sh.pillX} y={sh.pillY} width={sh.w} height={sh.h} rx={4} fill={sh.lime ? "var(--accent)" : "var(--red)"} />
+                <text x={sh.pillX + sh.w / 2} y={sh.pillY + 10} textAnchor="middle" fontSize="8.5" fontWeight="800" fill={sh.lime ? "var(--accent-ink)" : "#ffffff"} fontFamily="var(--font-mono)">
+                  {sh.swing.label}
+                </text>
+              </g>
+            ))}
+          </g>
+        ) : null}
         {/* Supertrend — sky main-chart family, drawn as a step
             band (one level per closed hour, vertical jump on a
             flip) thicker than the EMA so the two sky lines never
@@ -9324,6 +12903,36 @@ function MarketChart({
             ) : null}
           </g>
         ) : null}
+        {/* Donchian Channels — sky main-chart family, drawn as
+            step lines (one level per judged hour): upper/lower
+            solid, mid dashed, faint sky fill between the edges
+            under the candles' read. Gutter tags name the current
+            edges to the cent; they render only while the edge
+            sits inside the drawn scale (the legend always states
+            upper, mid and lower exact). */}
+        {dcOn && donchian ? (
+          <g aria-hidden>
+            <path d={dcUpperPath} fill="none" stroke="#38bdf8" strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round" opacity="0.95" />
+            <path d={dcLowerPath} fill="none" stroke="#38bdf8" strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round" opacity="0.95" />
+            <path d={dcMidPath} fill="none" stroke="#7dd3fc" strokeWidth="1" strokeDasharray="5 4" strokeLinejoin="round" opacity="0.7" />
+            {donchian.upper >= min && donchian.upper <= max ? (
+              <>
+                <rect x={PLOT + 3} y={dcHiTagTop} width={GUTTER - 5} height={15} rx={4} fill="#38bdf8" />
+                <text x={PLOT + 3 + (GUTTER - 5) / 2} y={dcHiTagTop + 10.5} textAnchor="middle" fontSize="7.5" fontWeight="700" fill="#032a3f" fontFamily="var(--font-mono)">
+                  DC HI {donchian.upper.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </text>
+              </>
+            ) : null}
+            {donchian.lower >= min && donchian.lower <= max ? (
+              <>
+                <rect x={PLOT + 3} y={dcLoTagTop} width={GUTTER - 5} height={15} rx={4} fill="#38bdf8" />
+                <text x={PLOT + 3 + (GUTTER - 5) / 2} y={dcLoTagTop + 10.5} textAnchor="middle" fontSize="7.5" fontWeight="700" fill="#032a3f" fontFamily="var(--font-mono)">
+                  DC LO {donchian.lower.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </text>
+              </>
+            ) : null}
+          </g>
+        ) : null}
         {activeCandle ? (
           <g aria-hidden>
             <line x1={activeX} x2={activeX} y1={4} y2={H - 4} stroke="var(--text)" strokeWidth="1" opacity="0.7" />
@@ -9334,7 +12943,7 @@ function MarketChart({
             direction + price tag in the gutter. Only levels inside
             the drawn scale render (the scale already stretched to
             include near ones above). */}
-        {(alerts ?? []).map((a) =>
+        {(alerts ?? []).filter((a) => a.drawing_id == null).map((a) =>
           a.level >= min && a.level <= max ? (
             <g key={a.id} aria-hidden>
               <line x1={0} x2={W - 2} y1={y(a.level)} y2={y(a.level)} stroke="var(--gold)" strokeWidth="1" strokeDasharray="2 3" opacity="0.9" />
@@ -9615,6 +13224,39 @@ function MarketChart({
             </text>
           </g>
         ) : null}
+        {/* My Trade Markers: a dot at each fill's exact time +
+            price, stemmed to its label pill (the tappable HTML
+            button below). Lime for buys, red for sells, violet
+            for a mixed cluster. */}
+        {markerShapes.map((s) => {
+          const color =
+            s.side === "buy"
+              ? "var(--accent)"
+              : s.side === "sell"
+                ? "var(--red)"
+                : "var(--violet)";
+          const pillCx = s.pillX + s.w / 2;
+          const pillEdgeY = s.below ? s.pillY : s.pillY + MARKER_H;
+          return (
+            <g key={`marker-${s.markers.map((m) => m.tradeId).join("-")}`} aria-hidden>
+              {s.dots.map((d, i) => (
+                <g key={i}>
+                  <line x1={d.x} x2={pillCx} y1={d.y} y2={pillEdgeY} stroke={color} strokeWidth="1.2" opacity="0.85" />
+                  <circle cx={d.x} cy={d.y} r="3.2" fill={color} stroke="var(--bg)" strokeWidth="1.4" />
+                </g>
+              ))}
+            </g>
+          );
+        })}
+        {/* Chart note pins: a gold halo + dot at each note's exact
+            anchor (the tappable pin button below centers on the
+            same point). */}
+        {noteShapes.map((sh) => (
+          <g key={`note-dot-${sh.note.id}`} aria-hidden>
+            <circle cx={sh.x} cy={sh.y} r="7.5" fill="rgba(255,201,60,0.28)" />
+            <circle cx={sh.x} cy={sh.y} r="3" fill="var(--gold)" stroke="var(--bg)" strokeWidth="1.2" />
+          </g>
+        ))}
         {/* Dashed last-price level across the plot, tag in the gutter */}
         <line x1={0} x2={W - 2} y1={y(lastClose)} y2={y(lastClose)} stroke="var(--accent)" strokeWidth="1" strokeDasharray="5 4" opacity="0.85" />
         <rect x={PLOT + 3} y={Math.max(0, Math.min(H - 18, y(lastClose) - 9))} width={GUTTER - 5} height={18} rx={5} fill="var(--accent)" />
@@ -9735,7 +13377,7 @@ function MarketChart({
         <button
           key={`drawing-tag-${s.d.id}`}
           type="button"
-          aria-label={`Delete ${s.d.kind === "ray" ? `horizontal ray at $${fmtPrice(s.d.p1)}` : `trendline through $${fmtPrice(s.d.p1)} and $${fmtPrice(s.d.p2 ?? s.d.p1)}`} — tap the tag to delete this drawing`}
+          aria-label={`Delete ${s.d.kind === "ray" ? `horizontal ray at $${fmtPrice(s.d.p1)}` : `trendline through $${fmtPrice(s.d.p1)} and $${fmtPrice(s.d.p2 ?? s.d.p1)}`}${(alerts ?? []).some((a) => a.drawing_id === s.d.id) ? " and its cross alert" : ""} — tap the tag to delete this drawing`}
           onPointerDown={(e) => e.stopPropagation()}
           onPointerUp={(e) => e.stopPropagation()}
           onClick={() => onDeleteDrawing?.(s.d.id)}
@@ -9751,12 +13393,170 @@ function MarketChart({
           {s.d.kind === "ray" ? "RAY" : "TL"} {Math.round(s.tagPrice).toLocaleString("en-US")}
         </button>
       ))}
+      {/* My Trade Marker pills: the tappable label for each fill
+          (or ×N cluster). A tap opens that trade's Coach's Review
+          via the parent; a drag scrubs. While Measure or Draw is
+          armed the pills go inert (pointer-events-none) so the
+          tool keeps every tap — markers only tap when no tool is
+          armed. */}
+      {markerShapes.map((s) => {
+        const toolArmed = measureOn || drawTool != null;
+        const single = s.markers.length === 1 ? s.markers[0]! : null;
+        return (
+          <button
+            key={`marker-pill-${s.markers.map((m) => m.tradeId).join("-")}`}
+            type="button"
+            aria-hidden={toolArmed || undefined}
+            tabIndex={toolArmed ? -1 : undefined}
+            aria-label={
+              single
+                ? `My trade marker: ${tradeMarkerName(single)} — tap to open its Coach's Review`
+                : `My trade markers: ${s.markers.length} trades clustered here — ${s.markers.map(tradeMarkerName).join("; ")} — tap to list them`
+            }
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              markerPressRef.current = { x: e.clientX, y: e.clientY, dragged: false };
+              e.currentTarget.setPointerCapture(e.pointerId);
+            }}
+            onPointerMove={(e) => {
+              const press = markerPressRef.current;
+              if (!press) return;
+              if (!press.dragged && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 12) {
+                // The press became a scrub drag — scrubbing keeps
+                // priority over the marker tap.
+                press.dragged = true;
+                setPinIdx(null);
+                setPinMode("menu");
+                scrubbingRef.current = true;
+              }
+              if (press.dragged) {
+                e.stopPropagation();
+                setScrubIdx(idxFromClientX(e.clientX));
+              }
+            }}
+            onPointerUp={(e) => {
+              e.stopPropagation();
+              const press = markerPressRef.current;
+              markerPressRef.current = null;
+              if (press?.dragged) {
+                scrubbingRef.current = false;
+                setPinIdx(scrubIdx);
+                setScrubIdx(null);
+                suppressMarkerClickRef.current = true;
+              }
+            }}
+            onPointerCancel={() => {
+              markerPressRef.current = null;
+              scrubbingRef.current = false;
+              setScrubIdx(null);
+            }}
+            onClick={() => {
+              if (suppressMarkerClickRef.current) {
+                suppressMarkerClickRef.current = false;
+                return;
+              }
+              onTradeMarkerTap?.(s.markers);
+            }}
+            className={`mono absolute z-10 flex items-center justify-center rounded-full px-1 text-[10px] leading-none font-black whitespace-nowrap ${toolArmed ? "pointer-events-none opacity-60" : ""}`}
+            style={{
+              left: `${(s.pillX / W) * 100}%`,
+              width: `${(s.w / W) * 100}%`,
+              top: `${(s.pillY / H) * 100}%`,
+              height: `${(MARKER_H / H) * 100}%`,
+              minHeight: 20,
+              background:
+                s.side === "buy"
+                  ? "var(--accent)"
+                  : s.side === "sell"
+                    ? "var(--red)"
+                    : "var(--violet)",
+              color: s.side === "buy" ? "var(--accent-ink)" : "#ffffff",
+              boxShadow: s.open
+                ? "inset 0 0 0 2px #ffffff, var(--shadow-pop)"
+                : "var(--shadow-pop)",
+            }}
+          >
+            {s.label}
+          </button>
+        );
+      })}
+      {/* Chart note pins: the tappable gold pin centered on each
+          note's anchor. A tap opens the note sheet via the parent;
+          a drag scrubs (same press grammar as trade markers).
+          While Measure or Draw is armed the pins go inert so the
+          tool keeps every tap. */}
+      {noteShapes.map((sh) => {
+        const toolArmed = measureOn || drawTool != null;
+        return (
+          <button
+            key={`note-pin-${sh.note.id}`}
+            type="button"
+            aria-hidden={toolArmed || undefined}
+            tabIndex={toolArmed ? -1 : undefined}
+            aria-label={`Chart note pin: "${sh.note.text}" pinned at ${fmtDetroitTime(sh.note.anchor_t)} ET, $${fmtPrice(sh.note.anchor_price)} — tap to open this note`}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              markerPressRef.current = { x: e.clientX, y: e.clientY, dragged: false };
+              e.currentTarget.setPointerCapture(e.pointerId);
+            }}
+            onPointerMove={(e) => {
+              const press = markerPressRef.current;
+              if (!press) return;
+              if (!press.dragged && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 12) {
+                press.dragged = true;
+                setPinIdx(null);
+                setPinMode("menu");
+                scrubbingRef.current = true;
+              }
+              if (press.dragged) {
+                e.stopPropagation();
+                setScrubIdx(idxFromClientX(e.clientX));
+              }
+            }}
+            onPointerUp={(e) => {
+              e.stopPropagation();
+              const press = markerPressRef.current;
+              markerPressRef.current = null;
+              if (press?.dragged) {
+                scrubbingRef.current = false;
+                setPinIdx(scrubIdx);
+                setScrubIdx(null);
+                suppressMarkerClickRef.current = true;
+              }
+            }}
+            onPointerCancel={() => {
+              markerPressRef.current = null;
+              scrubbingRef.current = false;
+              setScrubIdx(null);
+            }}
+            onClick={() => {
+              if (suppressMarkerClickRef.current) {
+                suppressMarkerClickRef.current = false;
+                return;
+              }
+              onNoteTap?.(sh.note);
+            }}
+            className={`absolute z-10 grid -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full ${toolArmed ? "pointer-events-none opacity-60" : ""}`}
+            style={{
+              left: `${(sh.x / W) * 100}%`,
+              top: `${(sh.y / H) * 100}%`,
+              width: 24,
+              height: 24,
+              background: "var(--gold)",
+              color: "#1a1200",
+              boxShadow: "inset 0 0 0 2px var(--bg), var(--shadow-pop)",
+            }}
+          >
+            <Icon name="pencil" size={11} strokeWidth={2.4} />
+          </button>
+        );
+      })}
       {/* Action chips pinned at the scrubbed level (TradingView /
           Robinhood pattern): shows once a scrub is released. "Buy at
           $X" / "Sell at $X" set a one-shot limit order — tapping one
           swaps in the whole-coin amount pick; "+ Alert at $X" swaps
           in the crossing-direction pick for a one-shot price alert. */}
-      {!measureOn && !drawTool && pinCandle && pinLevel != null && (onSetAlert || onSetLimitOrder || onSetBracketLeg || onMoveSetupLine) ? (
+      {!measureOn && !drawTool && pinCandle && pinLevel != null && (onSetAlert || onSetLimitOrder || onSetBracketLeg || onMoveSetupLine || onAddNote) ? (
         <div
           className="absolute z-20 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-1.5"
           onPointerDown={(e) => e.stopPropagation()}
@@ -9882,17 +13682,35 @@ function MarketChart({
                   </div>
                 </>
               ) : null}
-              {onSetAlert ? (
-                <button
-                  type="button"
-                  aria-label={`Set a price alert at $${fmtPrice(pinLevel)} — choose crossing up or crossing down`}
-                  onClick={() => setPinMode("alert")}
-                  className="mono flex items-center gap-1 rounded-full bg-[var(--gold)] px-3 py-2 text-[11px] font-bold whitespace-nowrap text-[#1a1200]"
-                  style={{ boxShadow: "var(--shadow-pop)" }}
-                >
-                  <Icon name="bell" size={12} strokeWidth={2.2} />+ Alert at ${fmtPrice(pinLevel)}
-                </button>
-              ) : null}
+              <div className="flex items-center gap-1.5">
+                {onSetAlert ? (
+                  <button
+                    type="button"
+                    aria-label={`Set a price alert at $${fmtPrice(pinLevel)} — choose crossing up or crossing down`}
+                    onClick={() => setPinMode("alert")}
+                    className="mono flex items-center gap-1 rounded-full bg-[var(--gold)] px-3 py-2 text-[11px] font-bold whitespace-nowrap text-[#1a1200]"
+                    style={{ boxShadow: "var(--shadow-pop)" }}
+                  >
+                    <Icon name="bell" size={12} strokeWidth={2.2} />+ Alert at ${fmtPrice(pinLevel)}
+                  </button>
+                ) : null}
+                {onAddNote ? (
+                  <button
+                    type="button"
+                    aria-label={`Note — pin a note at ${fmtDetroitTime(pinCandle.t)} ET, $${fmtPrice(pinLevel)}, up to 80 characters`}
+                    onClick={() => {
+                      onAddNote({ t: pinCandle.t, price: pinLevel });
+                      setPinIdx(null);
+                      setPinMode("menu");
+                    }}
+                    className="mono flex items-center gap-1 rounded-full px-3 py-2 text-[11px] font-bold whitespace-nowrap text-[var(--gold)]"
+                    style={{ background: "var(--surface)", boxShadow: "inset 0 0 0 1.5px var(--gold), var(--shadow-pop)" }}
+                  >
+                    <Icon name="pencil" size={12} strokeWidth={2.2} />
+                    Note
+                  </button>
+                ) : null}
+              </div>
             </>
           ) : pinMode === "alert" && onSetAlert ? (
             <div className="flex items-center gap-1.5">
@@ -9980,7 +13798,7 @@ function MarketChart({
           ? measure
             ? "Tap the chart again to clear · toggle Measure off to scrub again"
             : "Tap two candles (no drag) — the ruler magnets to each candle's close. Measuring only — no order placed."
-          : "Hold & drag the chart to scrub · release pins Buy / Sell / TP / SL / + Alert chips at that level"}
+          : "Hold & drag the chart to scrub · release pins Buy / Sell / TP / SL / + Alert / Note chips at that level"}
       </p>
       <div className="mono mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-[var(--dim)]">
         <span>Last <span className="font-bold text-[var(--text)]">${fmtPrice(lastClose)}</span> · dashed level line, tag in the side gutter</span>
@@ -10014,6 +13832,36 @@ function MarketChart({
               : cloudLoading
                 ? "loading from Coinbase hourly candles…"
                 : "unavailable — not enough closed hourly candles for its Senkou period plus displacement"}
+          </span>
+        ) : null}
+        {settings.pivotOn ? (
+          <span style={{ color: "#7dd3fc" }}>
+            — {pivotLabel(settings)}{" "}
+            {pivotOn && pivots
+              ? `P $${fmtPrice(pivots.levels.find((l) => l.name === "P")!.price)} · ${pivotPlainRead(pivots, lastClose)}`
+              : pivotLoading
+                ? "loading from Coinbase daily candles…"
+                : "unavailable — the prior UTC period's Coinbase daily candles aren't in the fetch right now"}
+          </span>
+        ) : null}
+        {settings.structureOn ? (
+          <span style={{ color: "#7dd3fc" }}>
+            — {structureLabel(settings)}{" "}
+            {structureOn && structure
+              ? structurePlainRead(structure)
+              : structureLoading
+                ? "loading from Coinbase hourly candles…"
+                : "unavailable — not enough closed hourly candles"}
+          </span>
+        ) : null}
+        {settings.dcOn ? (
+          <span style={{ color: "#38bdf8" }}>
+            — {dcLabel(settings)}{" "}
+            {dcOn && donchian
+              ? `upper $${fmtPrice(donchian.upper)} · mid $${fmtPrice(donchian.mid)} · lower $${fmtPrice(donchian.lower)} · price ${donchian.position} the channel · width ${donchian.widthPct.toFixed(2)}%`
+              : donchianLoading
+                ? "loading from Coinbase hourly candles…"
+                : "unavailable — not enough closed hourly candles for its period"}
           </span>
         ) : null}
       </div>
@@ -10096,6 +13944,42 @@ function MarketChart({
               {adxLoading
                 ? "Loading the real Coinbase hourly candles to compute it…"
                 : `Coinbase hourly history doesn't reach ${settings.adxPeriod * 2} closed candles right now, so there's no honest ${adxLabel(settings)} to draw — the pane stays empty until it does.`}
+            </p>
+          )}
+        </div>
+      ) : null}
+      {/* OBV + Volume pane — its own sub-chart under the
+          oscillator/ADX panes, only while the OBV chip is on.
+          Closed hourly candles only: bars and line hold flat
+          through the forming hour and move at the close. */}
+      {settings.obvOn ? (
+        <div className="mt-3 rounded-2xl bg-[var(--surface2)] px-3 py-2">
+          <p className="mono text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--family-pane-text)" }}>{obvLabel(settings)} · volume</p>
+          {obv ? (
+            <>
+              <svg viewBox={`0 0 ${W} ${OH}`} className="mt-1 w-full" role="img" aria-label={`${obvLabel(settings)} sub-panel, OBV line ${fmtObv(obv.current)} BTC, newest closed hour volume ${obv.lastVolume.toFixed(1)} BTC, from closed hourly candles`}>
+                {obvDisplay.map((pt, i) =>
+                  pt == null ? null : (
+                    <rect
+                      key={pt.t}
+                      x={i * step + step / 2 - bw / 2}
+                      y={OH - 4 - (pt.volume / obvVolMax) * (OH - 14)}
+                      width={bw}
+                      height={Math.max((pt.volume / obvVolMax) * (OH - 14), 0.8)}
+                      fill={pt.up ? "var(--accent)" : "var(--red)"}
+                      opacity="0.45"
+                    />
+                  ),
+                )}
+                {obvLinePts ? <polyline points={obvLinePts} fill="none" stroke="#38bdf8" strokeWidth="1.8" strokeLinejoin="round" /> : null}
+              </svg>
+              <p className="mono text-[10px] text-[var(--dim)]"><span style={{ color: "#38bdf8" }}>— OBV {fmtObv(obv.current)} BTC</span> · bars = hourly volume, lime up / red down · last closed hour {obv.lastVolume.toFixed(1)} BTC · closed hours only</p>
+            </>
+          ) : (
+            <p className="mono mt-1 text-[10px] leading-relaxed text-[var(--dim)]">
+              {obvLoading
+                ? "Loading the real Coinbase hourly candles to compute it…"
+                : `Coinbase hourly history doesn't reach 2 closed candles right now, so there's no honest ${obvLabel(settings)} to draw — the pane stays empty until it does.`}
             </p>
           )}
         </div>
@@ -11564,6 +15448,16 @@ export function App() {
   // for all of them, so a rapid double-tap can only ever show one
   // sheet — opening a second target replaces the first.
   const [detailSheet, setDetailSheet] = useState<DetailSheet | null>(null);
+  // Season-end ceremony: local copy of the server's pending ceremony
+  // so it stays on screen after the exactly-once mark lands and the
+  // season query refreshes. Dismissed seasons never re-show locally;
+  // the server mark stops any re-fire on reopen/reload.
+  const [ceremonyShown, setCeremonyShown] = useState<SeasonCeremony | null>(
+    null,
+  );
+  const [ceremonyDismissed, setCeremonyDismissed] = useState<number | null>(
+    null,
+  );
   // Whether the stored profile was already onboarded when this
   // session first loaded — snapshotted once, so finishing setup
   // mid-flow doesn't yank the player out before the tour step.
@@ -11665,6 +15559,10 @@ export function App() {
     // re-read it with every refresh so a settled duel/ledger row
     // is in the recap the moment the sheet opens.
     queryClient.invalidateQueries({ queryKey: ["weekRecap"] });
+    // Personal Records derive from the same record — re-read them
+    // so the Home Next Up medal gap and the Profile row never lag
+    // a finished duel, sale, pick, or quiz day.
+    queryClient.invalidateQueries({ queryKey: ["personalRecords"] });
   };
 
   // Refresh restore: once the game screen is actually up (state
@@ -11840,6 +15738,34 @@ export function App() {
   const refreshSeason = () =>
     queryClient.invalidateQueries({ queryKey: ["seasonState"] });
 
+  // Beat Buy-and-Hold (Home row + sheet): the server derives the
+  // starting total from the real ledger at the season's opening
+  // midnight and marks both lines with real Coinbase prices.
+  // Read-only end to end — opening it stores nothing, moves nothing.
+  const buyHoldQ = useQuery({
+    queryKey: ["buyHold"],
+    queryFn: () => api.getBuyHoldComparison({}),
+    enabled: state.isSuccess,
+    refetchInterval: 60000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const buyHold: BuyHoldState | null = buyHoldQ.data ?? null;
+  const refreshBuyHold = () =>
+    queryClient.invalidateQueries({ queryKey: ["buyHold"] });
+
+  // Adopt a pending season-end ceremony exactly once per season.
+  useEffect(() => {
+    const c = seasonState?.ceremony;
+    if (
+      c &&
+      ceremonyShown?.season !== c.season &&
+      ceremonyDismissed !== c.season
+    ) {
+      setCeremonyShown(c);
+    }
+  }, [seasonState?.ceremony, ceremonyShown?.season, ceremonyDismissed]);
+
   // Bar Replay Trainer (Trade tab): the server owns the hidden-date
   // window, the practice stack, and the once-a-day XP credit — this
   // query is only the entry row's scored/practice-only label and the
@@ -11857,6 +15783,24 @@ export function App() {
     : null;
   const refreshReplay = () => {
     queryClient.invalidateQueries({ queryKey: ["replayStatus"] });
+    queryClient.invalidateQueries({ queryKey: ["traderLevel"] });
+  };
+
+  // Pattern Rush 60s (Home): the server owns the dealt windows, the
+  // 60-second clock, bests, and the once-a-day XP credit — this
+  // query is only the Home row's label and the rush sheet's intro
+  // state (today's best, scored vs practice-only).
+  const rushQ = useQuery({
+    queryKey: ["rushStatus"],
+    queryFn: () => api.getRushStatus({}),
+    enabled: state.isSuccess,
+    refetchInterval: 60000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const rushStatus: RushStatus | null = rushQ.data?.ok ? rushQ.data : null;
+  const refreshRush = () => {
+    queryClient.invalidateQueries({ queryKey: ["rushStatus"] });
     queryClient.invalidateQueries({ queryKey: ["traderLevel"] });
   };
 
@@ -12052,6 +15996,20 @@ export function App() {
     ? traderLevelQ.data
     : null;
 
+  // Personal Records (Profile row + Home Next Up medal gap): the
+  // server derives every record and tier gap read-only — this
+  // query is the Home row's medal source, sharing its cache key
+  // with the Profile row and the records sheet.
+  const personalRecordsQ = useQuery({
+    queryKey: ["personalRecords"],
+    queryFn: () => api.getPersonalRecords({}),
+    enabled: state.isSuccess,
+    refetchInterval: 60000,
+    retry: 2,
+  });
+  const personalRecords: PersonalRecordsState | null =
+    personalRecordsQ.data?.ok ? personalRecordsQ.data : null;
+
   // ---------- price alert watcher ----------
   // Alerts live server-side (they survive reload); this watcher is
   // the only thing that evaluates them, and it evaluates them ONLY
@@ -12105,14 +16063,27 @@ export function App() {
     retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
   });
   const activeTrailing = trailingQ.data?.trailing_stop ?? null;
+  // Combo alerts (price AND RSI) share the spot + candle rails.
+  const comboAlertsQ = useQuery({
+    queryKey: ["comboAlerts"],
+    queryFn: () => api.getComboAlerts({}),
+    enabled: state.isSuccess,
+    refetchInterval: 15000,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+  });
+  const activeComboAlerts = comboAlertsQ.data?.alerts ?? [];
   const spotQ = useQuery({
     queryKey: ["btcSpot"],
     queryFn: () => api.getBtcSpot({}),
-    enabled: state.isSuccess && (activeAlerts.length > 0 || activeOrders.length > 0 || activeBracket != null || activeTrailing != null),
+    // Always on: the Home hero marks the BTC position at this live
+    // spot (allocation sheet reconciles to it), and the alert /
+    // order / bracket / trailing / combo watchers evaluate on it.
+    enabled: state.isSuccess,
     refetchInterval: 10000,
     retry: 2,
   });
-  const alertBaselineRef = useRef<Map<number, number>>(new Map());
+  const alertBaselineRef = useRef<Map<number, { spot: number; atMs: number }>>(new Map());
   const alertFiringRef = useRef<Set<number>>(new Set());
   const liveSpot = spotQ.data?.ok ? spotQ.data.price : null;
   useEffect(() => {
@@ -12122,18 +16093,34 @@ export function App() {
     for (const id of [...baselines.keys()]) {
       if (!liveIds.has(id)) baselines.delete(id);
     }
+    const nowMs = Date.now();
     for (const a of activeAlerts) {
       const prev = baselines.get(a.id);
-      baselines.set(a.id, liveSpot);
-      if (prev == null || prev === liveSpot) continue;
-      if (!crossedLevel(prev, liveSpot, a)) continue;
+      baselines.set(a.id, { spot: liveSpot, atMs: nowMs });
+      if (prev == null) continue;
+      // Cross = spot passes the alert's line moving away from the
+      // starting side. For a plain alert the line is its level; for
+      // a drawing alert it is the drawing's line price at each
+      // read (a trendline's line moves with time), so the signed
+      // gap spot-minus-line flipping sign IS the cross.
+      const prevGap = prev.spot - alertLineAt(a, prev.atMs / 1000);
+      const nowGap = liveSpot - alertLineAt(a, nowMs / 1000);
+      const crossed =
+        a.direction === "up"
+          ? prevGap < 0 && nowGap >= 0
+          : prevGap > 0 && nowGap <= 0;
+      if (!crossed) continue;
       if (alertFiringRef.current.has(a.id)) continue;
       alertFiringRef.current.add(a.id);
       baselines.delete(a.id);
       void api
         .firePriceAlert({ id: a.id })
         .then((r) => {
-          if (r.fired && r.level != null && r.direction != null) {
+          if (r.fired && r.drawing_kind != null) {
+            showToast(
+              `Crossed your ${drawingName(r.drawing_kind)} at $${fmtPrice(r.line_price ?? r.level ?? liveSpot)} (live $${fmtPrice(liveSpot)}). Alert cleared — no order placed, no coins moved.`,
+            );
+          } else if (r.fired && r.level != null && r.direction != null) {
             showToast(
               `Price alert — BTC crossed ${r.direction} through $${fmtPrice(r.level)} (live $${fmtPrice(liveSpot)}). Alert cleared.`,
             );
@@ -12345,7 +16332,7 @@ export function App() {
   const indAlertCandlesQ = useQuery({
     queryKey: ["candles", "24H", 300],
     queryFn: () => api.getBtcCandles({ range: "24H", limit: 300 }),
-    enabled: state.isSuccess && activeIndAlerts.length > 0,
+    enabled: state.isSuccess && (activeIndAlerts.length > 0 || activeComboAlerts.length > 0),
     refetchInterval: 30_000,
     retry: 2,
   });
@@ -12392,6 +16379,50 @@ export function App() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [indAlertCandles, activeIndAlerts]);
+
+  // ---------- combo alert watcher (price AND RSI) ----------
+  // Both conditions must be true at the same evaluation: live
+  // Coinbase spot at-or-past the level AND RSI from closed hourly
+  // candles at the BOUND period at-or-past its threshold. One
+  // condition alone never claims. The claim (fireComboAlert)
+  // re-verifies both server-side from fresh reads and deletes the
+  // row only when both hold — exactly once, toast only on the
+  // server's fired=true. Claims are throttled per alert so a
+  // server read that disagrees (or a Coinbase hiccup) retries on a
+  // later evaluation instead of hammering.
+  const comboFiringRef = useRef<Set<number>>(new Set());
+  const comboLastClaimRef = useRef<Map<number, number>>(new Map());
+  useEffect(() => {
+    if (liveSpot == null || indAlertCandles.length === 0) return;
+    const liveIds = new Set(activeComboAlerts.map((a) => a.id));
+    for (const id of [...comboLastClaimRef.current.keys()]) {
+      if (!liveIds.has(id)) comboLastClaimRef.current.delete(id);
+    }
+    for (const a of activeComboAlerts) {
+      const rsi = closedHourlyRsi(indAlertCandles, a.rsi_period);
+      const { priceMet, rsiMet } = comboConditions(a, liveSpot, rsi);
+      if (priceMet !== true || rsiMet !== true) continue;
+      if (comboFiringRef.current.has(a.id)) continue;
+      const last = comboLastClaimRef.current.get(a.id) ?? 0;
+      if (Date.now() - last < 20000) continue;
+      comboLastClaimRef.current.set(a.id, Date.now());
+      comboFiringRef.current.add(a.id);
+      void api
+        .fireComboAlert({ id: a.id })
+        .then((r) => {
+          if (r.fired && r.message) showToast(r.message);
+          queryClient.invalidateQueries({ queryKey: ["comboAlerts"] });
+        })
+        .catch(() => {
+          // Claim didn't land — the throttle lets a later
+          // evaluation retry; never toast an unconfirmed fire.
+        })
+        .finally(() => {
+          comboFiringRef.current.delete(a.id);
+        });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveSpot, indAlertCandles, activeComboAlerts]);
 
   // ---------- duel moments watcher ----------
   // The VS intro and the victory burst fire off REAL duel-record
@@ -12912,21 +16943,37 @@ export function App() {
     );
   }
 
-  // One-money bankroll (coins only): free coins in the wallet plus the
-  // current coin value of the open BTC position. 1 coin of position
-  // value = qty x BTC price in dollars, numerically — the BTC market
-  // price itself stays in dollars (market data), everything the
-  // player OWNS is counted in coins.
+  // One-money bankroll (coins only): free coins in the wallet, the
+  // live coin value of the open BTC position, and the player's own
+  // coins escrowed in live duels (still theirs until settlement) —
+  // the three slices the allocation sheet reconciles to this total.
+  // 1 coin of position value = qty x BTC price in dollars,
+  // numerically — the BTC market price itself stays in dollars
+  // (market data), everything the player OWNS is counted in coins.
+  // The position marks at the live Coinbase spot (the same read
+  // the alert watchers use); until it lands, the stored price
+  // stands and the sheet says so.
   const btcPosition = data.positions.find(
     (p) => p.symbol.toUpperCase() === "BTC",
   );
-  const inBtcCoins = btcPosition
-    ? btcPosition.qty * btcPosition.current_price
-    : 0;
+  const markPrice = liveSpot ?? btcPosition?.current_price ?? null;
+  const markIsLive = liveSpot != null;
+  const round1 = (n: number) => Math.round(n * 10) / 10;
+  const inBtcCoins =
+    btcPosition && markPrice != null
+      ? round1(btcPosition.qty * markPrice)
+      : 0;
   const coinsIn = btcPosition ? btcPosition.qty * btcPosition.avg_cost : 0;
   const posPlCoins = inBtcCoins - coinsIn;
   const posPlPct = coinsIn > 0 ? (posPlCoins / coinsIn) * 100 : 0;
-  const bankrollCoins = data.wallet.balance + inBtcCoins;
+  const escrowDuels = data.duels.filter(
+    (d) => d.status === "open" || d.status === "active",
+  );
+  const escrowCoins = escrowDuels.reduce(
+    (sum, d) => sum + d.wager + (d.bounty_holder === "you" ? d.bounty_coins : 0),
+    0,
+  );
+  const bankrollCoins = data.wallet.balance + inBtcCoins + escrowCoins;
   const duelWins = data.duels.filter(
     (d) => d.status === "completed" && d.winner === "you",
   ).length;
@@ -12935,6 +16982,15 @@ export function App() {
   ).length;
   const completedDuels = duelWins + duelLosses;
   const winRate = completedDuels > 0 ? (duelWins / completedDuels) * 100 : 0;
+  // Head-to-Head Matrix headline (League row): rivalries you lead,
+  // from the shared headToHead derivation — finished duels only.
+  const rivalriesLed = RIVALS.filter((r) => {
+    const h = headToHead(data.duels, r.name);
+    return h.wins > h.losses;
+  }).length;
+  const rivalriesMet = RIVALS.filter(
+    (r) => headToHead(data.duels, r.name).meetings.length > 0,
+  ).length;
   const btcTrades = data.trades.filter(
     (t) => t.symbol.toUpperCase() === "BTC",
   ).length;
@@ -12991,6 +17047,35 @@ export function App() {
     balance: data.wallet.balance,
     mmr: data.wallet.mmr,
     bankBroken: data.duel_meta.titles.includes("bank_breaker"),
+  });
+
+  // Next Up — Closest Wins (Home row + sheet): ranked from the
+  // same responses the source sheets render. The headline waits
+  // until every source has settled, so "nearest" is never claimed
+  // from a partial record; a failed source is named in the sheet
+  // instead of guessed.
+  const nextUpLevelSettled = traderLevelQ.isSuccess || traderLevelQ.isError;
+  const nextUpSeasonSettled = seasonQ.isSuccess || seasonQ.isError;
+  const nextUpMedalSettled =
+    personalRecordsQ.isSuccess || personalRecordsQ.isError;
+  const nextUpDivisionSettled = divisionQ.isSuccess || divisionQ.isError;
+  const nextUpSettled =
+    nextUpLevelSettled &&
+    nextUpSeasonSettled &&
+    nextUpMedalSettled &&
+    nextUpDivisionSettled;
+  const nextUp = buildNextUpGoals({
+    titles: data.titles,
+    traderLevel,
+    seasonState,
+    records: personalRecords,
+    division: divisionData,
+    failed: {
+      level: nextUpLevelSettled && !traderLevel,
+      season: nextUpSeasonSettled && !seasonState,
+      medal: nextUpMedalSettled && !personalRecords,
+      division: nextUpDivisionSettled && !divisionData,
+    },
   });
 
   return (
@@ -13162,7 +17247,13 @@ export function App() {
                 <p className="mono mt-4 text-[11px] font-bold tracking-[0.18em] text-[var(--dim)] uppercase">
                   Your bankroll
                 </p>
-                <h1 className="hero-number font-display mt-1 flex items-baseline gap-2.5 text-[56px] leading-none" aria-label={`${Math.round(bankrollCoins).toLocaleString()} coins`}>
+                <h1 className="hero-number font-display mt-1 leading-none">
+                  <button
+                    type="button"
+                    onClick={() => setDetailSheet({ kind: "allocation" })}
+                    aria-label={`Where your coins are — ${Math.round(bankrollCoins).toLocaleString()} coins total: ${data.wallet.balance.toLocaleString()} free, ${inBtcCoins.toLocaleString()} in BTC, ${escrowCoins.toLocaleString()} in live duels. Tap for the full breakdown.`}
+                    className="flex items-baseline gap-2.5 text-left text-[56px] leading-none"
+                  >
                   <AnimatedNumber value={Math.round(bankrollCoins)} format={(n) => Math.round(n).toLocaleString()} />
                   <span className="relative flex self-center" aria-hidden>
                     <span className="object-alive"><CoinStack wager={250} size={42} /></span>
@@ -13187,6 +17278,8 @@ export function App() {
                       : null}
                   </span>
                   <Unit>coins</Unit>
+                  <Icon name="chevron" size={22} className="self-center text-[var(--faint)]" />
+                  </button>
                 </h1>
                 {homeDelta != null && homeDelta !== 0 ? (
                   <p
@@ -13204,7 +17297,7 @@ export function App() {
                   </p>
                 ) : null}
                 <p className="mono mt-2 text-[13px] font-semibold text-[var(--dim)]">
-                  {data.wallet.balance.toLocaleString()} free · {Math.round(inBtcCoins).toLocaleString()} in BTC · started at 500
+                  {data.wallet.balance.toLocaleString()} free · {Math.round(inBtcCoins).toLocaleString()} in BTC{escrowCoins > 0 ? ` · ${escrowCoins.toLocaleString()} in duels` : ""} · started at 500
                 </p>
                 {btcPosition ? (
                   <p
@@ -13298,6 +17391,50 @@ export function App() {
                 <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
               </button>
 
+              {/* Next Up — Closest Wins: ONE row carrying only the
+                  nearest goal's headline; the ranked gaps (title
+                  shot, level, season, medal, division) live in the
+                  sheet, each from its own sheet's numbers. */}
+              <NextUpRow
+                goals={nextUp.goals}
+                settled={nextUpSettled}
+                onOpen={() => setDetailSheet({ kind: "nextup" })}
+              />
+
+              {/* Your 2026 in the League — one Home row through
+                  January 2027 into the story-card sheet; after
+                  January it archives with Season 1 (the button
+                  lives on the season archive card). Read-only. */}
+              {(seasonState?.today_key ?? detroitDayKeyClient(new Date())) <=
+              "2027-01-31" ? (
+                <button
+                  type="button"
+                  onClick={() => setDetailSheet({ kind: "year" })}
+                  aria-label="Open Your 2026 in the League — swipeable story cards from your real record since you joined: duels, streak, Daily Pick, patterns, trades, and your Season 1 finish"
+                  className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+                >
+                  <span
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                    style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                    aria-hidden
+                  >
+                    <Icon name="trophy" size={22} className="text-[var(--gold)]" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-display block text-[15px] leading-tight font-extrabold">
+                      Your 2026 in the League
+                    </span>
+                    <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                      Swipe your year in story cards — duels, streaks, Season 1
+                    </span>
+                  </span>
+                  <span className="mono shrink-0 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-black text-[var(--accent-ink)]">
+                    2026
+                  </span>
+                  <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+                </button>
+              ) : null}
+
               {/* Title strips (Board 2): belt + crown chase under
                   the stack hero — belt taps to Battle, crown to
                   League. Real holders/stacks from the server. */}
@@ -13328,6 +17465,9 @@ export function App() {
                     <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
                       {seasonState.current.points} pts · Day {seasonState.current.day_number}/14 ·{" "}
                       {seasonState.current.days_left} day{seasonState.current.days_left === 1 ? "" : "s"} left
+                      {seasonState.current.days_left <= 2
+                        ? " · Final 48 hours"
+                        : ""}
                     </span>
                     <span className="mt-2 block h-1.5 overflow-hidden rounded-full bg-[var(--surface3)]" aria-hidden>
                       <span
@@ -13355,6 +17495,62 @@ export function App() {
               ) : null}
 
 
+
+              {/* Vs holding BTC — the ONE doorway row into Beat
+                  Buy-and-Hold: your real total coins vs converting
+                  your Season-start total to BTC and simply holding.
+                  The chart and derivation live in the sheet; this
+                  row carries only the verdict headline. */}
+              {buyHold ? (
+                <button
+                  type="button"
+                  onClick={() => setDetailSheet({ kind: "buyHold" })}
+                  aria-label={
+                    buyHold.ok
+                      ? `Open Vs holding BTC — ${buyHold.diff_coins > 0 ? `ahead by ${buyHold.diff_coins} coins` : buyHold.diff_coins < 0 ? `behind by ${Math.abs(buyHold.diff_coins)} coins, holding would have paid more` : "dead even with holding"} since Season ${buyHold.season} started ${fmtDate(`${buyHold.season_start_day}T12:00:00`)}`
+                      : "Open Vs holding BTC — the comparison couldn't load from Coinbase"
+                  }
+                  className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+                >
+                  <span
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                    style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                    aria-hidden
+                  >
+                    <Icon name="chart" size={22} className="text-[var(--teal)]" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-display block text-[15px] leading-tight font-extrabold">
+                      Vs holding BTC
+                    </span>
+                    <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                      {buyHold.ok
+                        ? buyHold.diff_coins > 0
+                          ? `Ahead by ${buyHold.diff_coins.toLocaleString()} coins — beating buy-and-hold`
+                          : buyHold.diff_coins < 0
+                            ? `Behind by ${Math.abs(buyHold.diff_coins).toLocaleString()} coins — holding would have paid more`
+                            : "Dead even with just holding BTC"
+                        : "Couldn't reach Coinbase — tap to retry"}
+                    </span>
+                  </span>
+                  {buyHold.ok ? (
+                    <span
+                      className="mono shrink-0 rounded-full px-2.5 py-1 text-[11px] font-bold"
+                      style={
+                        buyHold.diff_coins > 0
+                          ? { background: "rgba(198,241,53,0.16)", color: "var(--accent)" }
+                          : buyHold.diff_coins < 0
+                            ? { background: "rgba(255,82,82,0.16)", color: "var(--red)" }
+                            : { background: "var(--surface3)", color: "var(--dim)" }
+                      }
+                    >
+                      {buyHold.diff_coins > 0 ? "+" : ""}
+                      {buyHold.diff_coins.toLocaleString()}
+                    </span>
+                  ) : null}
+                  <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+                </button>
+              ) : null}
 
               {/* Daily Direction Pick — the third doorway row on
                   Home: one free daily call, UP or DOWN on BTC's
@@ -13528,6 +17724,52 @@ export function App() {
                 </button>
               ) : null}
 
+              {/* Pattern Rush — one doorway row on Home into the
+                  60-second speed-read sheet. The row carries only
+                  today's best (or the standing challenge line) and
+                  whether today's scored XP is still live; the run
+                  itself lives entirely in the sheet. */}
+              {rushStatus ? (
+                <button
+                  type="button"
+                  onClick={() => setDetailSheet({ kind: "rush" })}
+                  aria-label={
+                    rushStatus.today_best != null
+                      ? `Open Pattern Rush — 60-second chart speed-read, today's best ${rushStatus.today_best} correct`
+                      : "Open Pattern Rush — 60-second chart speed-read, beat your best"
+                  }
+                  className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+                >
+                  <span
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                    style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                    aria-hidden
+                  >
+                    <Icon name="bolt" size={22} className="text-[var(--accent)]" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-display block text-[15px] leading-tight font-extrabold">
+                      Pattern Rush
+                    </span>
+                    <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                      {rushStatus.today_best != null
+                        ? `Today's best ${rushStatus.today_best} correct · beat it in 60 seconds`
+                        : "60 seconds · beat your best"}
+                    </span>
+                  </span>
+                  {rushStatus.xp_earned_today ? (
+                    <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--dim)]">
+                      Practice
+                    </span>
+                  ) : (
+                    <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--accent)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
+                      +{rushStatus.xp_per_day} XP
+                    </span>
+                  )}
+                  <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+                </button>
+              ) : null}
+
               {/* Setup of the Day — the fourth doorway row on Home:
                   one computed BTC idea for today (entry zone, stop,
                   target) derived server-side from real Coinbase
@@ -13670,6 +17912,11 @@ export function App() {
                   setTab("battle");
                   setFocusDuelId(duelId);
                 }}
+              />
+              <GhostRaceRow
+                youAvatarId={myAvatarId}
+                youRing={myRingHex}
+                youLevel={traderLevel?.level ?? null}
               />
               <BattleScreen
                 duels={data.duels}
@@ -13964,6 +18211,39 @@ export function App() {
                 ) : null}
                 <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
               </button>
+              {/* Head-to-head — the ONE doorway row into the rivalry
+                  matrix: you vs each bot rival (W–L, net coins,
+                  streak, last meeting) from finished duels only,
+                  through the Tale of the Tape's own derivation. The
+                  grid lives in the sheet; this row carries only the
+                  headline. */}
+              <button
+                type="button"
+                onClick={() => setDetailSheet({ kind: "headToHead" })}
+                aria-label={`Open the head-to-head matrix — you lead ${rivalriesLed} of ${RIVALS.length} rivalries, ${rivalriesMet} rivals met, finished duels only`}
+                className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+              >
+                <span
+                  className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                  style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                  aria-hidden
+                >
+                  <Icon name="swords" size={22} className="text-[var(--accent)]" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="font-display block text-[15px] leading-tight font-extrabold">
+                    Head-to-head
+                  </span>
+                  <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                    You lead {rivalriesLed} of {RIVALS.length} rivalries ·{" "}
+                    {rivalriesMet} of {RIVALS.length} rivals met
+                  </span>
+                </span>
+                <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--gold)]">
+                  {rivalriesLed}/{RIVALS.length} led
+                </span>
+                <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+              </button>
               {/* Record Book — the ONE doorway row into the all-time
                   leaders sheet: category records from finished duels
                   against you only (server-derived). The records live
@@ -14083,6 +18363,14 @@ export function App() {
                   if (row) setDetailSheet({ kind: "player", row });
                 }}
                 onBadgeTap={(badge) => setDetailSheet({ kind: "badge", badge })}
+                showcase={
+                  <ShowcaseStrip
+                    data={data}
+                    identity={shareIdentity}
+                    onOpenRecords={() => setDetailSheet({ kind: "records" })}
+                    onOpenSeason={() => setDetailSheet({ kind: "season" })}
+                  />
+                }
               />
                             {/* Season flair — the Free Season Track's Profile
                   presence: earned flair shows gold; until then the
@@ -14131,6 +18419,38 @@ export function App() {
                   <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
                 </button>
               ) : null}
+              {/* Contract Kept flair — earned only, dated, cosmetic.
+                  Absent until all 3 Season 2 contract goals are
+                  complete; taps open the season sheet. */}
+              {seasonState?.contract.flair ? (
+                <button
+                  type="button"
+                  onClick={() => setDetailSheet({ kind: "season" })}
+                  aria-label={`${seasonState.contract.flair.label} flair earned ${fmtDate(seasonState.contract.flair.granted_at)} — all 3 Season ${seasonState.contract.season} contract goals complete. Opens the season sheet.`}
+                  className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+                >
+                  <span
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                    style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                    aria-hidden
+                  >
+                    <Icon name="medal" size={22} className="text-[var(--gold)]" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-display block text-[15px] leading-tight font-extrabold">
+                      {seasonState.contract.flair.label}
+                    </span>
+                    <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                      Earned {fmtDate(seasonState.contract.flair.granted_at)} · all 3 contract goals kept · also in title history
+                    </span>
+                  </span>
+                  <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
+                    <Icon name="check" size={12} strokeWidth={2.6} />
+                    Earned
+                  </span>
+                  <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+                </button>
+              ) : null}
               <ProfileTitles titles={data.titles} onBelt={() => go("battle")} onCrown={() => go("league")} onHistory={() => setDetailSheet({ kind: "titleHistory" })} />
               {/* Receipts — the ONE Profile row into the trophy
                   case sheet: curated cards derived from the real
@@ -14167,6 +18487,33 @@ export function App() {
                   Profile open a pending new-PR / tier-up moment
                   waits for (claimed exactly once server-side). */}
               <PersonalRecordsRow onOpen={() => setDetailSheet({ kind: "records" })} />
+              {/* Trader Skills — the ONE Profile row into the five
+                  honest bars: dueling, chart reading, discipline,
+                  timing, consistency, each from printed counts
+                  with its ladder shown. No composite rating. */}
+              <button
+                type="button"
+                onClick={() => setDetailSheet({ kind: "skills" })}
+                aria-label="Open Trader Skills — five honest bars from your real record: Dueling, Chart Reading, Discipline, Timing, and Consistency, each with its counts and threshold ladder shown"
+                className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left`}
+              >
+                <span
+                  className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+                  style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+                  aria-hidden
+                >
+                  <Icon name="signal" size={22} className="text-[var(--accent)]" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="font-display block text-[15px] leading-tight font-extrabold">
+                    Trader Skills
+                  </span>
+                  <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+                    Five honest bars — counts and ladders printed, no composite
+                  </span>
+                </span>
+                <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+              </button>
               {/* Locker & frames — the ONE Profile row into the
                   cosmetics shop sheet (Board 8): rings, frames,
                   nameplates. Cosmetics only, never stats. */}
@@ -14264,6 +18611,19 @@ export function App() {
             onScout={(name) => setDetailSheet({ kind: "scout", rivalName: name })}
           />
         ) : null}
+        {detailSheet?.kind === "headToHead" ? (
+          <HeadToHeadSheet
+            duels={data.duels}
+            onClose={() => setDetailSheet(null)}
+            onOpenScout={(name) =>
+              setDetailSheet({
+                kind: "scout",
+                rivalName: name,
+                returnTo: "headToHead",
+              })
+            }
+          />
+        ) : null}
         {detailSheet?.kind === "scout" ? (
           <ScoutSheet
             rivalName={detailSheet.rivalName}
@@ -14274,7 +18634,13 @@ export function App() {
             balance={data.wallet.balance}
             meta={data.duel_meta}
             duels={data.duels}
-            onClose={() => setDetailSheet(null)}
+            onClose={() =>
+              setDetailSheet(
+                detailSheet.returnTo === "headToHead"
+                  ? { kind: "headToHead" }
+                  : null,
+              )
+            }
             onStarted={(msg) => {
               setDetailSheet(null);
               showToast(msg);
@@ -14340,6 +18706,7 @@ export function App() {
         {detailSheet?.kind === "season" && seasonState ? (
           <SeasonSheet
             seasonState={seasonState}
+            onOpenYear={() => setDetailSheet({ kind: "year" })}
             onClose={() => setDetailSheet(null)}
             onPaid={(msg, gainOrigin) => {
               showToast(msg);
@@ -14349,11 +18716,25 @@ export function App() {
             }}
           />
         ) : null}
+        {detailSheet?.kind === "buyHold" && buyHold ? (
+          <BuyHoldSheet
+            state={buyHold}
+            onClose={() => setDetailSheet(null)}
+            onRetry={refreshBuyHold}
+          />
+        ) : null}
         {detailSheet?.kind === "replay" ? (
           <ReplaySheet
             status={replayStatus}
             onClose={() => setDetailSheet(null)}
             onChanged={refreshReplay}
+          />
+        ) : null}
+        {detailSheet?.kind === "rush" ? (
+          <RushSheet
+            status={rushStatus}
+            onClose={() => setDetailSheet(null)}
+            onChanged={refreshRush}
           />
         ) : null}
         {detailSheet?.kind === "gauntlet" && gauntletState ? (
@@ -14399,6 +18780,44 @@ export function App() {
             onOpenHunter={() => setDetailSheet({ kind: "pattern" })}
           />
         ) : null}
+        {detailSheet?.kind === "allocation" ? (
+          <AllocationSheet
+            freeCoins={data.wallet.balance}
+            qty={btcPosition?.qty ?? 0}
+            avgCost={btcPosition?.avg_cost ?? 0}
+            markPrice={markPrice}
+            markIsLive={markIsLive}
+            markAsOf={
+              markIsLive
+                ? `${fmtDetroitTime(Math.floor(spotQ.dataUpdatedAt / 1000))} ET`
+                : btcPosition
+                  ? `${fmtDetroitTime(Math.floor(new Date(btcPosition.updated_at).getTime() / 1000))} ET (position's last stored price)`
+                  : "—"
+            }
+            escrowCoins={escrowCoins}
+            escrowDuels={escrowDuels.map((d) => ({
+              id: d.id,
+              opponent: d.opponent,
+              wager: d.wager,
+              bounty: d.bounty_holder === "you" ? d.bounty_coins : 0,
+              status: d.status,
+            }))}
+            onClose={() => setDetailSheet(null)}
+            onGoTrade={() => {
+              setDetailSheet(null);
+              go("trade");
+            }}
+            onGoBattle={() => {
+              setDetailSheet(null);
+              go("battle");
+            }}
+            onFreeTap={() =>
+              setDetailSheet(
+                data.wallet.balance < 100 ? { kind: "roadback" } : { kind: "quests" },
+              )
+            }
+          />
+        ) : null}
         {detailSheet?.kind === "pattern" && patternState.data?.ok ? (
           <PatternHunterSheet
             patternState={patternState.data}
@@ -14438,6 +18857,7 @@ export function App() {
             frame={data.profile?.card_frame ?? "default"}
             nameplate={data.profile?.nameplate_style ?? "default"}
             owned={data.profile?.owned_cosmetics ?? []}
+            savedLooks={data.profile?.saved_looks ?? []}
             claimedSets={data.profile?.claimed_cosmetic_sets ?? []}
             levelGranted={data.profile?.level_cosmetics ?? []}
             levelUnlocks={Object.fromEntries(
@@ -14607,6 +19027,87 @@ export function App() {
             }}
           />
         ) : null}
+        {detailSheet?.kind === "year" ? (
+          <YearSheet data={data} identity={shareIdentity} onClose={() => setDetailSheet(null)} />
+        ) : null}
+        {detailSheet?.kind === "skills" ? (
+          <TraderSkillsSheet
+            data={data}
+            onClose={() => setDetailSheet(null)}
+            onOpenSource={(source) => {
+              if (source === "dueling") {
+                setDetailSheet(null);
+                go("battle");
+              } else if (source === "chart") {
+                setDetailSheet(
+                  patternState.data?.ok ? { kind: "pattern" } : { kind: "rush" },
+                );
+              } else if (source === "discipline") {
+                setDetailSheet({ kind: "journal" });
+              } else if (source === "timing") {
+                setDetailSheet({ kind: "dailypick" });
+              } else {
+                setDetailSheet({ kind: "streak" });
+              }
+            }}
+          />
+        ) : null}
+        {detailSheet?.kind === "journal" ? (
+          <JournalDetailSheet data={data} onClose={() => setDetailSheet(null)} />
+        ) : null}
+        {detailSheet?.kind === "nextup" ? (
+          <NextUpSheet
+            goals={nextUp.goals}
+            absent={nextUp.absent}
+            settled={nextUpSettled}
+            traderLevel={traderLevel}
+            seasonState={seasonState}
+            divisionData={divisionData}
+            divisionLoadError={divisionQ.isError}
+            onRetryDivision={() => divisionQ.refetch()}
+            data={data}
+            identity={shareIdentity}
+            displayName={displayName}
+            avatarId={myAvatarId}
+            ring={myRingHex}
+            owned={data.profile?.owned_cosmetics ?? []}
+            onClose={() => setDetailSheet(null)}
+            onOpenTitle={() => {
+              setDetailSheet(null);
+              go("battle");
+            }}
+            onOpenShop={() => setDetailSheet({ kind: "shop" })}
+            onOpenScout={(name) =>
+              setDetailSheet({ kind: "scout", rivalName: name })
+            }
+            onOpenPlayer={() => {
+              const row = standingsRows({
+                wins: duelWins,
+                losses: duelLosses,
+                mmr: data.wallet.mmr,
+                winRate,
+                youAvatarId: myAvatarId,
+                youRing: myRingHex,
+                youPlate: data.profile?.nameplate_style ?? "default",
+              }).find((r) => r.you);
+              if (row) setDetailSheet({ kind: "player", row });
+            }}
+            setFeedback={setFeedback}
+            showToast={showToast}
+            refresh={refresh}
+            onEnterDuel={(duelId) => {
+              setDetailSheet(null);
+              setTab("battle");
+              setFocusDuelId(duelId);
+            }}
+            onSeasonPaid={(msg, gainOrigin) => {
+              showToast(msg);
+              if (gainOrigin) flyCoins(gainOrigin);
+              refresh();
+              refreshSeason();
+            }}
+          />
+        ) : null}
         {detailSheet?.kind === "briefing" ? (
           <BriefingSheet
             data={data}
@@ -14649,6 +19150,24 @@ export function App() {
               setTab("battle");
               setFocusDuelId(duelId);
             }}
+          />
+        ) : null}
+
+        {/* Season-end ceremony — exactly once, above the tabs */}
+        {ceremonyShown && detailSheet == null ? (
+          <SeasonCeremonySheet
+            ceremony={ceremonyShown}
+            preview={seasonState?.next_preview ?? null}
+            onClose={() => {
+              setCeremonyDismissed(ceremonyShown.season);
+              setCeremonyShown(null);
+            }}
+            onOpenSeason={() => {
+              setCeremonyDismissed(ceremonyShown.season);
+              setCeremonyShown(null);
+              setDetailSheet({ kind: "season" });
+            }}
+            onMarked={refreshSeason}
           />
         ) : null}
 
@@ -18381,6 +22900,494 @@ const PRACTICE_SPRINT_SEC = 90;
 const PRACTICE_PEEK_SEC = 62;
 const PRACTICE_LOCK_SEC = 80;
 
+// ---------- Ghost Race practice (Battle) ----------
+// Free practice sprint against your own best finished duel: the
+// ghost's real 30s lap points (the exact splits Duel Review shows)
+// are the targets; between laps the ghost line interpolates between
+// those real lap points and says so. Same Out/¼/½/All-in buttons,
+// identical 1,000-coin practice stack, live BTC, 3-minute clock,
+// final-10s average like a duel bell. Client-side only — no coins,
+// no XP, no wallet/ledger/duel record is ever touched; quit any
+// time with no penalty. No finished duel with lap data = no ghost,
+// said plainly; a ghost is never simulated.
+type GhostData = NonNullable<ApiResponse<typeof api, "getGhostRace">["ghost"]>;
+
+const GHOST_SPRINT_SEC = 180;
+const GHOST_LAP_SEC = 30;
+
+function ghostPointsAt(ghost: GhostData, elapsedSec: number): number {
+  // Linear between real lap points: (0s, 0) then each stored split.
+  let prevT = 0;
+  let prevP = 0;
+  for (const lap of ghost.laps) {
+    if (elapsedSec <= lap.mark_sec) {
+      const span = lap.mark_sec - prevT;
+      if (span <= 0) return lap.your_points;
+      return prevP + ((lap.your_points - prevP) * (elapsedSec - prevT)) / span;
+    }
+    prevT = lap.mark_sec;
+    prevP = lap.your_points;
+  }
+  return prevP;
+}
+
+function GhostRaceRow({
+  youAvatarId,
+  youRing,
+  youLevel,
+}: {
+  youAvatarId: string;
+  youRing: string;
+  youLevel: number | null;
+}) {
+  const [open, setOpen] = useState(false);
+  const ghostQ = useQuery({
+    queryKey: ["ghost-race"],
+    queryFn: () => api.getGhostRace({}),
+    staleTime: 60_000,
+  });
+  const ghost = ghostQ.data?.ghost ?? null;
+  const ghostDate = ghost?.completed_at
+    ? new Date(ghost.completed_at).toLocaleDateString("en-US", {
+        month: "short",
+        day: "numeric",
+        timeZone: "America/Detroit",
+      })
+    : null;
+  return (
+    <>
+      <button
+        type="button"
+        disabled={!ghost && !ghostQ.isError}
+        onClick={() => {
+          if (ghost) setOpen(true);
+          else if (ghostQ.isError) void ghostQ.refetch();
+        }}
+        aria-label={
+          ghost
+            ? `Open Ghost race — free practice against your best duel: your ghost scored ${fmtPoints(ghost.your_points)} points vs ${ghost.opponent}${ghostDate ? ` on ${ghostDate}` : ""}. Same 1,000-coin practice stack, live BTC, 3-minute clock. No coins, XP, or record at stake; quit any time.`
+            : ghostQ.isError
+              ? "Ghost race could not load your best duel — tap to retry"
+              : "Ghost race locked — finish a duel with a lap record and your best one becomes the ghost to race"
+        }
+        className={`${cardCls} mt-4 flex w-full items-center gap-3 p-4 text-left disabled:opacity-80`}
+      >
+        <span
+          className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl"
+          style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+          aria-hidden
+        >
+          <Icon name={ghost ? "clock" : "lock"} size={22} className="text-[var(--accent)]" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="font-display block text-[15px] leading-tight font-extrabold">
+            Ghost race
+          </span>
+          <span className="mono mt-0.5 block text-xs font-semibold text-[var(--dim)]">
+            {ghostQ.isPending
+              ? "Finding your best duel…"
+              : ghostQ.isError
+                ? "Couldn't load your best duel — tap to retry"
+                : ghost
+                  ? `Your ghost: ${fmtPoints(ghost.your_points)} vs ${ghost.opponent}${ghostDate ? ` · ${ghostDate}` : ""} — free practice, beat your own splits`
+                  : "Finish a duel with a lap record — your best one becomes the ghost"}
+          </span>
+        </span>
+        {ghost ? <Icon name="chevron" size={16} className="shrink-0 text-[var(--faint)]" /> : null}
+      </button>
+      {open && ghost ? (
+        <GhostRace
+          ghost={ghost}
+          youAvatarId={youAvatarId}
+          youRing={youRing}
+          youLevel={youLevel}
+          onClose={() => setOpen(false)}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function GhostRace({
+  ghost,
+  youAvatarId,
+  youRing,
+  youLevel,
+  onClose,
+}: {
+  ghost: GhostData;
+  youAvatarId: string;
+  youRing: string;
+  youLevel: number | null;
+  onClose: () => void;
+}) {
+  const [phase, setPhase] = useState<"intro" | "live" | "done">("intro");
+  const [ticks, setTicks] = useState<Array<{ tMs: number; price: number }>>([]);
+  const [lapResults, setLapResults] = useState<
+    Array<{ lap: number; yourPoints: number; ghostPoints: number }>
+  >([]);
+  const [result, setResult] = useState<{
+    yourPoints: number;
+    settlePrice: number;
+    tickCount: number;
+  } | null>(null);
+  const [version, setVersion] = useState(0);
+
+  const spotQ = useQuery({
+    queryKey: ["ghost-spot"],
+    queryFn: () => api.getBtcSpot({}),
+    refetchInterval: 1000,
+    staleTime: 0,
+  });
+  const price = spotQ.data?.ok ? spotQ.data.price : null;
+  const priceRef = useRef<number | null>(null);
+  priceRef.current = price;
+  const serverOffsetRef = useRef(0);
+  if (spotQ.data?.server_now) {
+    const serverMs = Date.parse(spotQ.data.server_now);
+    if (Number.isFinite(serverMs)) serverOffsetRef.current = serverMs - Date.now();
+  }
+  const raceNow = () => Date.now() + serverOffsetRef.current;
+
+  const book = useRef({
+    cash: 1000,
+    btc: 0,
+    openingPrice: null as number | null,
+    liveStartMs: 0,
+    completed: false,
+    lapsCaptured: 0,
+  });
+  const now = useNowTick(phase === "live", 200);
+  void now;
+  void version;
+
+  const elapsed =
+    phase === "live" || phase === "done"
+      ? Math.max(0, (raceNow() - book.current.liveStartMs) / 1000)
+      : 0;
+  const locked = phase === "live" && elapsed >= GHOST_SPRINT_SEC - 10;
+
+  const applyBet = (pct: BetPct, atPrice: number) => {
+    const b = book.current;
+    const targetValue = (pct / 100) * 1000;
+    const currentValue = b.btc * atPrice;
+    if (targetValue > currentValue + 0.01) {
+      const coins = Math.min(targetValue - currentValue, b.cash);
+      if (coins <= 0.01) return;
+      b.cash -= coins;
+      b.btc += coins / atPrice;
+    } else if (currentValue > targetValue + 0.01) {
+      const coins = Math.min(currentValue - targetValue, currentValue);
+      b.cash += coins;
+      b.btc = Math.max(0, b.btc - coins / atPrice);
+    } else {
+      return;
+    }
+    setVersion((v) => v + 1);
+  };
+
+  // Sample real spot ticks while live (final-10s average at the bell).
+  useEffect(() => {
+    if (phase !== "live" || price == null) return;
+    setTicks((prev) => {
+      const lastTick = prev[prev.length - 1];
+      if (lastTick && raceNow() - lastTick.tMs < 800) return prev;
+      return [...prev, { tMs: raceNow(), price }];
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, price, now]);
+
+  // Lap captures + bell. A lap split is your points at the first
+  // render past its 30s mark, at the live price then — the same
+  // nearest-tick spirit as the duel lap dots.
+  useEffect(() => {
+    if (phase !== "live") return;
+    const b = book.current;
+    const p = priceRef.current;
+    if (p == null) return;
+    while (
+      b.lapsCaptured < ghost.laps.length - 1 &&
+      elapsed >= (ghost.laps[b.lapsCaptured]?.mark_sec ?? Infinity)
+    ) {
+      const lap = ghost.laps[b.lapsCaptured];
+      if (!lap) break;
+      const yourPoints = (((b.cash + b.btc * p) - 1000) / 1000) * 10000;
+      setLapResults((prev) => [
+        ...prev,
+        { lap: lap.lap, yourPoints, ghostPoints: lap.your_points },
+      ]);
+      b.lapsCaptured += 1;
+    }
+    if (elapsed >= GHOST_SPRINT_SEC && !b.completed) {
+      const windowTicks = ticks.filter(
+        (t) => t.tMs >= b.liveStartMs + (GHOST_SPRINT_SEC - 10) * 1000,
+      );
+      if (windowTicks.length < 4 && elapsed < GHOST_SPRINT_SEC + 15) return;
+      b.completed = true;
+      const settlePrice =
+        windowTicks.length > 0
+          ? windowTicks.reduce((sum, t) => sum + t.price, 0) / windowTicks.length
+          : p;
+      const yourPoints = (((b.cash + b.btc * settlePrice) - 1000) / 1000) * 10000;
+      setResult({ yourPoints, settlePrice, tickCount: windowTicks.length });
+      setPhase("done");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, elapsed, ghost]);
+
+  const start = () => {
+    if (price == null) return;
+    const b = book.current;
+    b.cash = 1000;
+    b.btc = 0;
+    b.openingPrice = price;
+    b.liveStartMs = raceNow();
+    b.completed = false;
+    b.lapsCaptured = 0;
+    setTicks([{ tMs: raceNow(), price }]);
+    setLapResults([]);
+    setResult(null);
+    setPhase("live");
+  };
+
+  const b = book.current;
+  const markPrice = result?.settlePrice ?? price ?? b.openingPrice;
+  const yourEquity = markPrice != null ? b.cash + b.btc * markPrice : 1000;
+  const youPts = phase === "intro" ? 0 : ((yourEquity - 1000) / 1000) * 10000;
+  const ghostPts =
+    phase === "done" ? ghost.your_points : ghostPointsAt(ghost, Math.min(elapsed, GHOST_SPRINT_SEC));
+  const exposure = markPrice != null ? (b.btc * markPrice) / 10 : 0;
+  const currentBet = nearestBet(exposure);
+  const msLeft = Math.max(0, (GHOST_SPRINT_SEC - elapsed) * 1000);
+  const diff = youPts - ghostPts;
+  const nextLap = ghost.laps[lapResults.length] ?? null;
+
+  const finalLaps =
+    phase === "done" && result
+      ? [
+          ...lapResults,
+          { lap: 6, yourPoints: result.yourPoints, ghostPoints: ghost.your_points },
+        ]
+      : lapResults;
+  let bestLap: { lap: number; delta: number } | null = null;
+  {
+    let prev = 0;
+    for (const l of finalLaps) {
+      const delta = l.yourPoints - prev;
+      if (!bestLap || delta > bestLap.delta) bestLap = { lap: l.lap, delta };
+      prev = l.yourPoints;
+    }
+  }
+
+  const lapTable = (rows: Array<{ lap: number; yourPoints: number; ghostPoints: number }>, showYou = true) => (
+    <div className="mt-3 overflow-hidden rounded-2xl" style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}>
+      <table className="w-full text-left text-[13px]">
+        <thead>
+          <tr className="mono text-[10px] tracking-[0.14em] uppercase" style={{ color: "var(--dim)", background: "var(--surface2)" }}>
+            <th className="px-3 py-2 font-black">Lap</th>
+            {showYou ? <th className="px-3 py-2 text-right font-black">You</th> : null}
+            <th className="px-3 py-2 text-right font-black">Ghost split</th>
+            {showYou ? <th className="px-3 py-2 text-right font-black">Ahead</th> : null}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((l) => {
+            const d = l.yourPoints - l.ghostPoints;
+            return (
+              <tr key={l.lap} style={{ borderTop: "1px solid var(--border)" }}>
+                <td className="mono px-3 py-2 font-bold">
+                  {l.lap} · {l.lap * GHOST_LAP_SEC}s
+                </td>
+                {showYou ? (
+                  <td className="mono px-3 py-2 text-right font-black" style={{ color: "var(--accent)" }}>
+                    {fmtPoints(l.yourPoints)}
+                  </td>
+                ) : null}
+                <td className="mono px-3 py-2 text-right font-black" style={{ color: "#b79cff" }}>
+                  {fmtPoints(l.ghostPoints)}
+                </td>
+                {showYou ? (
+                  <td
+                    className="mono px-3 py-2 text-right font-black"
+                    style={{ color: d > 0.05 ? "var(--accent)" : d < -0.05 ? "var(--red)" : "var(--dim)" }}
+                  >
+                    {fmtPoints(d)}
+                  </td>
+                ) : null}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+
+  return (
+    <div className="fixed inset-0 z-40 overflow-y-auto bg-[var(--bg)]" role="dialog" aria-label="Ghost race practice">
+      <div className="fullscreen-host mx-auto flex min-h-full w-full max-w-[430px] flex-col px-4">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={phase === "done" ? "Done — back to Battle" : "Quit ghost race — no penalty, nothing is recorded"}
+            className="flex items-center gap-1 rounded-full bg-[var(--surface2)] py-2 pr-3 pl-2 font-display text-[13px] font-black"
+            style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+          >
+            <Icon name="x" size={16} /> {phase === "done" ? "Done" : "Quit"}
+          </button>
+          <p className="mono text-[11px] font-black tracking-[0.14em] uppercase" style={{ color: "var(--dim)" }}>
+            Ghost race · practice
+          </p>
+        </div>
+
+        <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-2 pt-2">
+          <div className="min-w-0 text-center">
+            <AvatarWithLevel avatarId={youAvatarId} ring={youRing} size={52} level={youLevel} />
+            <p className="font-display mt-1 text-[13px] leading-tight font-black">You</p>
+            <p className="score-number font-display display-outline text-[36px] leading-none" style={{ color: "var(--accent)" }}>
+              {phase === "intro" ? "—" : fmtPoints(youPts)}
+            </p>
+          </div>
+          <div className="pt-7 text-center">
+            <p className="score-number font-display text-[28px] leading-none" aria-label={phase === "done" ? "Final" : phase === "live" ? `${fmtClock(msLeft)} left` : "3 minutes"}>
+              {phase === "done" ? "FINAL" : phase === "live" ? fmtClock(msLeft) : "3:00"}
+            </p>
+            <p className="mono mt-1 text-[10px] font-black tracking-[0.14em] uppercase" style={{ color: "var(--dim)" }}>
+              {phase === "done" ? "bell" : locked ? "locked" : "left"}
+            </p>
+          </div>
+          <div className="min-w-0 text-center">
+            <span className="grid h-[52px] w-[52px] place-items-center rounded-full mx-auto" style={{ background: "var(--surface2)", boxShadow: "inset 0 0 0 2px #7c5cff" }} aria-hidden>
+              <Icon name="clock" size={26} className="text-[#b79cff]" />
+            </span>
+            <p className="font-display mt-1 truncate text-[13px] leading-tight font-black">
+              Your ghost
+            </p>
+            <p className="score-number font-display display-outline text-[36px] leading-none" style={{ color: "#b79cff" }}>
+              {phase === "intro" ? fmtPoints(ghost.your_points) : fmtPoints(ghostPts)}
+            </p>
+          </div>
+        </div>
+
+        <p className="mono mt-2 text-center text-xs font-bold" style={{ color: "var(--dim)" }}>
+          Ghost: your {fmtPoints(ghost.your_points)} vs {ghost.opponent}
+          {ghost.opp_points != null ? ` (${fmtPoints(ghost.opp_points)})` : ""} · BTC{" "}
+          {price != null ? `$${fmtPrice(price)}` : "—"}
+          {b.openingPrice != null && phase !== "intro" ? ` · opened $${fmtPrice(b.openingPrice)}` : ""}
+        </p>
+
+        {phase === "intro" ? (
+          <div className="pb-8">
+            <p className="mt-4 text-[15px] leading-snug font-semibold">
+              Race your best duel. Same 1,000-coin practice stack and buttons as a duel, live
+              BTC, 3-minute clock — beat the splits below. Between laps the ghost line
+              interpolates between its real 30-second lap points.
+            </p>
+            {lapTable(
+              ghost.laps.map((l) => ({ lap: l.lap, yourPoints: 0, ghostPoints: l.your_points })),
+              false,
+            )}
+            <p className="mono mt-2 text-[11px] font-semibold" style={{ color: "var(--dim)" }}>
+              Ghost splits are the real lap points from that duel — the same table Duel Review
+              shows. Free practice: no coins, no XP, no record. Quit any time.
+            </p>
+            <button
+              type="button"
+              disabled={price == null}
+              onClick={start}
+              aria-label={price == null ? "Waiting for the live BTC price before the race can start" : "Start the ghost race — 3 minutes, 1,000 practice coins, you start Out"}
+              className={`${primaryBtn} mt-4 w-full disabled:opacity-60`}
+            >
+              {price == null ? "Waiting for live BTC price…" : "Start race — you start Out"}
+            </button>
+          </div>
+        ) : phase === "live" ? (
+          <div className="pb-8">
+            <p className="font-display mt-3 text-center text-[17px] font-black" role="status">
+              {Math.abs(diff) < 0.05
+                ? "Dead even with your ghost"
+                : diff > 0
+                  ? `Ahead of your ghost by ${diff.toFixed(1)}`
+                  : `Behind your ghost by ${Math.abs(diff).toFixed(1)}`}
+            </p>
+            <p className="mono mt-1 text-center text-xs font-semibold" style={{ color: "var(--dim)" }}>
+              {locked
+                ? "Locked — the last 10 seconds are averaged, like the duel bell."
+                : `${exposureSentence(currentBet)} Ghost line interpolates between its real lap points.`}
+              {nextLap
+                ? ` Next split: lap ${nextLap.lap} at ${nextLap.mark_sec}s — ghost ${fmtPoints(nextLap.your_points)}.`
+                : ""}
+            </p>
+            <div className="mt-4">
+              <ExposureButtons
+                current={currentBet}
+                locked={locked}
+                groupLabel="Your ghost-race bet"
+                onPick={(pct) => {
+                  if (price == null || locked) return;
+                  applyBet(pct, price);
+                }}
+              />
+            </div>
+            {lapResults.length > 0 ? (
+              <>
+                <p className="mono mt-5 text-[11px] font-black tracking-[0.14em] uppercase" style={{ color: "var(--dim)" }}>
+                  Lap splits so far
+                </p>
+                {lapTable(lapResults)}
+              </>
+            ) : (
+              <p className="mono mt-5 text-center text-xs font-semibold" style={{ color: "var(--dim)" }}>
+                First split lands at 30s — ghost {fmtPoints(ghost.laps[0]?.your_points ?? 0)}.
+              </p>
+            )}
+          </div>
+        ) : (
+          <div className="pb-8">
+            <p className="font-display mt-3 text-center text-[20px] font-black" role="status">
+              {result && result.yourPoints > ghost.your_points + 0.05
+                ? "You beat your ghost"
+                : result && result.yourPoints < ghost.your_points - 0.05
+                  ? "Your ghost wins this one"
+                  : "Dead heat with your ghost"}
+            </p>
+            <p className="mono mt-1 text-center text-xs font-semibold" style={{ color: "var(--dim)" }}>
+              You {result ? fmtPoints(result.yourPoints) : "—"} vs ghost {fmtPoints(ghost.your_points)}
+              {result
+                ? ` · settled $${fmtPrice(result.settlePrice)} (final-10s average, ${result.tickCount} ticks)`
+                : ""}
+              {bestLap ? ` · best lap ${bestLap.lap} (${fmtPoints(bestLap.delta)})` : ""}
+            </p>
+            {lapTable(finalLaps)}
+            <p className="mono mt-3 text-[11px] font-semibold" style={{ color: "var(--dim)" }}>
+              Practice only — no coins, XP, wallet, or duel record moved.
+            </p>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setPhase("intro")}
+                aria-label="Race your ghost again"
+                className="rounded-2xl bg-[var(--surface3)] py-3 font-display text-[15px] font-black"
+                style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+              >
+                Race again
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Done — back to Battle"
+                className={`${primaryBtn} py-3`}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 type PracticeTrade = {
   id: number;
   side: "you" | "opponent";
@@ -19818,8 +24825,17 @@ function IndicatorSettingsSheet({
   supertrendLoading,
   cloud,
   cloudLoading,
+  pivots,
+  pivotLoading,
+  structure,
+  structureLoading,
+  donchian,
+  donchianLoading,
+  spot,
   adx,
   adxLoading,
+  obv,
+  obvLoading,
   focus,
   saving,
   error,
@@ -19856,12 +24872,40 @@ function IndicatorSettingsSheet({
   // save. Null while loading or when history is too short.
   cloud: CloudResult | null;
   cloudLoading: boolean;
+  // Pivot Points computed from the draft period over the prior
+  // UTC period's real Coinbase daily candles, so the levels and
+  // plain-words read below preview the period the player is
+  // picking before they save. Null while loading or when the
+  // prior period's daily candles aren't in the fetch. `spot` is
+  // the chart's last close, for the plain-words read.
+  pivots: PivotResult | null;
+  pivotLoading: boolean;
+  // Market Structure Map computed from the draft swing length
+  // over the real closed hourly candles, so the labels, breaks,
+  // flip level and plain-words read below preview the length
+  // the player is picking before they save. Null while loading
+  // or when history is too short.
+  structure: StructureResult | null;
+  structureLoading: boolean;
+  // Donchian Channels computed from the draft period over the
+  // real closed hourly candles, so the edges and plain-words
+  // read below preview the period the player is picking before
+  // they save. Null while loading or when history is too short.
+  donchian: DonchianResult | null;
+  donchianLoading: boolean;
+  spot: number | null;
   // ADX computed from the draft period over the real closed
   // hourly candles, so the readings and plain-words read below
   // preview the period the player is picking before they save.
   // Null while loading or when history is too short.
   adx: AdxResult | null;
   adxLoading: boolean;
+  // OBV computed from the draft smoothing over the real closed
+  // hourly candles, so the reading and plain-words read below
+  // preview the smoothing the player is picking before they save.
+  // Null while loading or when history is too short.
+  obv: ObvResult | null;
+  obvLoading: boolean;
   focus: IndicatorSection;
   saving: boolean;
   error: string;
@@ -19937,7 +24981,7 @@ function IndicatorSettingsSheet({
   // Section heads carry the same plate colors as the chart chips:
   // sky = main-chart overlay, lime = sub-chart pane.
   const sectionHead = (id: IndicatorSection, title: string, note: string) => {
-    const overlay = id === "ema" || id === "bb" || id === "vwap" || id === "fib" || id === "st" || id === "cloud";
+    const overlay = id === "ema" || id === "bb" || id === "vwap" || id === "fib" || id === "st" || id === "cloud" || id === "pivot" || id === "structure" || id === "dc";
     return (
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2">
@@ -20373,6 +25417,320 @@ function IndicatorSettingsSheet({
             )}
           </div>
 
+          {/* Pivot Points overlay */}
+          <div className="mt-3 rounded-2xl bg-[var(--surface2)] p-4">
+            {sectionHead(
+              "pivot",
+              pivotLabel(draft),
+              `Classic floor pivots — P with resistance R1–R3 above and support S1–S3 below, from the prior ${draft.pivotPeriod === "daily" ? "UTC day" : "UTC week"}. The levels are ${draft.pivotOn ? "on" : "off"} right now — tap the ${pivotLabel(draft)} chip on the chart to ${draft.pivotOn ? "hide" : "show"} them.`,
+            )}
+            <p className="mt-2.5 text-sm leading-relaxed text-[var(--dim)]">
+              The levels floor traders watch for the {draft.pivotPeriod === "daily" ? "day" : "week"}:
+              price above P leans bullish, below P bearish, and R/S are
+              where moves often stall. They are computed from the prior{" "}
+              {draft.pivotPeriod === "daily" ? "UTC day's" : "UTC week's"} real
+              Coinbase daily candle{draft.pivotPeriod === "weekly" ? "s (Mon–Sun)" : ""} —
+              UTC, not Detroit time — so they are fixed for the whole
+              current {draft.pivotPeriod === "daily" ? "UTC day" : "UTC week"} and
+              never repaint. Display only: no pivot alerting is built in —
+              set a price alert at a level if you want to be pinged there.
+            </p>
+            <p className="mono mt-3 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+              Period (UTC)
+            </p>
+            <div
+              className="mt-1.5 flex flex-wrap gap-1.5"
+              role="radiogroup"
+              aria-label="Pivot period — daily uses the prior UTC day, weekly uses the prior UTC week, Monday to Sunday"
+            >
+              {(
+                [
+                  ["daily", "Daily · prior UTC day"],
+                  ["weekly", "Weekly · prior UTC week"],
+                ] as Array<[IndicatorSettings["pivotPeriod"], string]>
+              ).map(([period, label]) => {
+                const selected = draft.pivotPeriod === period;
+                return (
+                  <button
+                    key={period}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    aria-label={`Pivot Points ${label.toLowerCase()}`}
+                    onClick={() => set({ pivotPeriod: period })}
+                    className="rounded-full px-3 py-2 text-xs font-bold"
+                    style={
+                      selected
+                        ? { background: "var(--family-overlay)", color: "var(--on-family-overlay)" }
+                        : {
+                            background: "var(--family-overlay-dim)",
+                            color: "var(--family-overlay-text)",
+                            boxShadow: "inset 0 0 0 1px var(--family-overlay-line)",
+                          }
+                    }
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+            {pivots ? (
+              <div className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                <p>
+                  From the {pivotPeriodLine(pivots)} — high{" "}
+                  <span className="font-bold text-[var(--text)]">${fmtPrice(pivots.high)}</span>
+                  {" "}· low{" "}
+                  <span className="font-bold text-[var(--text)]">${fmtPrice(pivots.low)}</span>
+                  {" "}· close{" "}
+                  <span className="font-bold text-[var(--text)]">${fmtPrice(pivots.close)}</span>
+                  {" "}({pivots.candleCount} Coinbase daily {pivots.candleCount === 1 ? "candle" : "candles"})
+                </p>
+                <p className="mt-2">
+                  {pivots.levels.map((lvl) => (
+                    <span key={lvl.name} className="mr-2.5 inline-block whitespace-nowrap">
+                      <span className="font-bold" style={{ color: "#7dd3fc" }}>
+                        {lvl.name}
+                      </span>{" "}
+                      ${fmtPrice(lvl.price)}
+                    </span>
+                  ))}
+                </p>
+                {spot != null && spot > 0 ? (
+                  <p className="mt-2 font-bold text-[var(--text)]">
+                    {pivotPlainRead(pivots, spot)}
+                  </p>
+                ) : null}
+                <p className="mt-1">
+                  P = (H + L + C) / 3 · R1 = 2P − L · S1 = 2P − H · R2 = P + (H − L) ·
+                  S2 = P − (H − L) · R3 = H + 2(P − L) · S3 = L − 2(H − P). Fixed
+                  until the next UTC {pivots.period === "daily" ? "day" : "week"} starts.
+                </p>
+              </div>
+            ) : (
+              <p className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                {pivotLoading
+                  ? "Loading the real Coinbase daily candles to compute the levels…"
+                  : "The prior UTC period's Coinbase daily candles aren't in the fetch right now, so there are no honest pivot levels to show — they stay off the chart until they are."}
+              </p>
+            )}
+          </div>
+
+          {/* Market Structure Map overlay */}
+          <div className="mt-3 rounded-2xl bg-[var(--surface2)] p-4">
+            {sectionHead(
+              "structure",
+              structureLabel(draft),
+              `Swing structure on the price candles — HH/HL in lime, LH/LL in red, break lines and the flip level. The map is ${draft.structureOn ? "on" : "off"} right now — tap the ${structureLabel(draft)} chip on the chart to ${draft.structureOn ? "hide" : "show"} it.`,
+            )}
+            <p className="mt-2.5 text-sm leading-relaxed text-[var(--dim)]">
+              The exact rule, so you can hand-check every label: at
+              swing length {draft.structureLength}, a swing high is a
+              closed hourly candle whose high is strictly higher than
+              the highs of the {draft.structureLength} closed hourly
+              candles on each side of it; a swing low mirrors it with
+              lows. A swing is only labeled once its{" "}
+              {draft.structureLength} right-side candles have closed —
+              until then it does not exist on the map, so labels never
+              repaint or move, and the still-forming hour never counts.
+              HH means a strictly higher high than the last swing high
+              (otherwise LH); HL a strictly higher low (otherwise LL).
+            </p>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+              A break needs a close, not a wick: an hourly candle
+              closing through the latest unbroken swing high or low.
+              With the standing direction it is a BOS (dashed — lime
+              up, red down); against it, a CHoCH (solid gold — gold
+              is used only to tell a character change apart from a
+              continuation break) and the direction flips. Direction
+              seeds from the first agreeing pair (HH + HL bullish,
+              LH + LL bearish); after that only a close-through break
+              changes it. The sky dotted FLIP line is the pending
+              swing whose close-through would flip it. Read-only —
+              no orders, no coins.
+            </p>
+            <p className="mono mt-3 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+              Swing length (closed hourly candles each side)
+            </p>
+            <div
+              className="mt-1.5 flex flex-wrap gap-1.5"
+              role="radiogroup"
+              aria-label="Structure swing length — a swing must beat that many closed hourly candles on each side and is labeled that many candles later"
+            >
+              {([3, 5, 8] as Array<IndicatorSettings["structureLength"]>).map(
+                (len) => {
+                  const selected = draft.structureLength === len;
+                  return (
+                    <button
+                      key={len}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      aria-label={`Structure swing length ${len} — swing must beat ${len} closed hourly candles each side, labeled ${len} candles later`}
+                      onClick={() => set({ structureLength: len })}
+                      className="rounded-full px-3 py-2 text-xs font-bold"
+                      style={
+                        selected
+                          ? { background: "var(--family-overlay)", color: "var(--on-family-overlay)" }
+                          : {
+                              background: "var(--family-overlay-dim)",
+                              color: "var(--family-overlay-text)",
+                              boxShadow: "inset 0 0 0 1px var(--family-overlay-line)",
+                            }
+                      }
+                    >
+                      Structure·{len}
+                    </button>
+                  );
+                },
+              )}
+            </div>
+            {structure ? (
+              <div className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                <p className="font-bold text-[var(--text)]">
+                  {structurePlainRead(structure)}
+                </p>
+                <p className="mt-2">
+                  Last {Math.min(8, structure.labeledSwings.length)} confirmed
+                  labels (oldest → newest; the chart labels the newest
+                  in-window swings that fit without overlap, at most 8):
+                </p>
+                {structure.labeledSwings.slice(-8).map((sw) => (
+                  <p key={`${sw.t}-${sw.kind}`} className="mt-0.5">
+                    <span
+                      className="font-bold"
+                      style={{
+                        color:
+                          sw.label === "HH" || sw.label === "HL"
+                            ? "var(--accent)"
+                            : "var(--red)",
+                      }}
+                    >
+                      {sw.label}
+                    </span>{" "}
+                    ${fmtPriceExact(sw.price)} · swing candle{" "}
+                    {fmtDetroitTime(sw.t)} ET · confirmed{" "}
+                    {fmtDetroitTime(sw.confirmT)} ET
+                  </p>
+                ))}
+                {structure.breaks.length ? (
+                  <>
+                    <p className="mt-2">Last {structure.breaks.length} breaks drawn:</p>
+                    {structure.breaks.map((br) => (
+                      <p key={`${br.breakT}-${br.price}`} className="mt-0.5">
+                        <span
+                          className="font-bold"
+                          style={{
+                            color:
+                              br.kind === "CHoCH"
+                                ? "var(--gold)"
+                                : br.direction === "up"
+                                  ? "var(--accent)"
+                                  : "var(--red)",
+                          }}
+                        >
+                          {br.kind} {br.direction}
+                        </span>{" "}
+                        at ${fmtPriceExact(br.price)} · swing candle{" "}
+                        {fmtDetroitTime(br.swingT)} ET · broke on the{" "}
+                        {fmtDetroitTime(br.breakT)} ET candle closing $
+                        {fmtPriceExact(br.breakClose)}
+                      </p>
+                    ))}
+                  </>
+                ) : null}
+                {structure.flips.map((f) => (
+                  <p key={`${f.to}-${f.price}`} className="mt-0.5">
+                    Flip level ${fmtPriceExact(f.price)} is the swing{" "}
+                    {f.to === "bullish" ? "high" : "low"} from the{" "}
+                    {fmtDetroitTime(f.swingT)} ET candle — a close{" "}
+                    {f.side} it flips structure {f.to} (
+                    {fmtStructurePct(f.distPct)} from $
+                    {fmtPriceExact(structure.price)}).
+                  </p>
+                ))}
+                <p className="mt-1">
+                  {structure.candleCount.toLocaleString()} closed hourly
+                  candles · as of {fmtDetroitTime(structure.asOfSec)} ET
+                  {structure.formingExcluded
+                    ? " — the still-forming hour is not counted"
+                    : ""}
+                </p>
+              </div>
+            ) : (
+              <p className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                {structureLoading
+                  ? "Loading the real Coinbase hourly candles to map the structure…"
+                  : `Coinbase hourly history doesn't reach ${2 * draft.structureLength + 2} closed candles right now, so there's no honest ${structureLabel(draft)} map to show — it stays off the chart until it does.`}
+              </p>
+            )}
+          </div>
+
+          {/* Donchian Channels overlay */}
+          <div className="mt-3 rounded-2xl bg-[var(--surface2)] p-4">
+            {sectionHead(
+              "dc",
+              dcLabel(draft),
+              `The breakout channel — upper edge is the highest high, lower edge the lowest low, mid their average, over the prior ${draft.dcPeriod} closed hourly candles. The channel is ${draft.dcOn ? "on" : "off"} right now — tap the ${dcLabel(draft)} chip on the chart to ${draft.dcOn ? "hide" : "show"} it.`,
+            )}
+            <p className="mt-2.5 text-sm leading-relaxed text-[var(--dim)]">
+              The exact rule, so you can hand-check every edge: the
+              current channel is built from the {draft.dcPeriod} closed
+              hourly candles before this hour — the still-forming hour
+              never counts, so the edges never repaint mid-hour and
+              only move when an hour closes. That is what makes a
+              break real: a close above the upper edge is a true new{" "}
+              {draft.dcPeriod}-hour high, a close below the lower edge
+              a true new {draft.dcPeriod}-hour low. Inside the channel,
+              price is trading the range the last {draft.dcPeriod}{" "}
+              closed hours already set. Read-only — no orders, no
+              coins.
+            </p>
+            <PeriodControl
+              name="Donchian period"
+              value={draft.dcPeriod}
+              field={FIELDS.updateIndicatorSettings.dcPeriod}
+              onChange={(v) => set({ dcPeriod: clamp(Math.round(v), 5, 100) })}
+            />
+            {donchian ? (
+              <div className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                <p>
+                  Upper{" "}
+                  <span className="font-bold" style={{ color: "#38bdf8" }}>
+                    ${fmtPrice(donchian.upper)}
+                  </span>{" "}
+                  · Mid{" "}
+                  <span className="font-bold text-[var(--text)]">
+                    ${fmtPrice(donchian.mid)}
+                  </span>{" "}
+                  · Lower{" "}
+                  <span className="font-bold" style={{ color: "#38bdf8" }}>
+                    ${fmtPrice(donchian.lower)}
+                  </span>
+                </p>
+                <p className="mt-2 font-bold text-[var(--text)]">
+                  {donchianPlainRead(donchian)}
+                </p>
+                <p className="mt-1">
+                  Window: the {donchian.period} closed hourly candles
+                  from {fmtDetroitTime(donchian.windowStartT)} ET to{" "}
+                  {fmtDetroitTime(donchian.windowEndT)} ET · as of{" "}
+                  {fmtDetroitTime(donchian.asOfSec)} ET
+                  {donchian.formingExcluded
+                    ? " — the still-forming hour is not counted"
+                    : ""}
+                  . {donchian.candleCount.toLocaleString()} closed
+                  hourly candles in the fetch.
+                </p>
+              </div>
+            ) : (
+              <p className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                {donchianLoading
+                  ? "Loading the real Coinbase hourly candles to compute the channel…"
+                  : `Coinbase hourly history doesn't reach ${draft.dcPeriod} closed candles right now, so there's no honest ${dcLabel(draft)} channel to draw — it stays off the chart until it does.`}
+              </p>
+            )}
+          </div>
+
           {/* RSI */}
           <div className="mt-3 rounded-2xl bg-[var(--surface2)] p-4">
             {sectionHead(
@@ -20533,6 +25891,115 @@ function IndicatorSettingsSheet({
             </p>
           </div>
 
+
+          {/* OBV + Volume */}
+          <div className="mt-3 rounded-2xl bg-[var(--surface2)] p-4">
+            {sectionHead(
+              "obv",
+              obvLabel(draft),
+              `Volume bars with the On-Balance Volume line — up-hours add their volume, down-hours subtract it. The pane is ${draft.obvOn ? "on" : "off"} right now — tap the ${obvLabel(draft)} chip on the chart to ${draft.obvOn ? "hide" : "show"} it.`,
+            )}
+            <p className="mt-2.5 text-sm leading-relaxed text-[var(--dim)]">
+              Closed hourly candles only — the still-forming hour
+              never moves the bars or the line, so the reading you
+              see is the reading that counts.
+            </p>
+            <div
+              className="mt-2.5 flex flex-wrap gap-1.5"
+              role="radiogroup"
+              aria-label="OBV smoothing — Raw draws OBV itself, EMA smooths it"
+            >
+              {(
+                [
+                  [0, "Raw"],
+                  [9, "EMA"],
+                ] as Array<[number, string]>
+              ).map(([value, label]) => {
+                const selected =
+                  value === 0 ? draft.obvEmaPeriod < 2 : draft.obvEmaPeriod >= 2;
+                return (
+                  <button
+                    key={label}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    aria-label={
+                      value === 0
+                        ? "OBV Raw — no smoothing, the line is OBV itself"
+                        : `OBV EMA smoothing — currently EMA${draft.obvEmaPeriod >= 2 ? draft.obvEmaPeriod : 9}`
+                    }
+                    onClick={() =>
+                      set({
+                        obvEmaPeriod:
+                          value === 0
+                            ? 0
+                            : draft.obvEmaPeriod >= 2
+                              ? draft.obvEmaPeriod
+                              : 9,
+                      })
+                    }
+                    className="rounded-full px-3 py-2 text-xs font-bold"
+                    style={
+                      selected
+                        ? { background: "var(--family-pane)", color: "var(--on-family-pane)" }
+                        : {
+                            background: "var(--family-pane-dim)",
+                            color: "var(--family-pane-text)",
+                            boxShadow: "inset 0 0 0 1px var(--family-pane-line)",
+                          }
+                    }
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+            {draft.obvEmaPeriod >= 2 ? (
+              <PeriodControl
+                name="OBV EMA period"
+                value={draft.obvEmaPeriod}
+                field={FIELDS.updateIndicatorSettings.obvEmaPeriod}
+                onChange={(v) => set({ obvEmaPeriod: clamp(Math.round(v), 2, 50) })}
+              />
+            ) : (
+              <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--faint)]">
+                Raw: every up-hour adds its full volume, every
+                down-hour subtracts it — no smoothing anywhere.
+              </p>
+            )}
+            {obv ? (
+              <div className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                <p>
+                  <span className="font-bold" style={{ color: "#38bdf8" }}>
+                    OBV {fmtObv(obv.current)} BTC
+                  </span>{" "}
+                  · last closed hour {obv.lastVolume.toFixed(1)} BTC
+                  <br />
+                  {obv.candleCount.toLocaleString()} closed hourly
+                  candles · as of {fmtDetroitTime(obv.asOfSec)} ET
+                  {obv.formingExcluded
+                    ? " — the still-forming hour is not counted"
+                    : ""}
+                </p>
+                <p className="mt-2 font-bold text-[var(--text)]">
+                  {obvPlainRead(obv)}
+                </p>
+              </div>
+            ) : (
+              <p className="mono mt-3 rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--dim)]" aria-live="polite">
+                {obvLoading
+                  ? "Loading the real Coinbase hourly candles to compute it…"
+                  : `Coinbase hourly history doesn't reach 2 closed candles right now, so there's no honest ${obvLabel(draft)} to show — the pane stays empty until it does.`}
+              </p>
+            )}
+            <p className="mt-2.5 text-xs leading-relaxed text-[var(--dim)]">
+              Honest catch: OBV is a running total, so its level
+              means nothing on its own — only its direction against
+              price carries information, and even that confirms or
+              argues; it does not predict.
+            </p>
+          </div>
+
           {alertError ? (
             <p role="alert" className="mono mt-4 rounded-2xl border border-[var(--red)] px-3 py-2.5 text-[13px] text-[var(--red)]">
               {alertError}
@@ -20687,6 +26154,50 @@ function buildCoachWalk(trades: Trade[]) {
   return { slices, buyClosedBy, openLots: lots };
 }
 
+// ---------- my trade markers (Trade chart only) ----------
+// The player's own BTC fills, drawn on the Trade chart at their
+// exact time + fill price. Derived from the same record + FIFO
+// walk the Coach's Review uses, so a buy marker's OPEN state is
+// exactly the Coach's ungraded "still open" sheet (a buy no sell
+// has finished yet — including a partially sold lot). Coins are
+// the exact stamped total (tradeCoinsTotal), never recomputed
+// from qty × price when the stamp exists. Markers are display
+// only: tapping one opens that trade's Coach's Review; nothing
+// here places an order or moves coins.
+type TradeMarker = {
+  tradeId: number;
+  side: "buy" | "sell";
+  atMs: number;
+  price: number;
+  coins: number;
+  // Buy still open per the FIFO walk (Coach shows OPEN, no grade).
+  open: boolean;
+};
+
+function buildTradeMarkers(trades: Trade[]): TradeMarker[] {
+  const walk = buildCoachWalk(trades);
+  const openBuyIds = new Set(walk.openLots.map((l) => l.buyId));
+  return trades
+    .filter((t) => t.symbol.toUpperCase() === "BTC")
+    .map((t) => ({
+      tradeId: t.id,
+      side: t.side === "sell" ? ("sell" as const) : ("buy" as const),
+      atMs: new Date(t.created_at).getTime(),
+      price: t.price,
+      coins: tradeCoinsTotal(t),
+      open: t.side === "buy" && openBuyIds.has(t.id),
+    }))
+    .sort((a, b) => a.atMs - b.atMs || a.tradeId - b.tradeId);
+}
+
+// Plain-words name for one marker, shared by the chart button's
+// aria-label and the cluster list rows so both surfaces name the
+// same fill identically.
+function tradeMarkerName(m: TradeMarker): string {
+  const coins = Math.round(m.coins).toLocaleString("en-US");
+  return `${m.side === "buy" ? "Buy" : "Sell"} ${coins} coins at $${fmtPrice(m.price)}, ${fmtDetroitTime(m.atMs / 1000)} ET${m.open ? ", still open" : ""}`;
+}
+
 // The grade rubric — deterministic, record-only: booked return on
 // the closed slice does most of the work; the entry's RSI against
 // the player's own settings adjusts for chasing / dip-buying; how
@@ -20776,17 +26287,39 @@ function CoachReviewSheet({
   // its long-period indicators on (shared query cache).
   const candlesQ = useCandles("24H", 300);
   const candles: Candle[] = candlesQ.data?.ok ? candlesQ.data.candles : [];
+  // The player's own journal tag on this close (setup / plan /
+  // mood / note), read from the same journal the Trade-history
+  // sheet shows — shared cache key, so a tag saved there lands
+  // here too. Read-only; an untagged or still-open trade simply
+  // shows no tag block.
+  const journalQ = useQuery({
+    queryKey: ["tradeJournal"],
+    queryFn: () => api.getTradeJournal({}),
+    staleTime: 0,
+  });
   const walk = buildCoachWalk(trades);
 
   let slice: CoachSlice | undefined;
   let openLot: CoachLot | undefined;
+  // The sell whose journal tag (if any) belongs to this review:
+  // the sell itself, or the close that finished a tapped buy.
+  let journalSellId: number | null = null;
   if ("sellId" in target) {
     slice = walk.slices.get(target.sellId);
+    journalSellId = target.sellId;
   } else {
     const finisher = walk.buyClosedBy.get(target.buyId);
-    if (finisher != null) slice = walk.slices.get(finisher);
-    else openLot = walk.openLots.find((l) => l.buyId === target.buyId);
+    if (finisher != null) {
+      slice = walk.slices.get(finisher);
+      journalSellId = finisher;
+    } else openLot = walk.openLots.find((l) => l.buyId === target.buyId);
   }
+  const journalSlice =
+    journalSellId != null
+      ? journalQ.data?.slices.find((s) => s.sell_id === journalSellId)
+      : undefined;
+  const journalTag =
+    journalSlice && journalSlice.setup_tag != null ? journalSlice : null;
 
   const markPrice =
     (candles.length ? candles[candles.length - 1]!.close : undefined) ??
@@ -21082,6 +26615,18 @@ function CoachReviewSheet({
           </div>
         ))}
       </div>
+
+      {journalTag ? (
+        <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+          <p className="mono text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">Your journal tag</p>
+          <p className="mono mt-1 text-xs leading-relaxed font-bold break-words text-[var(--accent)]">
+            {journalTag.setup_tag} · Plan {journalTag.plan_followed ? "followed" : "not followed"} · {journalTag.mood}
+          </p>
+          {journalTag.note ? (
+            <p className="mt-1 text-sm leading-relaxed break-words">{journalTag.note}</p>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="purple-card mt-4 rounded-2xl px-4 py-3">
         <p className="mono text-[10px] font-bold tracking-widest text-[#c9bdf5] uppercase">Coach's tip</p>
@@ -21858,7 +27403,11 @@ function templateOnLine(s: IndicatorSettings): string {
   if (s.fibOn) on.push(fibLabel(s));
   if (s.stOn) on.push(stLabel(s));
   if (s.cloudOn) on.push(cloudLabel(s));
+  if (s.pivotOn) on.push(pivotLabel(s));
+  if (s.structureOn) on.push(structureLabel(s));
+  if (s.dcOn) on.push(dcLabel(s));
   if (s.adxOn) on.push(adxLabel(s));
+  if (s.obvOn) on.push(obvLabel(s));
   return `${on.length ? on.join(" · ") : "No overlays"} on · Pane ${oscillatorLabel(s)}`;
 }
 
@@ -21870,10 +27419,12 @@ function templateSettingsLine(s: IndicatorSettings): string {
     `${emaLabel(s)} ${onOff(s.emaOn)} · ${bbLabel(s)} ${onOff(s.bbOn)} · ` +
     `${vwapLabel(s)}${s.vwapBands ? " ±1σ" : ""} ${onOff(s.vwapOn)} · ` +
     `${fibLabel(s)} ${onOff(s.fibOn)} · ${stLabel(s)} ${onOff(s.stOn)} · ` +
-    `${cloudLabel(s)} ${onOff(s.cloudOn)} · ` +
-    `${adxLabel(s)} ${onOff(s.adxOn)} · ` +
+    `${cloudLabel(s)} ${onOff(s.cloudOn)} · ${pivotLabel(s)} ${onOff(s.pivotOn)} · ` +
+    `${structureLabel(s)} ${onOff(s.structureOn)} · ${dcLabel(s)} ${onOff(s.dcOn)} · ` +
+    `${adxLabel(s)} ${onOff(s.adxOn)} · ${obvLabel(s)} ${onOff(s.obvOn)} · ` +
     `${rsiLabel(s)} · ${macdLabel(s)} · ` +
-    `${stochLabel(s)} · ATR(${s.atrPeriod}, ${s.atrMultiplier}×, ${s.atrRiskCoins} coins)`
+    `${stochLabel(s)} · ATR(${s.atrPeriod}, ${s.atrMultiplier}×, ${s.atrRiskCoins} coins) · ` +
+    `My Trades ${onOff(s.tradeMarkersOn)}`
   );
 }
 
@@ -21889,7 +27440,7 @@ function chartPresets(cur: IndicatorSettings): ChartPreset[] {
     {
       id: "trend",
       name: "Trend",
-      membership: `${emaLabel(cur)} + ${vwapLabel(cur)}${cur.vwapBands ? " ±1σ" : ""} + ${fibLabel(cur)} + ${stLabel(cur)} + ${cloudLabel(cur)} + ${adxLabel(cur)} on · ${bbLabel(cur)} off · ${rsiLabel(cur)} pane`,
+      membership: `${emaLabel(cur)} + ${vwapLabel(cur)}${cur.vwapBands ? " ±1σ" : ""} + ${fibLabel(cur)} + ${stLabel(cur)} + ${cloudLabel(cur)} + ${structureLabel(cur)} + ${dcLabel(cur)} + ${adxLabel(cur)} + ${obvLabel(cur)} on · ${bbLabel(cur)} & ${pivotLabel(cur)} off · ${rsiLabel(cur)} pane`,
       settings: {
         ...cur,
         emaOn: true,
@@ -21898,14 +27449,18 @@ function chartPresets(cur: IndicatorSettings): ChartPreset[] {
         fibOn: true,
         stOn: true,
         cloudOn: true,
+        pivotOn: false,
+        structureOn: true,
+        dcOn: true,
         adxOn: true,
+        obvOn: true,
         oscillator: "rsi",
       },
     },
     {
       id: "momentum",
       name: "Momentum",
-      membership: `${rsiLabel(cur)} pane · all overlays off (${emaLabel(cur)}, ${bbLabel(cur)}, ${vwapLabel(cur)}, ${fibLabel(cur)}, ${stLabel(cur)}, ${cloudLabel(cur)}), ${adxLabel(cur)} pane off · ${macdLabel(cur)} & ${stochLabel(cur)} stay one tap away on their chips — the chart shows one pane at a time`,
+      membership: `${rsiLabel(cur)} pane · all overlays off (${emaLabel(cur)}, ${bbLabel(cur)}, ${vwapLabel(cur)}, ${fibLabel(cur)}, ${stLabel(cur)}, ${cloudLabel(cur)}, ${pivotLabel(cur)}, ${structureLabel(cur)}, ${dcLabel(cur)}), ${adxLabel(cur)} & ${obvLabel(cur)} panes off · ${macdLabel(cur)} & ${stochLabel(cur)} stay one tap away on their chips — the chart shows one pane at a time`,
       settings: {
         ...cur,
         emaOn: false,
@@ -21914,14 +27469,18 @@ function chartPresets(cur: IndicatorSettings): ChartPreset[] {
         fibOn: false,
         stOn: false,
         cloudOn: false,
+        pivotOn: false,
+        structureOn: false,
+        dcOn: false,
         adxOn: false,
+        obvOn: false,
         oscillator: "rsi",
       },
     },
     {
       id: "levels",
       name: "Levels",
-      membership: `${bbLabel(cur)} + ${fibLabel(cur)} on · ${emaLabel(cur)}, ${vwapLabel(cur)}, ${stLabel(cur)}, ${cloudLabel(cur)} & ${adxLabel(cur)} off · ${stochLabel(cur)} pane · Volume Profile stays in Read — it's a sheet, not a chip`,
+      membership: `${bbLabel(cur)} + ${fibLabel(cur)} on · ${emaLabel(cur)}, ${vwapLabel(cur)}, ${stLabel(cur)}, ${cloudLabel(cur)}, ${pivotLabel(cur)}, ${structureLabel(cur)}, ${dcLabel(cur)}, ${adxLabel(cur)} & ${obvLabel(cur)} off · ${stochLabel(cur)} pane · Volume Profile stays in Read — it's a sheet, not a chip`,
       settings: {
         ...cur,
         emaOn: false,
@@ -21930,7 +27489,11 @@ function chartPresets(cur: IndicatorSettings): ChartPreset[] {
         fibOn: true,
         stOn: false,
         cloudOn: false,
+        pivotOn: false,
+        structureOn: false,
+        dcOn: false,
         adxOn: false,
+        obvOn: false,
         oscillator: "stoch",
       },
     },
@@ -22491,6 +28054,13 @@ function PortfolioSection({
   const [coachTarget, setCoachTarget] = useState<
     { sellId: number } | { buyId: number } | null
   >(null);
+  // My Trade Markers cluster list: tapping a ×N cluster marker
+  // opens this small list first; each row then opens that trade's
+  // Coach's Review (journal tag/note included there). A single
+  // marker skips the list and opens its Coach sheet directly.
+  const [markerCluster, setMarkerCluster] = useState<TradeMarker[] | null>(
+    null,
+  );
   // Trade Journal: opened from the trade-history header (its one
   // entry point); tapping a close inside it stacks that trade's
   // Coach's Review on top, and closing the review lands back on
@@ -22602,6 +28172,74 @@ function PortfolioSection({
     },
     onError: () => setFeedback("That alert didn't delete — try again."),
   });
+
+  // Combo alerts (price AND RSI, one-shot, stored server-side):
+  // set, listed, and deleted inside this same alerts sheet under
+  // the same bell — no new chip. The set-flow binds the player's
+  // live RSI period shown in the sheet; the row keeps that period
+  // even if the chart RSI period changes later. A combo counts
+  // inside both existing caps (price 3, indicator 3).
+  const comboAlertsQ = useQuery({
+    queryKey: ["comboAlerts"],
+    queryFn: () => api.getComboAlerts({}),
+    staleTime: 10_000,
+  });
+  const comboAlerts: ComboAlert[] = comboAlertsQ.data?.alerts ?? [];
+  const refreshComboAlerts = () =>
+    queryClient.invalidateQueries({ queryKey: ["comboAlerts"] });
+  const [comboLevel, setComboLevel] = useState("");
+  const [comboDirection, setComboDirection] = useState<"up" | "down">("up");
+  const [comboThreshold, setComboThreshold] = useState<30 | 70>(70);
+  const [comboRsiDirection, setComboRsiDirection] = useState<"up" | "down">("up");
+  const [comboError, setComboError] = useState("");
+  const createComboMut = useMutation({
+    mutationFn: (a: {
+      level: number;
+      direction: "up" | "down";
+      rsiThreshold: 30 | 70;
+      rsiDirection: "up" | "down";
+      rsiPeriod: number;
+    }) => api.createComboAlert(a),
+    onSuccess: (r) => {
+      if (r.ok) {
+        showToast(r.message);
+        setComboError("");
+        setComboLevel("");
+      } else {
+        // Cap refusals and duplicates show inside the sheet, where
+        // the set button lives, with the reason named.
+        setComboError(r.message);
+        setFeedback(r.message);
+      }
+      refreshComboAlerts();
+    },
+    onError: (e) =>
+      setComboError(
+        e.message || "That combo alert didn't save — check your connection and try again.",
+      ),
+  });
+  const deleteComboMut = useMutation({
+    mutationFn: (id: number) => api.deleteComboAlert({ id }),
+    onSuccess: (r) => {
+      if (r.ok) showToast(r.message);
+      else setFeedback(r.message);
+      refreshComboAlerts();
+    },
+    onError: () => setFeedback("That combo alert didn't delete — try again."),
+  });
+  // Hourly candles for the combo rows' honest per-condition state
+  // (RSI from closed hours at each bound period). Shares the
+  // watcher's cache key.
+  const comboCandlesQ = useQuery({
+    queryKey: ["candles", "24H", 300],
+    queryFn: () => api.getBtcCandles({ range: "24H", limit: 300 }),
+    enabled: alertsOpen,
+    refetchInterval: 30_000,
+    retry: 2,
+  });
+  const comboCandles: Candle[] = comboCandlesQ.data?.ok
+    ? comboCandlesQ.data.candles
+    : [];
 
   // Limit orders (one-shot, stored server-side like the alerts):
   // the chart draws them as lime/red level lines, the list button in
@@ -22777,8 +28415,31 @@ function PortfolioSection({
       if (r.ok) showToast(r.message);
       else setFeedback(r.message);
       refreshDrawings();
+      // Deleting a drawing deletes its cross alert with it.
+      refreshAlerts();
     },
     onError: () => setFeedback("That drawing didn't delete — try again."),
+  });
+  // Drawing-cross alert toggle: the server auto-sets the crossing
+  // direction from the live Coinbase spot versus the line's price
+  // now, enforces the shared max of 3 price alerts, and states
+  // every refusal (cap, no live spot, spot sitting on the line).
+  const toggleDrawingAlertMut = useMutation({
+    mutationFn: (drawingId: number) => api.toggleDrawingAlert({ drawingId }),
+    onSuccess: (r) => {
+      if (r.ok) {
+        showToast(r.message);
+        setDrawError("");
+      } else {
+        // Refusal shows inside the Draw sheet (where the toggle
+        // lives) AND on the persistent feedback line.
+        setDrawError(r.message);
+        setFeedback(r.message);
+      }
+      refreshAlerts();
+    },
+    onError: () =>
+      setDrawError("That alert didn't change — check your connection and try again."),
   });
   const clearDrawingsMut = useMutation({
     mutationFn: () => api.clearChartDrawings({}),
@@ -22786,8 +28447,92 @@ function PortfolioSection({
       if (r.ok) showToast(r.message);
       else setDrawError(r.message);
       refreshDrawings();
+      refreshAlerts();
     },
     onError: () => setDrawError("Drawings didn't clear — try again."),
+  });
+  // Chart Note Pins: the player's own words pinned to one candle
+  // from the scrub pin menu's Note chip (anchor = that candle's
+  // exact time + close, the figures the scrub readout showed),
+  // persisted server-side, max 10 notes of 80 characters. Gold
+  // pins draw at their anchors; tapping a pin (or its My Levels
+  // row) opens the note sheet with edit + delete. Annotations
+  // only — notes place no orders, move no coins, and no scoring
+  // path reads them. The character counter is advisory: saves
+  // always reach the server, whose refusal names the count.
+  const notesQ = useQuery({
+    queryKey: ["chartNotes"],
+    queryFn: () => api.getChartNotes({}),
+    staleTime: 10_000,
+  });
+  const chartNotes: ChartNote[] = notesQ.data?.notes ?? [];
+  const refreshNotes = () =>
+    queryClient.invalidateQueries({ queryKey: ["chartNotes"] });
+  const [noteDraft, setNoteDraft] = useState<{ t: number; price: number } | null>(null);
+  const [noteDraftText, setNoteDraftText] = useState("");
+  const [noteOpenId, setNoteOpenId] = useState<number | null>(null);
+  const [noteEditText, setNoteEditText] = useState("");
+  const [noteError, setNoteError] = useState("");
+  // The open note derives from the stored list, so an edit or
+  // delete lands in the sheet at once and a deleted note's sheet
+  // closes itself; the edit box only seeds when the sheet opens,
+  // so a refetch never clobbers typing.
+  const openNote =
+    noteOpenId != null
+      ? (chartNotes.find((n) => n.id === noteOpenId) ?? null)
+      : null;
+  const openChartNote = (n: ChartNote) => {
+    setNoteOpenId(n.id);
+    setNoteEditText(n.text);
+    setNoteError("");
+  };
+  const createNoteMut = useMutation({
+    mutationFn: (a: { anchorT: number; anchorPrice: number; text: string }) =>
+      api.createChartNote(a),
+    onSuccess: (r) => {
+      if (r.ok) {
+        showToast(r.message);
+        setNoteDraft(null);
+        setNoteDraftText("");
+        setNoteError("");
+      } else {
+        setNoteError(r.message);
+        setFeedback(r.message);
+      }
+      refreshNotes();
+    },
+    onError: (e) =>
+      setNoteError(e.message || "That note didn't save — check your connection and try again."),
+  });
+  const updateNoteMut = useMutation({
+    mutationFn: (a: { id: number; text: string }) => api.updateChartNote(a),
+    onSuccess: (r) => {
+      if (r.ok) {
+        showToast(r.message);
+        setNoteError("");
+      } else {
+        setNoteError(r.message);
+        setFeedback(r.message);
+      }
+      refreshNotes();
+    },
+    onError: (e) =>
+      setNoteError(e.message || "That note didn't save — check your connection and try again."),
+  });
+  const deleteNoteMut = useMutation({
+    mutationFn: (id: number) => api.deleteChartNote({ id }),
+    onSuccess: (r) => {
+      if (r.ok) {
+        showToast(r.message);
+        setNoteOpenId(null);
+        setNoteError("");
+      } else {
+        setNoteError(r.message);
+        setFeedback(r.message);
+      }
+      refreshNotes();
+    },
+    onError: () => setFeedback("That note didn't delete — try again."),
   });
   const onDrawTap = (candle: Candle) => {
     if (!drawTool) return;
@@ -22882,7 +28627,7 @@ function PortfolioSection({
   const levelsSpotQ = useQuery({
     queryKey: ["levelsSpot"],
     queryFn: () => api.getBtcSpot({}),
-    enabled: levelsOpen,
+    enabled: levelsOpen || drawOpen || alertsOpen || noteOpenId != null,
     refetchInterval: 10000,
     staleTime: 0,
   });
@@ -23045,7 +28790,7 @@ function PortfolioSection({
   const vwapQ = useCandles(
     "24H",
     800,
-    indSettings.vwapOn || indSettings.fibOn || indSettings.stOn || indSettings.cloudOn || indSettings.adxOn || indFocus != null || readOpen,
+    indSettings.vwapOn || indSettings.fibOn || indSettings.stOn || indSettings.cloudOn || indSettings.adxOn || indSettings.obvOn || indSettings.structureOn || indSettings.dcOn || indFocus != null || readOpen,
   );
   const vwapHourly: Candle[] = vwapQ.data?.ok ? vwapQ.data.candles : [];
   const vwap = computeVwap(vwapHourly, indSettings.vwapAnchor, new Date());
@@ -23073,6 +28818,12 @@ function PortfolioSection({
   // Cancel reverts, Save persists. Closed hourly candles only, so
   // the preview lines are the real lines.
   const adx = computeAdx(vwapHourly, indSettings.adxPeriod, Date.now());
+  // OBV rides the same 800-hourly-candle fetch, computed from the
+  // DRAFT settings like ADX — switching Raw/EMA or moving the EMA
+  // period in the gear sheet previews the new line on the chart
+  // behind it; Cancel reverts, Save persists. Closed hourly
+  // candles only, so the preview line is the real line.
+  const obv = computeObv(vwapHourly, indSettings.obvEmaPeriod, Date.now());
   // Ichimoku Cloud rides the same 800-hourly-candle fetch,
   // computed from the DRAFT settings like VWAP/Fib/Supertrend —
   // moving a period in the gear sheet previews the new cloud on
@@ -23086,7 +28837,48 @@ function PortfolioSection({
     indSettings.cloudSenkou,
     Date.now(),
   );
-  const chartRead = computeChartRead(candles, allCandles, indSettings, patternHits, vwap, fib, supertrend, adx, cloud);
+  // Pivot Points ride a daily-candle fetch (30 Coinbase daily
+  // candles cover the prior UTC week plus the forming day),
+  // computed from the DRAFT settings like the other overlays —
+  // switching daily/weekly in the gear sheet previews the new
+  // levels on the chart behind it; Cancel reverts, Save
+  // persists. Fetched only while the levels are on or the
+  // settings sheet is open (its reading previews the draft).
+  const pivotQ = useCandles(
+    "1M",
+    30,
+    indSettings.pivotOn || indFocus != null,
+  );
+  const pivots = computePivots(
+    pivotQ.data?.ok ? pivotQ.data.candles : [],
+    indSettings.pivotPeriod,
+    Date.now(),
+  );
+  const pivotLoading = pivotQ.isPending || pivotQ.isFetching;
+  // Market Structure Map rides the same 800-hourly-candle fetch,
+  // computed from the DRAFT settings like the other overlays —
+  // switching swing length 3/5/8 in the gear sheet previews the
+  // new labels/breaks/flip on the chart behind it; Cancel
+  // reverts, Save persists. Closed hourly candles only, swings
+  // labeled only after their right side closes, so the preview
+  // map is the real map and never repaints.
+  const structure = computeStructure(
+    vwapHourly,
+    indSettings.structureLength,
+    Date.now(),
+  );
+  // Donchian Channels ride the same 800-hourly-candle fetch,
+  // computed from the DRAFT settings like the other overlays —
+  // moving the period in the gear sheet previews the new edges
+  // on the chart behind it; Cancel reverts, Save persists.
+  // Prior closed hourly candles only, so the preview channel is
+  // the real channel and never repaints.
+  const donchian = computeDonchian(
+    vwapHourly,
+    indSettings.dcPeriod,
+    Date.now(),
+  );
+  const chartRead = computeChartRead(candles, allCandles, indSettings, patternHits, vwap, fib, supertrend, adx, obv, cloud, structure, donchian);
   // Timeframe Check derivation — closed candles only, RSI at the
   // player's live period, recomputed from the fetched hourly
   // history on every render while the sheet is open.
@@ -23218,8 +29010,20 @@ function PortfolioSection({
       case "cloud":
         next = { ...prev, cloudOn: !prev.cloudOn };
         break;
+      case "pivot":
+        next = { ...prev, pivotOn: !prev.pivotOn };
+        break;
+      case "structure":
+        next = { ...prev, structureOn: !prev.structureOn };
+        break;
+      case "dc":
+        next = { ...prev, dcOn: !prev.dcOn };
+        break;
       case "adx":
         next = { ...prev, adxOn: !prev.adxOn };
+        break;
+      case "obv":
+        next = { ...prev, obvOn: !prev.obvOn };
         break;
       case "rsi":
       case "macd":
@@ -23312,36 +29116,68 @@ function PortfolioSection({
     detail: string;
     price: number;
     setLabel: string;
-    manage: "alerts" | "orders" | "draw" | null;
+    manage: "alerts" | "orders" | "draw" | "pivot" | "note" | null;
+    // Note rows open their note sheet instead of highlighting.
+    noteId?: number;
     deleteLabel: string;
     onDelete: () => void;
     busy: boolean;
+    // Drawing rows carry the cross-alert bell toggle.
+    alertToggle?: {
+      on: boolean;
+      ariaLabel: string;
+      onToggle: () => void;
+      busy: boolean;
+    } | null;
   };
   const myLevelRows: MyLevelRow[] = (() => {
     const rows: MyLevelRow[] = [];
     const nowSec = Math.floor(Date.now() / 1000);
     for (const d of drawings) {
-      const price =
-        d.kind === "trendline" && d.t2 != null && d.p2 != null && d.t2 !== d.t1
-          ? d.p1 + ((d.p2 - d.p1) * (nowSec - d.t1)) / (d.t2 - d.t1)
-          : d.p1;
+      const price = drawingLineAt(d, nowSec);
+      const alert = priceAlerts.find((a) => a.drawing_id === d.id);
       rows.push({
         key: `drawing-${d.id}`,
         icon: "pencil",
         title: d.kind === "ray" ? "Horizontal ray" : "Trendline",
         detail:
-          d.kind === "ray"
-            ? `Drawing · anchored ${fmtDetroitTime(d.t1)} ET`
-            : `Drawing · $${fmtPrice(d.p1)} \u2192 $${fmtPrice(d.p2 ?? d.p1)}, extended to now`,
+          `Drawing · line at $${fmtPrice(price)} now` +
+          (alert
+            ? ` · alert on, crossing ${alert.direction} · ${priceAlerts.length} of 3 used`
+            : ` · alert off · ${priceAlerts.length} of 3 used`),
         price,
         setLabel: `Set ${fmtDetroitTime(new Date(d.created_at).getTime() / 1000)} ET`,
         manage: "draw",
-        deleteLabel: `Delete ${d.kind === "ray" ? `horizontal ray at $${fmtPrice(d.p1)}` : `trendline through $${fmtPrice(d.p1)} and $${fmtPrice(d.p2 ?? d.p1)}`}`,
+        deleteLabel: `Delete ${d.kind === "ray" ? `horizontal ray at $${fmtPrice(d.p1)}` : `trendline through $${fmtPrice(d.p1)} and $${fmtPrice(d.p2 ?? d.p1)}`}${alert ? " and its cross alert" : ""}`,
         onDelete: () => deleteDrawingMut.mutate(d.id),
         busy: deleteDrawingMut.isPending,
+        alertToggle: {
+          on: alert != null,
+          ariaLabel: alert
+            ? `Alert me is on for this ${drawingName(d.kind)} — crossing ${alert.direction} through its line at $${fmtPrice(price)} now. Tap to turn the alert off; the drawing stays`
+            : `Alert me — turn on a one-shot cross alert for this ${drawingName(d.kind)}, line at $${fmtPrice(price)} now. Direction auto-sets from live spot; counts toward your 3 price alerts (${priceAlerts.length} of 3 used)`,
+          onToggle: () => toggleDrawingAlertMut.mutate(d.id),
+          busy: toggleDrawingAlertMut.isPending,
+        },
       });
     }
     for (const a of priceAlerts) {
+      if (a.drawing_kind != null) {
+        const lineNow = alertLineAt(a, nowSec);
+        rows.push({
+          key: `alert-${a.id}`,
+          icon: "pencil",
+          title: `${a.drawing_kind === "ray" ? "Ray" : "Trendline"} cross alert · crossing ${a.direction}`,
+          detail: `Drawing alert · line at $${fmtPrice(lineNow)} now · one-shot · ${priceAlerts.length} of 3 used`,
+          price: lineNow,
+          setLabel: `Set ${fmtDetroitTime(new Date(a.created_at).getTime() / 1000)} ET`,
+          manage: "alerts",
+          deleteLabel: `Delete ${drawingName(a.drawing_kind)} cross alert: BTC crossing ${a.direction} through its line at $${fmtPrice(lineNow)} now. The drawing stays`,
+          onDelete: () => deleteAlertMut.mutate(a.id),
+          busy: deleteAlertMut.isPending,
+        });
+        continue;
+      }
       rows.push({
         key: `alert-${a.id}`,
         icon: "bell",
@@ -23434,6 +29270,37 @@ function PortfolioSection({
         });
       }
     }
+    if (indSettings.pivotOn && pivots) {
+      for (const lvl of pivots.levels) {
+        rows.push({
+          key: `pivot-${lvl.name}`,
+          icon: "layers",
+          title: `${pivots.period === "daily" ? "Daily" : "Weekly"} pivot ${lvl.name}`,
+          detail: `Classic pivot · ${pivotPeriodLine(pivots)} · display only — set a price alert to be pinged here`,
+          price: lvl.price,
+          setLabel: `Fixed for the current UTC ${pivots.period === "daily" ? "day" : "week"} · UTC, not Detroit time`,
+          manage: "pivot",
+          deleteLabel: `Turn Pivot Points off — removes all seven ${pivots.period} pivot levels from the chart and this list`,
+          onDelete: () => switchIndicator("pivot"),
+          busy: false,
+        });
+      }
+    }
+    for (const n of chartNotes) {
+      rows.push({
+        key: `note-${n.id}`,
+        icon: "pencil",
+        title: n.text,
+        detail: `Chart note · ${chartNotes.length} of 10 notes · tap to open, edit or delete`,
+        price: n.anchor_price,
+        setLabel: `Anchor ${fmtDetroitTime(n.anchor_t)} ET`,
+        manage: "note",
+        noteId: n.id,
+        deleteLabel: `Delete chart note "${n.text}" pinned at ${fmtDetroitTime(n.anchor_t)} ET, $${fmtPrice(n.anchor_price)}`,
+        onDelete: () => deleteNoteMut.mutate(n.id),
+        busy: deleteNoteMut.isPending,
+      });
+    }
     if (levelsSpot != null && levelsSpot > 0) {
       rows.sort(
         (a, b) =>
@@ -23443,11 +29310,18 @@ function PortfolioSection({
     return rows;
   })();
   const openMyLevel = (row: MyLevelRow) => {
+    if (row.manage === "note" && row.noteId != null) {
+      const n = chartNotes.find((x) => x.id === row.noteId);
+      setLevelsOpen(false);
+      if (n) openChartNote(n);
+      return;
+    }
     setHighlightLevel({ price: row.price, label: row.title });
     setLevelsOpen(false);
     if (row.manage === "alerts") setAlertsOpen(true);
     else if (row.manage === "orders") setOrdersOpen(true);
     else if (row.manage === "draw") setDrawOpen(true);
+    else if (row.manage === "pivot") openIndSheet("pivot");
     chartWrapRef.current?.scrollIntoView({ block: "center" });
   };
 
@@ -23578,6 +29452,39 @@ function PortfolioSection({
   const scrollToTicket = (s: "buy" | "sell") => {
     setSide(s);
     document.getElementById("trade-ticket")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  // My Trade Markers: derived from the real trade record (same
+  // FIFO walk as the Coach), counted plainly for the Setup toggle
+  // row — only fills inside the visible window draw, so the row
+  // states exactly how many of your trades this range holds.
+  const tradeMarkers = buildTradeMarkers(trades);
+  const visibleTradeMarkerCount =
+    candles.length >= 2
+      ? tradeMarkers.filter((m) => {
+          const atSec = m.atMs / 1000;
+          return (
+            atSec >= candles[0]!.t &&
+            atSec < candles[candles.length - 1]!.t + granSec
+          );
+        }).length
+      : 0;
+  const toggleTradeMarkers = () => {
+    const prev = indSettings;
+    const next = { ...prev, tradeMarkersOn: !prev.tradeMarkersOn };
+    setIndSettings(next);
+    persistIndicatorSwitch(next, prev);
+  };
+  const onTradeMarkerTap = (markers: TradeMarker[]) => {
+    if (markers.length === 1) {
+      const m = markers[0]!;
+      setCoachTarget(
+        m.side === "sell" ? { sellId: m.tradeId } : { buyId: m.tradeId },
+      );
+    } else if (markers.length > 1) {
+      setMarkerCluster(
+        markers.slice().sort((a, b) => a.atMs - b.atMs || a.tradeId - b.tradeId),
+      );
+    }
   };
   const chips = [10, 25, 50, 100];
 
@@ -23735,7 +29642,7 @@ function PortfolioSection({
           <button
             type="button"
             aria-expanded={levelsOpen}
-            aria-label={`My Levels — every live level you set on this chart${myLevelRows.length ? `, ${myLevelRows.length} live` : ""}: drawings, price alerts, limit orders, bracket and trailing-stop legs, and copied setup lines, nearest to live spot first`}
+            aria-label={`My Levels — every live level on this chart${myLevelRows.length ? `, ${myLevelRows.length} live` : ""}: chart notes, drawings, price alerts, limit orders, bracket and trailing-stop legs, copied setup lines${indSettings.pivotOn ? ", and Pivot Points levels" : ""}, nearest to live spot first`}
             onClick={() => setLevelsOpen(true)}
             className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold"
             style={
@@ -23794,13 +29701,17 @@ function PortfolioSection({
                 ["fib", fibLabel(indSettings), indSettings.fibOn],
                 ["st", stLabel(indSettings), indSettings.stOn],
                 ["cloud", cloudLabel(indSettings), indSettings.cloudOn],
+                ["pivot", pivotLabel(indSettings), indSettings.pivotOn],
+                ["structure", structureLabel(indSettings), indSettings.structureOn],
+                ["dc", dcLabel(indSettings), indSettings.dcOn],
                 ["rsi", rsiLabel(indSettings), indSettings.oscillator === "rsi"],
                 ["macd", macdLabel(indSettings), indSettings.oscillator === "macd"],
                 ["stoch", stochLabel(indSettings), indSettings.oscillator === "stoch"],
                 ["adx", adxLabel(indSettings), indSettings.adxOn],
+                ["obv", obvLabel(indSettings), indSettings.obvOn],
               ] as Array<[IndicatorSection, string, boolean]>
             ).map(([section, label, live], chipIdx) => {
-              const overlay = section === "ema" || section === "bb" || section === "vwap" || section === "fib" || section === "st" || section === "cloud";
+              const overlay = section === "ema" || section === "bb" || section === "vwap" || section === "fib" || section === "st" || section === "cloud" || section === "pivot" || section === "structure" || section === "dc";
               const fam = overlay
                 ? {
                     solid: "var(--family-overlay)",
@@ -23822,7 +29733,7 @@ function PortfolioSection({
                 <span key={`${section}-wrap`} className="contents">
                   {chipIdx === 0 ? (
                     <span className="mono mr-0.5 text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--family-overlay-text)" }}>Main</span>
-                  ) : chipIdx === 6 ? (
+                  ) : chipIdx === 9 ? (
                     <span className="mono mr-0.5 ml-1 text-[10px] font-bold tracking-widest uppercase" style={{ color: "var(--family-pane-text)" }}>Sub</span>
                   ) : null}
                 <span
@@ -23838,6 +29749,8 @@ function PortfolioSection({
                         ? `${label} overlay ${live ? "on" : "off"} — tap to turn it ${live ? "off" : "on"}`
                         : section === "adx"
                           ? `${label} trend-strength pane ${live ? "on" : "off"} — tap to turn it ${live ? "off" : "on"}`
+                          : section === "obv"
+                            ? `${label} volume pane ${live ? "on" : "off"} — tap to turn it ${live ? "off" : "on"}`
                           : live
                             ? `${label} — showing in the oscillator pane`
                             : `Show ${label} in the oscillator pane`
@@ -23858,8 +29771,16 @@ function PortfolioSection({
                             ? `${label} Supertrend settings — tap to change its ATR period and multiplier and see the band read`
                             : section === "cloud"
                               ? `${label} Ichimoku Cloud settings — tap to change its Tenkan, Kijun and Senkou periods and see the cloud read`
+                            : section === "pivot"
+                              ? `${label} Pivot Points settings — tap to switch daily or weekly (prior UTC period) and see every level`
+                            : section === "structure"
+                              ? `${label} Market Structure Map settings — tap to change its swing length and see the structure read`
+                            : section === "dc"
+                              ? `${label} Donchian Channels settings — tap to change its period and see the channel read`
                             : section === "adx"
                               ? `${label} settings — tap to change its period and see the trend-strength read`
+                            : section === "obv"
+                              ? `${label} settings — tap to switch Raw or EMA smoothing and see the volume read`
                               : `${label} settings — tap to change its numbers`
                     }
                     onClick={() => openIndSheet(section)}
@@ -23921,7 +29842,7 @@ function PortfolioSection({
             onClick={() => {
               setReadOpen(true);
               void candlesQ.refetch();
-              if (indSettings.vwapOn || indSettings.fibOn || indSettings.stOn || indSettings.cloudOn || indSettings.adxOn) void vwapQ.refetch();
+              if (indSettings.vwapOn || indSettings.fibOn || indSettings.stOn || indSettings.cloudOn || indSettings.adxOn || indSettings.obvOn || indSettings.structureOn || indSettings.dcOn) void vwapQ.refetch();
             }}
             aria-label="Read My Chart — a computed pre-trade read of the chart: trend, support and resistance, the strongest pattern, and a buy, sell or wait call with confidence"
             className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold text-[var(--text)]"
@@ -23957,6 +29878,56 @@ function PortfolioSection({
           <span style={{ color: "var(--family-pane-text)" }}>lime = sub-chart</span>
           {" — tap an indicator to show it, tap its gear to change the numbers"}
         </p>
+        {/* My Trade Markers toggle: your own fills on the chart at
+            their exact time + price. Default on, persisted with
+            the indicator settings. The row states the honest
+            in-range count and the tap priority: Measure / Draw /
+            scrub keep priority — a marker taps only when no tool
+            is armed (a drag starting on a marker scrubs). */}
+        <div className="mt-2 flex items-start gap-2">
+          <button
+            type="button"
+            aria-pressed={indSettings.tradeMarkersOn}
+            aria-label={
+              indSettings.tradeMarkersOn
+                ? `My Trades markers on — ${visibleTradeMarkerCount} of your BTC trades in this ${range} range. Tap to hide your trade markers.`
+                : `My Trades markers off — ${visibleTradeMarkerCount} of your BTC trades in this ${range} range. Tap to show your trade markers.`
+            }
+            onClick={toggleTradeMarkers}
+            className="flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold"
+            style={
+              indSettings.tradeMarkersOn
+                ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                : {
+                    background: "var(--surface2)",
+                    color: "var(--text)",
+                    boxShadow: "inset 0 0 0 1px var(--border-strong)",
+                  }
+            }
+          >
+            <Icon name="target" size={13} strokeWidth={2} />
+            My Trades
+            <span
+              className="mono rounded-full px-1.5 py-px text-[10px] font-black"
+              style={
+                indSettings.tradeMarkersOn
+                  ? { background: "rgba(10,15,0,0.18)", color: "var(--accent-ink)" }
+                  : { background: "var(--surface)", color: "var(--dim)" }
+              }
+            >
+              {visibleTradeMarkerCount}
+            </span>
+          </button>
+          <p className="mono min-w-0 flex-1 text-[10px] leading-relaxed text-[var(--faint)]">
+            {visibleTradeMarkerCount === 0
+              ? `No trades of yours in this ${range} range — nothing to mark here. `
+              : `${visibleTradeMarkerCount} of your ${visibleTradeMarkerCount === 1 ? "trade" : "trades"} in this ${range} range${indSettings.tradeMarkersOn ? "" : " (markers off)"}. `}
+            Lime B below the candle = buy, red S above = sell, OPEN =
+            still open. Tap a marker for its Coach&apos;s Review —
+            only when no tool is armed; Measure, Draw and scrub keep
+            priority.
+          </p>
+        </div>
         </>
         ) : null}
 
@@ -23972,7 +29943,7 @@ function PortfolioSection({
         ) : null}
         <div className="mt-3" ref={chartWrapRef}>
           {candles.length >= 2 ? (
-            <MarketChart candles={allCandles} displayCount={displayCount} chartType={chartType} settings={indSettings} onScrub={setScrubCandle} alerts={priceAlerts} onSetAlert={(level, direction) => createAlertMut.mutate({ level, direction })} limitOrders={limitOrders} onSetLimitOrder={(level, side, coins) => createOrderMut.mutate({ level, side, coins })} bracket={bracket} onSetBracketLeg={pinBracketLeg} highlightTs={radarPick?.ts} readLevels={readOpen && chartRead ? { support: chartRead.support, resistance: chartRead.resistance } : null} atrLevels={atrOpen && atrPlan ? { stop: atrPlan.stop, target2: atrPlan.target2 } : null} vpLevels={vpOpen && volumeProfile ? { poc: volumeProfile.poc.mid, vah: volumeProfile.vah, val: volumeProfile.val } : null} setupLevels={chartSetup} onMoveSetupLine={onMoveSetupLine} vwap={vwap} vwapLoading={vwapLoading} fib={fib} fibLoading={vwapLoading} supertrend={supertrend} supertrendLoading={vwapLoading} cloud={cloud} cloudLoading={vwapLoading} adx={adx} adxLoading={vwapLoading} entryPrice={btcPos?.avg_cost ?? null} entryDrawKey={fillMoment?.id ?? 0} candleTheme={candleTheme} measureOn={measureOn} trailingStop={trailingStop} drawings={drawings} drawTool={drawTool} drawPending={drawPending} onDrawTap={onDrawTap} onDeleteDrawing={(id) => deleteDrawingMut.mutate(id)} highlightLevel={highlightLevel} />
+            <MarketChart candles={allCandles} displayCount={displayCount} chartType={chartType} settings={indSettings} onScrub={setScrubCandle} alerts={priceAlerts} onSetAlert={(level, direction) => createAlertMut.mutate({ level, direction })} limitOrders={limitOrders} onSetLimitOrder={(level, side, coins) => createOrderMut.mutate({ level, side, coins })} bracket={bracket} onSetBracketLeg={pinBracketLeg} highlightTs={radarPick?.ts} readLevels={readOpen && chartRead ? { support: chartRead.support, resistance: chartRead.resistance } : null} atrLevels={atrOpen && atrPlan ? { stop: atrPlan.stop, target2: atrPlan.target2 } : null} vpLevels={vpOpen && volumeProfile ? { poc: volumeProfile.poc.mid, vah: volumeProfile.vah, val: volumeProfile.val } : null} setupLevels={chartSetup} onMoveSetupLine={onMoveSetupLine} vwap={vwap} vwapLoading={vwapLoading} fib={fib} fibLoading={vwapLoading} supertrend={supertrend} supertrendLoading={vwapLoading} cloud={cloud} cloudLoading={vwapLoading} pivots={pivots} pivotLoading={pivotLoading} structure={structure} structureLoading={vwapLoading} donchian={donchian} donchianLoading={vwapLoading} adx={adx} adxLoading={vwapLoading} obv={obv} obvLoading={vwapLoading} entryPrice={btcPos?.avg_cost ?? null} entryDrawKey={fillMoment?.id ?? 0} candleTheme={candleTheme} measureOn={measureOn} trailingStop={trailingStop} drawings={drawings} drawTool={drawTool} drawPending={drawPending} onDrawTap={onDrawTap} onDeleteDrawing={(id) => deleteDrawingMut.mutate(id)} highlightLevel={highlightLevel} tradeMarkers={tradeMarkers} onTradeMarkerTap={onTradeMarkerTap} notes={chartNotes} onNoteTap={openChartNote} onAddNote={(a) => { setNoteDraft(a); setNoteDraftText(""); setNoteError(""); }} />
           ) : candlesQ.isPending ? (
             <div role="status" aria-label="Loading real BTC candles from Coinbase">
               <div className="skeleton h-[190px] rounded-2xl" />
@@ -24137,12 +30108,12 @@ function PortfolioSection({
             type="button"
             className="relative grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface2)] text-[var(--dim)]"
             onClick={() => setAlertsOpen(true)}
-            aria-label={priceAlerts.length + indicatorAlerts.length > 0 ? `Alerts — ${priceAlerts.length + indicatorAlerts.length} active (${priceAlerts.length} price, ${indicatorAlerts.length} indicator), tap to manage` : "Alerts — none active, tap to view"}
+            aria-label={priceAlerts.length + indicatorAlerts.length + comboAlerts.length > 0 ? `Alerts — ${priceAlerts.length + indicatorAlerts.length + comboAlerts.length} active (${priceAlerts.length} price, ${indicatorAlerts.length} indicator, ${comboAlerts.length} combo), tap to manage` : "Alerts — none active, tap to view"}
           >
             <Icon name="bell" size={17} strokeWidth={2.2} />
-            {priceAlerts.length + indicatorAlerts.length > 0 ? (
+            {priceAlerts.length + indicatorAlerts.length + comboAlerts.length > 0 ? (
               <span className="mono absolute -top-1 -right-1 grid h-4 min-w-4 place-items-center rounded-full bg-[var(--gold)] px-0.5 text-[9px] font-bold text-[#1a1200]" aria-hidden>
-                {priceAlerts.length + indicatorAlerts.length}
+                {priceAlerts.length + indicatorAlerts.length + comboAlerts.length}
               </span>
             ) : null}
           </button>
@@ -24631,7 +30602,7 @@ function PortfolioSection({
         <BottomSheet
           label="My Levels"
           title="My Levels"
-          subtitle="Every live level you set on this chart — drawings, price alerts, limit orders, bracket and trailing-stop legs, and copied setup lines — nearest to live spot first. Tap a row to highlight its line on the chart; the × deletes or cancels it where that feature allows. Listing them moves no coins."
+          subtitle="Every live level and chart note on this chart — chart notes, drawings, price alerts, limit orders, bracket and trailing-stop legs, copied setup lines, and Pivot Points levels while they are on — nearest to live spot first. Tap a row to highlight its line on the chart (a note row opens its note); the × deletes or cancels it where that feature allows. Listing them moves no coins."
           onClose={() => setLevelsOpen(false)}
         >
           <p className="mono mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-3 text-[12px] leading-relaxed text-[var(--dim)]" role="status">
@@ -24646,9 +30617,35 @@ function PortfolioSection({
               "Live spot unavailable right now \u2014 levels listed without distances."
             )}
           </p>
+          {indSettings.pivotOn ? (
+            <p className="mono mt-3 rounded-2xl px-4 py-3 text-[12px] leading-relaxed" style={{ background: "rgba(56,189,248,0.10)", boxShadow: "inset 0 0 0 1px rgba(56,189,248,0.45)" }} role="status">
+              <span className="font-bold" style={{ color: "#7dd3fc" }}>{pivotLabel(indSettings)} Pivot Points</span>{" "}
+              {pivots ? (
+                <>
+                  <span className="text-[var(--dim)]">
+                    from the {pivotPeriodLine(pivots)} (UTC, not Detroit time), fixed
+                    for the current UTC {pivots.period === "daily" ? "day" : "week"}.
+                  </span>{" "}
+                  {levelsSpot != null && levelsSpot > 0 ? (
+                    <span className="font-bold text-[var(--text)]">{pivotPlainRead(pivots, levelsSpot)}</span>
+                  ) : null}{" "}
+                  <span className="text-[var(--dim)]">
+                    Display only — no pivot alerting is built in; set a price alert
+                    at a level to be pinged there.
+                  </span>
+                </>
+              ) : (
+                <span className="text-[var(--dim)]">
+                  {pivotLoading
+                    ? "loading the real Coinbase daily candles…"
+                    : "the prior UTC period's Coinbase daily candles aren't in the fetch right now, so no pivot levels are listed — nothing is invented."}
+                </span>
+              )}
+            </p>
+          ) : null}
           {myLevelRows.length === 0 ? (
             <p className="mt-3 rounded-2xl bg-[var(--surface2)] px-4 py-6 text-center text-sm text-[var(--dim)]">
-              No levels set — scrub the chart or tap Draw to add one.
+              No levels or notes set — scrub the chart and tap Note to pin one, or tap Draw to add a level.
             </p>
           ) : (
             <div className="mt-3 space-y-2">
@@ -24701,6 +30698,27 @@ function PortfolioSection({
                         ) : null}
                       </span>
                     </button>
+                    {row.alertToggle ? (
+                      <button
+                        type="button"
+                        disabled={row.alertToggle.busy}
+                        onClick={row.alertToggle.onToggle}
+                        aria-label={row.alertToggle.ariaLabel}
+                        aria-pressed={row.alertToggle.on}
+                        className="grid h-8 w-8 shrink-0 place-items-center rounded-full disabled:opacity-40"
+                        style={
+                          row.alertToggle.on
+                            ? { background: "var(--gold)", color: "#1a1200" }
+                            : {
+                                background: "var(--surface)",
+                                color: "var(--dim)",
+                                boxShadow: "inset 0 0 0 1px var(--border)",
+                              }
+                        }
+                      >
+                        <Icon name="bell" size={15} strokeWidth={2.2} />
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       disabled={row.busy}
@@ -24717,8 +30735,160 @@ function PortfolioSection({
             </div>
           )}
           <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
-            Distances are against the live Coinbase spot above and move as it moves · a trendline's price is its line extended to now · deleting a bracket leg cancels the whole bracket · deleting a setup line clears the copied setup
+            Distances are against the live Coinbase spot above and move as it moves · a trendline's price is its line extended to now · the bell on a drawing toggles its one-shot cross alert (counts toward your 3 price alerts) · deleting a drawing deletes its alert too · deleting a bracket leg cancels the whole bracket · deleting a setup line clears the copied setup · the × on a pivot row turns Pivot Points off · deleting a note removes its gold pin from the chart
           </p>
+        </BottomSheet>
+      ) : null}
+
+      {noteDraft ? (
+        <BottomSheet
+          label="Pin a note"
+          title="Pin a note"
+          subtitle="Your words, pinned to this candle as a gold pin. Notes are annotations only — no order is placed and no coins move."
+          onClose={() => setNoteDraft(null)}
+        >
+          <p className="mono mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-3 text-[12px] leading-relaxed text-[var(--dim)]" role="status">
+            Anchor{" "}
+            <span className="font-bold text-[var(--text)]">
+              {fmtDetroitDateTime(noteDraft.t)} ET · ${fmtPrice(noteDraft.price)}
+            </span>{" "}
+            · {chartNotes.length} of 10 notes used
+          </p>
+          <div className="mt-4">
+            <label className={labelCls} htmlFor="chart-note-text">
+              Your note — up to 80 characters
+            </label>
+            <textarea
+              id="chart-note-text"
+              {...FIELDS.createChartNote.text}
+              className={`${inputCls} min-h-20 resize-none`}
+              value={noteDraftText}
+              onChange={(e) => setNoteDraftText(e.target.value)}
+              placeholder="What do you see at this candle?"
+              aria-label="Note text, up to 80 characters"
+            />
+            <p
+              className="mono mt-1 text-right text-[11px]"
+              style={{ color: noteDraftText.trim().length > 80 ? "var(--red)" : "var(--faint)" }}
+            >
+              {noteDraftText.trim().length}/80
+            </p>
+          </div>
+          {noteError ? (
+            <p className="mt-2 text-sm font-semibold text-[var(--loss)]" role="alert">
+              {noteError}
+            </p>
+          ) : null}
+          <div className="mt-4 flex items-center gap-3">
+            <button
+              type="button"
+              className={`${primaryBtn} shrink-0 whitespace-nowrap`}
+              disabled={createNoteMut.isPending}
+              aria-label={`Save note pinned at ${fmtDetroitTime(noteDraft.t)} ET, $${fmtPrice(noteDraft.price)}`}
+              onClick={() =>
+                createNoteMut.mutate({
+                  anchorT: noteDraft.t,
+                  anchorPrice: noteDraft.price,
+                  text: noteDraftText,
+                })
+              }
+            >
+              {createNoteMut.isPending ? "Saving…" : "Save note"}
+            </button>
+            <button
+              type="button"
+              className={ghostBtn}
+              onClick={() => setNoteDraft(null)}
+            >
+              Cancel
+            </button>
+          </div>
+        </BottomSheet>
+      ) : null}
+
+      {openNote ? (
+        <BottomSheet
+          label="Chart note"
+          title="Chart note"
+          subtitle="Pinned to one candle — your words only. Notes place no orders and move no coins."
+          onClose={() => setNoteOpenId(null)}
+        >
+          <p className="mono mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-3 text-[12px] leading-relaxed text-[var(--dim)]" role="status">
+            Anchor{" "}
+            <span className="font-bold text-[var(--text)]">
+              {fmtDetroitDateTime(openNote.anchor_t)} ET · ${fmtPrice(openNote.anchor_price)}
+            </span>
+            <br />
+            {levelsSpot != null && levelsSpot > 0 ? (
+              <>
+                {levelsSpotIsLive ? "Live Coinbase spot" : "Chart last close (live spot loading)"}{" "}
+                <span className="font-bold text-[var(--text)]">${fmtPrice(levelsSpot)}</span>
+                {" · anchor "}
+                <span
+                  className="font-bold"
+                  style={{
+                    color:
+                      openNote.anchor_price >= levelsSpot
+                        ? "var(--accent)"
+                        : "var(--red)",
+                  }}
+                >
+                  {((openNote.anchor_price - levelsSpot) / levelsSpot) * 100 >= 0 ? "+" : "−"}
+                  {Math.abs(((openNote.anchor_price - levelsSpot) / levelsSpot) * 100).toFixed(2)}%
+                </span>{" "}
+                {openNote.anchor_price >= levelsSpot ? "above" : "below"} spot
+              </>
+            ) : (
+              "Live spot unavailable right now — distance not shown."
+            )}
+          </p>
+          <div className="mt-4">
+            <label className={labelCls} htmlFor="chart-note-edit-text">
+              Your note — up to 80 characters
+            </label>
+            <textarea
+              id="chart-note-edit-text"
+              {...FIELDS.updateChartNote.text}
+              className={`${inputCls} min-h-20 resize-none`}
+              value={noteEditText}
+              onChange={(e) => setNoteEditText(e.target.value)}
+              placeholder="What do you see at this candle?"
+              aria-label="Note text, up to 80 characters"
+            />
+            <p
+              className="mono mt-1 text-right text-[11px]"
+              style={{ color: noteEditText.trim().length > 80 ? "var(--red)" : "var(--faint)" }}
+            >
+              {noteEditText.trim().length}/80
+            </p>
+          </div>
+          {noteError ? (
+            <p className="mt-2 text-sm font-semibold text-[var(--loss)]" role="alert">
+              {noteError}
+            </p>
+          ) : null}
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              className={`${primaryBtn} shrink-0 whitespace-nowrap`}
+              disabled={updateNoteMut.isPending}
+              aria-label={`Save changes to this chart note pinned at ${fmtDetroitTime(openNote.anchor_t)} ET, $${fmtPrice(openNote.anchor_price)}`}
+              onClick={() =>
+                updateNoteMut.mutate({ id: openNote.id, text: noteEditText })
+              }
+            >
+              {updateNoteMut.isPending ? "Saving…" : "Save changes"}
+            </button>
+            <button
+              type="button"
+              className="rounded-full border border-[var(--border-strong)] bg-[var(--surface2)] px-4 py-2 text-sm font-semibold text-[var(--red)] disabled:opacity-40"
+              disabled={deleteNoteMut.isPending}
+              aria-label={`Delete this chart note pinned at ${fmtDetroitTime(openNote.anchor_t)} ET, $${fmtPrice(openNote.anchor_price)}`}
+              onClick={() => deleteNoteMut.mutate(openNote.id)}
+            >
+              {deleteNoteMut.isPending ? "Deleting…" : "Delete note"}
+            </button>
+          </div>
         </BottomSheet>
       ) : null}
 
@@ -24726,7 +30896,7 @@ function PortfolioSection({
         <BottomSheet
           label="Alerts"
           title="Alerts"
-          subtitle="One-shot BTC/USD alerts, checked while the app is open. Price alerts watch the live Coinbase spot price; indicator alerts watch the real Coinbase hourly candles, computed with the settings each alert was set with. An alert fires once, then clears itself."
+          subtitle="One-shot BTC/USD alerts, checked while the app is open. Price alerts watch the live Coinbase spot price — drawing-cross alerts watch spot against your ray or trendline's line price now. Indicator alerts watch the real Coinbase hourly candles, computed with the settings each alert was set with. Combo alerts need price AND RSI true at the same check. An alert fires once, then clears itself. No order is placed, no coins move."
           onClose={() => setAlertsOpen(false)}
         >
           <p className={`${labelCls} mt-5`}>Indicator alerts</p>
@@ -24776,15 +30946,182 @@ function PortfolioSection({
               ))}
             </div>
           )}
+          <p className={`${labelCls} mt-5`}>Combo alerts · price AND RSI</p>
+          <p className="mt-1 text-[12px] leading-snug text-[var(--dim)]">
+            Fires once only when <span className="font-bold text-[var(--text)]">both</span> are
+            true at the same check — live spot past your level AND RSI past its
+            line. Counts inside both caps above; no order, no coins.
+          </p>
+          {comboAlerts.length > 0 ? (
+            <div className="mt-2 space-y-2">
+              {comboAlerts.map((a) => {
+                const spot = levelsSpotIsLive ? levelsSpot : null;
+                const rsi = closedHourlyRsi(comboCandles, a.rsi_period);
+                const { priceMet, rsiMet } = comboConditions(a, spot, rsi);
+                return (
+                  <div
+                    key={a.id}
+                    className="flex items-center gap-3 rounded-2xl bg-[var(--surface2)] px-4 py-3"
+                  >
+                    <span
+                      className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[11px] font-black"
+                      style={{ background: "rgba(198,241,53,0.14)", color: "var(--accent)" }}
+                      aria-hidden
+                    >
+                      AND
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="mono text-sm font-bold break-words">
+                        {comboAlertLabel(a)}
+                      </p>
+                      <p className="mono text-[11px] leading-relaxed text-[var(--faint)]">
+                        Set {fmtDetroitTime(new Date(a.created_at).getTime() / 1000)} ET · RSI({a.rsi_period}) bound, even if yours changes
+                      </p>
+                      <p className="mono text-[11px] leading-relaxed font-semibold">
+                        <span style={{ color: priceMet ? "var(--accent)" : "var(--dim)" }}>
+                          Price {priceMet == null ? "waiting for live spot" : priceMet ? `met — live $${fmtPrice(spot ?? a.level)}` : `not met — live $${fmtPrice(spot ?? a.level)}`}
+                        </span>
+                        {" · "}
+                        <span style={{ color: rsiMet ? "var(--accent)" : "var(--dim)" }}>
+                          RSI({a.rsi_period}) {rsiMet == null ? "waiting for closed candles" : rsiMet ? `met — now ${(rsi ?? 0).toFixed(1)}` : `not met — now ${(rsi ?? 0).toFixed(1)}`}
+                        </span>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={deleteComboMut.isPending}
+                      onClick={() => deleteComboMut.mutate(a.id)}
+                      aria-label={`Delete combo alert: ${comboAlertLabel(a)}`}
+                      className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface)] text-[var(--red)] disabled:opacity-40"
+                      style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+                    >
+                      <Icon name="x" size={14} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+          <div className="mt-3 rounded-2xl bg-[var(--surface2)] px-4 py-3.5">
+            <p className="font-display text-sm font-extrabold">Set a combo alert</p>
+            <label className={`${labelCls} mt-3`} htmlFor="combo-level">
+              BTC price level (USD)
+            </label>
+            <input
+              id="combo-level"
+              className={inputCls}
+              inputMode="decimal"
+              value={comboLevel}
+              onChange={(e) => setComboLevel(e.target.value)}
+              placeholder={levelsSpot != null ? `Live spot $${fmtPrice(levelsSpot)}` : "e.g. 50000"}
+              aria-label="Combo alert BTC price level in dollars"
+            />
+            <div className="mt-2.5 grid grid-cols-2 gap-2" role="group" aria-label="Combo price direction">
+              {(["up", "down"] as const).map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setComboDirection(d)}
+                  aria-pressed={comboDirection === d}
+                  aria-label={`Price condition: BTC at or ${d === "up" ? "above" : "below"} the level`}
+                  className="rounded-full px-3 py-2 text-[12px] font-bold"
+                  style={
+                    comboDirection === d
+                      ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                      : { background: "var(--surface)", color: "var(--dim)", boxShadow: "inset 0 0 0 1px var(--border)" }
+                  }
+                >
+                  {d === "up" ? "▲ At or above" : "▼ At or below"}
+                </button>
+              ))}
+            </div>
+            <p className={`${labelCls} mt-3`}>
+              And RSI({indSettings.rsiPeriod}) — your live period, bound at set time
+            </p>
+            <div className="grid grid-cols-2 gap-2" role="group" aria-label="Combo RSI threshold">
+              {([30, 70] as const).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setComboThreshold(t)}
+                  aria-pressed={comboThreshold === t}
+                  aria-label={`RSI threshold ${t}`}
+                  className="rounded-full px-3 py-2 text-[12px] font-bold"
+                  style={
+                    comboThreshold === t
+                      ? { background: "var(--violet)", color: "#fff" }
+                      : { background: "var(--surface)", color: "var(--dim)", boxShadow: "inset 0 0 0 1px var(--border)" }
+                  }
+                >
+                  Crosses {t}
+                </button>
+              ))}
+            </div>
+            <div className="mt-2 grid grid-cols-2 gap-2" role="group" aria-label="Combo RSI direction">
+              {(["up", "down"] as const).map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setComboRsiDirection(d)}
+                  aria-pressed={comboRsiDirection === d}
+                  aria-label={`RSI condition: RSI(${indSettings.rsiPeriod}) at or ${d === "up" ? "above" : "below"} ${comboThreshold}`}
+                  className="rounded-full px-3 py-2 text-[12px] font-bold"
+                  style={
+                    comboRsiDirection === d
+                      ? { background: "var(--violet)", color: "#fff" }
+                      : { background: "var(--surface)", color: "var(--dim)", boxShadow: "inset 0 0 0 1px var(--border)" }
+                  }
+                >
+                  {d === "up" ? `▲ At or above ${comboThreshold}` : `▼ At or below ${comboThreshold}`}
+                </button>
+              ))}
+            </div>
+            <p className="mono mt-2.5 text-[11px] leading-relaxed text-[var(--faint)]">
+              RSI reads closed hourly candles at RSI({indSettings.rsiPeriod}) — changing your
+              chart period later won't change this alert. Both conditions must be
+              true at the same check.
+            </p>
+            {comboError ? (
+              <p className="mt-2 text-sm font-semibold text-[var(--loss)]" role="alert">
+                {comboError}
+              </p>
+            ) : null}
+            <button
+              type="button"
+              className={`${primaryBtn} mt-3 w-full`}
+              disabled={createComboMut.isPending}
+              aria-label={`Set combo alert: BTC at or ${comboDirection === "up" ? "above" : "below"} the level AND RSI(${indSettings.rsiPeriod}) at or ${comboRsiDirection === "up" ? "above" : "below"} ${comboThreshold}`}
+              onClick={() => {
+                const level = Number(comboLevel.replace(/[$,]/g, ""));
+                if (!Number.isFinite(level) || level <= 0) {
+                  setComboError("Enter a BTC price level above $0 first — nothing was set.");
+                  return;
+                }
+                setComboError("");
+                createComboMut.mutate({
+                  level,
+                  direction: comboDirection,
+                  rsiThreshold: comboThreshold,
+                  rsiDirection: comboRsiDirection,
+                  rsiPeriod: indSettings.rsiPeriod,
+                });
+              }}
+            >
+              {createComboMut.isPending ? "Setting…" : "Set combo alert"}
+            </button>
+          </div>
           <p className={`${labelCls} mt-5`}>Price alerts</p>
           {priceAlerts.length === 0 ? (
             <p className="mt-2 rounded-2xl bg-[var(--surface2)] px-4 py-4 text-sm text-[var(--dim)]">
               None set. Scrub the chart to a price, release, and tap{" "}
-              <span className="font-bold text-[var(--gold)]">+ Alert</span> to set one.
+              <span className="font-bold text-[var(--gold)]">+ Alert</span> to set one — or open Draw and tap{" "}
+              <span className="font-bold text-[var(--gold)]">Alert me</span> on a ray or trendline.
             </p>
           ) : (
             <div className="mt-2 space-y-2">
-              {priceAlerts.map((a) => (
+              {priceAlerts.map((a) => {
+                const lineNow = alertLineAt(a, Date.now() / 1000);
+                return (
                 <div
                   key={a.id}
                   className="flex items-center gap-3 rounded-2xl bg-[var(--surface2)] px-4 py-3"
@@ -24797,35 +31134,52 @@ function PortfolioSection({
                     }}
                     aria-hidden
                   >
-                    {a.direction === "up" ? "▲" : "▼"}
+                    {a.drawing_kind != null ? (
+                      <Icon name="pencil" size={15} strokeWidth={2.2} />
+                    ) : a.direction === "up" ? "▲" : "▼"}
                   </span>
                   <div className="min-w-0 flex-1">
                     <p className="mono text-sm font-bold break-words">
-                      ${fmtPrice(a.level)}{" "}
-                      <span className="text-[var(--dim)]">
-                        · crossing {a.direction}
-                      </span>
+                      {a.drawing_kind != null ? (
+                        <>
+                          {a.drawing_kind === "ray" ? "Ray" : "Trendline"} cross{" "}
+                          <span className="text-[var(--dim)]">
+                            · line at ${fmtPrice(lineNow)} now · crossing {a.direction}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          ${fmtPrice(a.level)}{" "}
+                          <span className="text-[var(--dim)]">
+                            · crossing {a.direction}
+                          </span>
+                        </>
+                      )}
                     </p>
-                    <p className="mono text-[11px] text-[var(--faint)]">
+                    <p className="mono text-[11px] leading-relaxed text-[var(--faint)]">
                       Set {fmtDetroitTime(new Date(a.created_at).getTime() / 1000)} ET
+                      {a.drawing_kind != null
+                        ? " · drawing alert — deleting the drawing deletes this too"
+                        : ""}
                     </p>
                   </div>
                   <button
                     type="button"
                     disabled={deleteAlertMut.isPending}
                     onClick={() => deleteAlertMut.mutate(a.id)}
-                    aria-label={`Delete alert: BTC crossing ${a.direction} through $${fmtPrice(a.level)}`}
+                    aria-label={a.drawing_kind != null ? `Delete ${drawingName(a.drawing_kind)} cross alert: BTC crossing ${a.direction} through its line at $${fmtPrice(lineNow)} now. The drawing stays` : `Delete alert: BTC crossing ${a.direction} through $${fmtPrice(a.level)}`}
                     className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface)] text-[var(--red)] disabled:opacity-40"
                     style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
                   >
                     <Icon name="x" size={14} />
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
           <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
-            Price alerts {priceAlerts.length} of 3 · Indicator alerts {indicatorAlerts.length} of 3 — each kind has its own max of 3 · deleting an alert means it never fires
+            Price alerts {priceAlerts.length + comboAlerts.length} of 3 used — drawing-cross and combo alerts count in this same 3 · Indicator alerts {indicatorAlerts.length + comboAlerts.length} of 3, their own max, combos count there too · deleting an alert means it never fires
           </p>
         </BottomSheet>
       ) : null}
@@ -24834,7 +31188,7 @@ function PortfolioSection({
         <BottomSheet
           label="Chart drawings"
           title="Draw on the chart"
-          subtitle="Horizontal rays and trendlines anchored to real candle closes, saved on your player card so they render at the same prices across 24H / 7D / 1M and survive reloads. Local chart job only — drawings place no orders and move no coins. Measure, Draw and scrub are mutually exclusive: arming a tool turns the others off."
+          subtitle="Horizontal rays and trendlines anchored to real candle closes, saved on your player card so they render at the same prices across 24H / 7D / 1M and survive reloads. Tap Alert me on a drawing for a one-shot ping when live spot crosses its line — it counts toward your 3 price alerts, places no order, and moves no coins. Measure, Draw and scrub are mutually exclusive: arming a tool turns the others off."
           onClose={() => setDrawOpen(false)}
         >
           <div className="mt-4 grid grid-cols-2 gap-2">
@@ -24863,52 +31217,99 @@ function PortfolioSection({
               </span>
             </button>
           </div>
+          <p className={`${labelCls} mt-5`}>Your drawings · {drawings.length} of 5 · alerts {priceAlerts.length} of 3 used</p>
           {drawError ? (
-            <p className="mt-3 rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5 text-sm leading-relaxed font-semibold" role="status">
+            <p className="mb-3 rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5 text-sm leading-relaxed font-semibold" role="status">
               {drawError}
             </p>
           ) : null}
-          <p className={`${labelCls} mt-5`}>Your drawings · {drawings.length} of 5</p>
           {drawings.length === 0 ? (
             <p className="rounded-2xl bg-[var(--surface2)] px-4 py-5 text-center text-sm text-[var(--dim)]">
               No drawings yet. Pick a tool above, then tap candles on the chart — anchors magnet to the real close.
             </p>
           ) : (
             <div className="space-y-2">
-              {drawings.map((d) => (
-                <div key={d.id} className="flex items-center gap-3 rounded-2xl bg-[var(--surface2)] px-4 py-3">
-                  <span
-                    className="mono grid h-9 w-9 shrink-0 place-items-center rounded-full text-[10px] font-bold text-white"
-                    style={{ background: "var(--violet)" }}
-                    aria-hidden
-                  >
-                    {d.kind === "ray" ? "RAY" : "TL"}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <p className="mono text-sm font-bold break-words">
-                      {d.kind === "ray"
-                        ? `Horizontal ray at $${fmtPrice(d.p1)}`
-                        : `Trendline $${fmtPrice(d.p1)} → $${fmtPrice(d.p2 ?? d.p1)}`}
-                    </p>
-                    <p className="mono text-[11px] leading-relaxed text-[var(--faint)]">
-                      {d.kind === "ray"
-                        ? `Anchored ${fmtDetroitTime(d.t1)} ET`
-                        : `Anchored ${fmtDetroitTime(d.t1)} ET → ${fmtDetroitTime(d.t2 ?? d.t1)} ET`}{" "}
-                      · tap its tag on the chart to delete
-                    </p>
+              {drawings.map((d) => {
+                const lineNow = drawingLineAt(d, Date.now() / 1000);
+                const alert = priceAlerts.find((a) => a.drawing_id === d.id);
+                const spot = levelsSpot;
+                const sideCopy = alert
+                  ? `Alert on · fires once on a cross ${alert.direction} through the line, then clears`
+                  : spot != null && Math.abs(spot - lineNow) >= 0.01
+                    ? `${levelsSpotIsLive ? "Live spot" : "Chart last close"} $${fmtPrice(spot)} is ${spot < lineNow ? "below" : "above"} the line — Alert me fires on a cross ${spot < lineNow ? "up" : "down"}`
+                    : spot != null
+                      ? `Spot $${fmtPrice(spot)} is sitting on the line — wait for it to move off before arming`
+                      : "Live spot loading — direction auto-sets from spot when you tap Alert me";
+                return (
+                <div key={d.id} className="rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                  <div className="flex items-center gap-3">
+                    <span
+                      className="mono grid h-9 w-9 shrink-0 place-items-center rounded-full text-[10px] font-bold text-white"
+                      style={{ background: "var(--violet)" }}
+                      aria-hidden
+                    >
+                      {d.kind === "ray" ? "RAY" : "TL"}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="mono text-sm font-bold break-words">
+                        {d.kind === "ray"
+                          ? `Horizontal ray at $${fmtPrice(d.p1)}`
+                          : `Trendline $${fmtPrice(d.p1)} → $${fmtPrice(d.p2 ?? d.p1)}`}
+                      </p>
+                      <p className="mono text-[11px] leading-relaxed text-[var(--faint)]">
+                        {d.kind === "ray"
+                          ? `Anchored ${fmtDetroitTime(d.t1)} ET`
+                          : `Anchored ${fmtDetroitTime(d.t1)} ET → ${fmtDetroitTime(d.t2 ?? d.t1)} ET`}{" "}
+                        · tap its tag on the chart to delete
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={deleteDrawingMut.isPending}
+                      onClick={() => deleteDrawingMut.mutate(d.id)}
+                      aria-label={`Delete ${d.kind === "ray" ? `horizontal ray at $${fmtPrice(d.p1)}` : `trendline through $${fmtPrice(d.p1)} and $${fmtPrice(d.p2 ?? d.p1)}`}${alert ? " and its cross alert" : ""}`}
+                      className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface)] text-[var(--red)] disabled:opacity-40"
+                      style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+                    >
+                      <Icon name="x" size={14} />
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    disabled={deleteDrawingMut.isPending}
-                    onClick={() => deleteDrawingMut.mutate(d.id)}
-                    aria-label={`Delete ${d.kind === "ray" ? `horizontal ray at $${fmtPrice(d.p1)}` : `trendline through $${fmtPrice(d.p1)} and $${fmtPrice(d.p2 ?? d.p1)}`}`}
-                    className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--surface)] text-[var(--red)] disabled:opacity-40"
-                    style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
-                  >
-                    <Icon name="x" size={14} />
-                  </button>
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-2.5">
+                    <p className="mono min-w-0 flex-1 text-[11px] leading-relaxed text-[var(--dim)]">
+                      <span className="font-bold text-[var(--text)]">
+                        Line at ${fmtPrice(lineNow)} now
+                      </span>{" "}
+                      · {sideCopy} · {priceAlerts.length} of 3 alerts used
+                    </p>
+                    <button
+                      type="button"
+                      disabled={toggleDrawingAlertMut.isPending}
+                      onClick={() => toggleDrawingAlertMut.mutate(d.id)}
+                      aria-pressed={alert != null}
+                      aria-label={alert
+                        ? `Alert me is on for this ${drawingName(d.kind)} — crossing ${alert.direction} through its line at $${fmtPrice(lineNow)} now. Tap to turn the alert off; the drawing stays`
+                        : `Alert me — turn on a one-shot cross alert for this ${drawingName(d.kind)}, line at $${fmtPrice(lineNow)} now. ${sideCopy}. Counts toward your 3 price alerts (${priceAlerts.length} of 3 used)`}
+                      className="mono flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-black disabled:opacity-40"
+                      style={alert
+                        ? { background: "var(--gold)", color: "#1a1200" }
+                        : {
+                            background: "var(--surface)",
+                            color: "var(--gold)",
+                            boxShadow: "inset 0 0 0 1px var(--gold)",
+                          }}
+                    >
+                      <Icon name="bell" size={13} strokeWidth={2.4} />
+                      {alert ? `Alert on · ${alert.direction === "up" ? "▲" : "▼"}` : "Alert me"}
+                    </button>
+                  </div>
                 </div>
-              ))}
+                );
+              })}
+              {drawError && drawings.length >= 3 ? (
+                <p aria-hidden className="rounded-2xl bg-[var(--surface2)] px-3.5 py-2.5 text-sm leading-relaxed font-semibold">
+                  {drawError}
+                </p>
+              ) : null}
               <button
                 type="button"
                 disabled={clearDrawingsMut.isPending}
@@ -24922,7 +31323,7 @@ function PortfolioSection({
             </div>
           )}
           <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
-            Max 5 drawings · anchors are time + price, so lines hold their prices on every range · drawings place no orders and move no coins
+            Max 5 drawings · anchors are time + price, so lines hold their prices on every range · a trendline alert watches its line price as it moves with time · deleting a drawing deletes its alert too · drawings and their alerts place no orders and move no coins
           </p>
         </BottomSheet>
       ) : null}
@@ -25359,6 +31760,18 @@ function PortfolioSection({
                     <span className="mono text-sm font-bold">
                       {chartRead.adx != null
                         ? `${chartRead.adx.value.toFixed(1)} — ${chartRead.adx.value < 20 ? "chop, no real trend" : chartRead.adx.value < 25 ? "trend forming, unproven" : "real trend"} · +DI ${chartRead.adx.plusDi.toFixed(1)} / −DI ${chartRead.adx.minusDi.toFixed(1)}`
+                        : vwapLoading
+                          ? "loading hourly candles…"
+                          : "unavailable — not enough closed hourly candles"}
+                    </span>
+                  </div>
+                ) : null}
+                {indSettings.structureOn ? (
+                  <div className="flex items-baseline justify-between gap-2 rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                    <span className="mono shrink-0 text-sm font-bold" style={{ color: "#7dd3fc" }}>{structureLabel(indSettings)}</span>
+                    <span className="mono min-w-0 text-sm font-bold">
+                      {chartRead.structure != null
+                        ? chartRead.structure.readLine
                         : vwapLoading
                           ? "loading hourly candles…"
                           : "unavailable — not enough closed hourly candles"}
@@ -26214,6 +32627,71 @@ function PortfolioSection({
         />
       ) : null}
 
+      {markerCluster ? (
+        <BottomSheet
+          label="Clustered trades"
+          title={`${markerCluster.length} trades here`}
+          subtitle="BTC/USD · clustered on the chart — tap one for its Coach's Review"
+          onClose={() => setMarkerCluster(null)}
+        >
+          <div className="mt-4 space-y-2">
+            {markerCluster.map((m) => (
+              <button
+                key={m.tradeId}
+                type="button"
+                aria-label={`${tradeMarkerName(m)} — open its Coach's Review`}
+                onClick={() => {
+                  setMarkerCluster(null);
+                  setCoachTarget(
+                    m.side === "sell"
+                      ? { sellId: m.tradeId }
+                      : { buyId: m.tradeId },
+                  );
+                }}
+                className="flex w-full items-center gap-3 rounded-2xl bg-[var(--surface2)] px-4 py-3 text-left"
+              >
+                <span
+                  aria-hidden
+                  className="mono grid h-8 w-8 shrink-0 place-items-center rounded-full text-xs font-black"
+                  style={{
+                    background:
+                      m.side === "buy" ? "var(--accent)" : "var(--red)",
+                    color: m.side === "buy" ? "var(--accent-ink)" : "#ffffff",
+                    boxShadow: m.open
+                      ? "inset 0 0 0 2px #ffffff"
+                      : undefined,
+                  }}
+                >
+                  {m.side === "buy" ? "B" : "S"}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="mono block text-sm font-bold break-words">
+                    {m.side === "buy" ? "Buy" : "Sell"}{" "}
+                    {Math.round(m.coins).toLocaleString("en-US")} coins @ $
+                    {fmtPrice(m.price)}
+                    {m.open ? (
+                      <span className="ml-2 rounded-full bg-[var(--surface)] px-1.5 py-px text-[10px] font-black text-[var(--accent)]">
+                        OPEN
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="mono mt-0.5 block text-[11px] leading-snug break-words text-[var(--dim)]">
+                    {fmtDetroitTime(m.atMs / 1000)} ET
+                  </span>
+                </span>
+                <Icon name="chevron" size={14} className="shrink-0 text-[var(--faint)]" />
+              </button>
+            ))}
+          </div>
+          <p className="mono mt-4 text-[10px] leading-relaxed text-[var(--faint)]">
+            These fills sit too close together to label separately at
+            this range — the chart clusters them into one ×
+            {markerCluster.length} marker. Reading them moves no
+            coins.
+          </p>
+        </BottomSheet>
+      ) : null}
+
       {coachTarget ? (
         <CoachReviewSheet
           target={coachTarget}
@@ -26235,8 +32713,17 @@ function PortfolioSection({
           supertrendLoading={vwapLoading}
           cloud={cloud}
           cloudLoading={vwapLoading}
+          pivots={pivots}
+          pivotLoading={pivotLoading}
+          structure={structure}
+          structureLoading={vwapLoading}
+          donchian={donchian}
+          donchianLoading={vwapLoading}
+          spot={livePrice ?? null}
           adx={adx}
           adxLoading={vwapLoading}
+          obv={obv}
+          obvLoading={vwapLoading}
           focus={indFocus}
           saving={saveIndMut.isPending}
           error={indError}
@@ -26944,7 +33431,9 @@ function BottomSheet({
 type DetailSheet =
   | { kind: "room"; room: RoomDef; origin: SheetOriginRect | null }
   | { kind: "player"; row: StandingRow }
-  | { kind: "scout"; rivalName: string }
+  | { kind: "scout"; rivalName: string; returnTo?: "headToHead" }
+  | { kind: "headToHead" }
+  | { kind: "buyHold" }
   | { kind: "badge"; badge: Badge }
   | { kind: "trophy"; trophy: Trophy }
   | { kind: "quests" }
@@ -26963,12 +33452,18 @@ type DetailSheet =
   | { kind: "records" }
   | { kind: "season" }
   | { kind: "replay" }
+  | { kind: "rush" }
   | { kind: "gauntlet" }
   | { kind: "orderbook" }
   | { kind: "roadback" }
+  | { kind: "allocation" }
   | { kind: "division" }
   | { kind: "weekRecap" }
-  | { kind: "briefing" };
+  | { kind: "briefing" }
+  | { kind: "nextup" }
+  | { kind: "year" }
+  | { kind: "skills" }
+  | { kind: "journal" };
 
 // One line of a recent-duels list: opponent (or the room's stakes),
 // when, and how it stands — all from the stored duel record.
@@ -27808,6 +34303,56 @@ function fmtScore(n: number): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(1);
 }
 
+// The ONE head-to-head derivation, shared by the Tale of the Tape
+// and the League Head-to-Head Matrix — same numbers, never a second
+// formula. Finished duels only: voids and live rooms are counted
+// separately and named as excluded, never as results. Net coins: a
+// win nets the bot's matched escrow, a loss costs your wager.
+function headToHead(duels: State["duels"], rivalName: string) {
+  const nameKey = rivalName.trim().toLowerCase();
+  const vsAll = duels.filter(
+    (d) => d.opponent.trim().toLowerCase() === nameKey,
+  );
+  const meetings = vsAll
+    .filter((d) => d.status === "completed")
+    .sort((a, b) => a.id - b.id);
+  const wins = meetings.filter((d) => d.winner === "you").length;
+  const losses = meetings.length - wins;
+  const netCoins = meetings.reduce(
+    (s, d) => s + (d.winner === "you" ? d.opponent_escrow : -d.wager),
+    0,
+  );
+  const last = meetings[meetings.length - 1];
+  // Current streak vs this rival, from the latest meeting backwards.
+  let streak = 0;
+  let streakWon: boolean | null = null;
+  for (let i = meetings.length - 1; i >= 0; i--) {
+    const won = meetings[i]?.winner === "you";
+    if (streakWon === null) {
+      streakWon = won;
+      streak = 1;
+    } else if (won === streakWon) {
+      streak += 1;
+    } else {
+      break;
+    }
+  }
+  return {
+    vsAll,
+    meetings,
+    wins,
+    losses,
+    netCoins,
+    last,
+    streak,
+    streakWon,
+    voidCount: vsAll.filter((d) => d.status === "void").length,
+    liveRoom: vsAll.find(
+      (d) => d.status === "open" || d.status === "active",
+    ),
+  };
+}
+
 function ScoutSheet({
   rivalName,
   handle,
@@ -27837,26 +34382,11 @@ function ScoutSheet({
 }) {
   const [error, setError] = useState("");
   const rival = RIVALS.find((r) => r.name === rivalName);
-  const nameKey = rivalName.trim().toLowerCase();
-  const vsAll = duels.filter(
-    (d) => d.opponent.trim().toLowerCase() === nameKey,
-  );
-  // Finished meetings, oldest first — the head-to-head record.
-  const meetings = vsAll
-    .filter((d) => d.status === "completed")
-    .sort((a, b) => a.id - b.id);
+  // Finished meetings, oldest first — the head-to-head record, from
+  // the shared derivation the Head-to-Head Matrix also reads.
+  const { vsAll, meetings, wins, losses, netCoins, last, voidCount, liveRoom } =
+    headToHead(duels, rivalName);
   const met = meetings.length > 0;
-  const last = meetings[meetings.length - 1];
-  const wins = meetings.filter((d) => d.winner === "you").length;
-  const losses = meetings.length - wins;
-  const netCoins = meetings.reduce(
-    (s, d) => s + (d.winner === "you" ? d.opponent_escrow : -d.wager),
-    0,
-  );
-  const voidCount = vsAll.filter((d) => d.status === "void").length;
-  const liveRoom = vsAll.find(
-    (d) => d.status === "open" || d.status === "active",
-  );
   // Recent form, oldest → latest: yours across every finished duel,
   // the rival's from your meetings (their only duels on record).
   const yourForm: Array<"W" | "L"> = duels
@@ -28497,6 +35027,162 @@ function LeagueActivitySheet({
         For you and the bot rivals alike, derived from the same records the
         standings, the trophy shelf, and the streak already read. Nothing here
         is posted or shared — it's your league's own wire.
+      </p>
+    </BottomSheet>
+  );
+}
+
+// ---------- head-to-head matrix sheet (League — Head-to-head row) ----------
+// Every rivalry at a glance: you vs each of the 6 bot rivals — W–L,
+// net coins head-to-head, current streak vs that rival, and the
+// last meeting. Read-only from finished duels only, through the
+// SAME headToHead derivation the Tale of the Tape reads, so the
+// matrix and the tape can never disagree. First-meeting rows read
+// "No meetings yet" — never zero-filled. Void/live duels are named
+// as excluded. No bot-vs-bot rows: bots only ever duel you. Tapping
+// a row opens that rival's Tale of the Tape.
+function HeadToHeadSheet({
+  duels,
+  onClose,
+  onOpenScout,
+}: {
+  duels: State["duels"];
+  onClose: () => void;
+  onOpenScout: (name: string) => void;
+}) {
+  const rows = RIVALS.map((r) => ({ rival: r, h: headToHead(duels, r.name) }));
+  const lead = rows.filter((x) => x.h.wins > x.h.losses).length;
+  const behind = rows.filter((x) => x.h.wins < x.h.losses).length;
+  const tied = rows.filter(
+    (x) => x.h.meetings.length > 0 && x.h.wins === x.h.losses,
+  ).length;
+  const unmet = rows.filter((x) => x.h.meetings.length === 0).length;
+  return (
+    <BottomSheet
+      label="Head-to-head matrix — every rivalry at a glance"
+      title="Head-to-head"
+      subtitle={`You vs the ${RIVALS.length} bot rivals · finished duels only`}
+      onClose={onClose}
+    >
+      <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+        <p className="font-display text-lg leading-tight font-black">
+          You lead {lead} of {RIVALS.length} rivalries
+        </p>
+        <p className="mono mt-1 text-[12px] leading-snug font-semibold text-[#d8cff7]">
+          {behind} behind · {tied} tied · {unmet} not met yet. Net coins:
+          a win nets the bot's matched escrow, a loss costs your wager —
+          the Tale of the Tape's own math. Tap a rival for their full
+          Tale of the Tape.
+        </p>
+      </div>
+      <div className="mt-4 flex flex-col gap-2.5">
+        {rows.map(({ rival, h }) => {
+          const met = h.meetings.length > 0;
+          const excluded = [
+            h.voidCount > 0
+              ? `${h.voidCount} void duel${h.voidCount === 1 ? "" : "s"} excluded`
+              : null,
+            h.liveRoom ? "1 live duel excluded — not finished yet" : null,
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          return (
+            <button
+              key={rival.name}
+              type="button"
+              onClick={() => onOpenScout(rival.name)}
+              aria-label={
+                met
+                  ? `Open the Tale of the Tape vs ${rival.name} (BOT) — you ${h.wins} wins, ${h.losses} losses, net ${h.netCoins} coins head-to-head, ${h.streakWon ? `won the last ${h.streak}` : `lost the last ${h.streak}`} against them`
+                  : `Open the Tale of the Tape vs ${rival.name} (BOT) — no meetings yet`
+              }
+              className="w-full rounded-2xl border border-[var(--border)] bg-[var(--surface2)] p-3.5 text-left"
+            >
+              <span className="flex items-center gap-3">
+                <AvatarFace
+                  avatarId={botAvatarId(rival.name)}
+                  ring={botRingHex(rival.name)}
+                  size={40}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="font-display block text-sm leading-tight font-extrabold break-words">
+                    {rival.name}{" "}
+                    <span className="mono rounded-full bg-[var(--surface3)] px-1.5 py-0.5 align-middle text-[9px] font-bold text-[var(--dim)] uppercase">
+                      BOT
+                    </span>
+                  </span>
+                  <span className="mono mt-0.5 block text-[11px] font-semibold text-[var(--dim)]">
+                    {rival.style}
+                  </span>
+                </span>
+                {met ? (
+                  <span className="shrink-0 text-right">
+                    <span className="mono font-display block text-lg leading-none font-black">
+                      {h.wins}W – {h.losses}L
+                    </span>
+                    <span
+                      className="mono mt-1 block text-[11px] font-bold"
+                      style={{
+                        color:
+                          h.netCoins > 0
+                            ? "var(--gold)"
+                            : h.netCoins < 0
+                              ? "var(--red)"
+                              : "var(--dim)",
+                      }}
+                    >
+                      {h.netCoins > 0 ? "+" : ""}
+                      {h.netCoins.toLocaleString()} coins
+                    </span>
+                  </span>
+                ) : (
+                  <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--dim)]">
+                    No meetings yet
+                  </span>
+                )}
+                <Icon
+                  name="chevron"
+                  size={16}
+                  className="shrink-0 text-[var(--faint)]"
+                />
+              </span>
+              {met && h.last ? (
+                <span className="mono mt-2.5 block text-[11px] leading-snug font-semibold text-[var(--dim)]">
+                  <span
+                    style={{
+                      color: h.streakWon ? "var(--accent)" : "var(--red)",
+                    }}
+                  >
+                    {h.streakWon
+                      ? `Won the last ${h.streak} vs ${rival.name}`
+                      : `Lost the last ${h.streak} vs ${rival.name}`}
+                  </span>
+                  {" · Last meeting: "}
+                  {h.last.winner === "you"
+                    ? "you won"
+                    : `${rival.name} won`}{" "}
+                  {h.last.your_points != null && h.last.opp_points != null
+                    ? `${fmtPoints(h.last.your_points)}–${fmtPoints(h.last.opp_points)} pts`
+                    : h.last.your_score != null && h.last.opp_score != null
+                      ? `${fmtScore(h.last.your_score)}–${fmtScore(h.last.opp_score)}`
+                      : ""}
+                  {" · "}
+                  {fmtDate(h.last.completed_at ?? h.last.created_at)}
+                  {excluded ? ` · ${excluded}` : ""}
+                </span>
+              ) : excluded ? (
+                <span className="mono mt-2.5 block text-[11px] leading-snug font-semibold text-[var(--dim)]">
+                  {excluded} — no finished meeting on the record.
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+      <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
+        Finished duels only — void and live duels never count as
+        results. Bots only ever duel you, so there are no bot-vs-bot
+        rows to invent. Reading this sheet moves no coins.
       </p>
     </BottomSheet>
   );
@@ -29744,6 +36430,177 @@ function WeekRecapSheet({
 // which is derived from the real trades / duels / claims record —
 // claiming and buying a freeze are server actions that move real
 // coins through the wallet ledger.
+
+// ---------- Where your coins are (Home hero tap) ----------
+// The allocation sheet: free coins / BTC position at the live
+// Coinbase spot / own coins escrowed in live duels. The slices
+// are the exact derivations the hero total uses (position slice
+// rounded to 0.1 coin, the rest whole coins), so the printed
+// math reconciles to the hero to the coin. Zeros show as zero.
+// Tapping a slice goes to its detail and moves nothing.
+function AllocationSheet({
+  freeCoins,
+  qty,
+  avgCost,
+  markPrice,
+  markIsLive,
+  markAsOf,
+  escrowCoins,
+  escrowDuels,
+  onClose,
+  onGoTrade,
+  onGoBattle,
+  onFreeTap,
+}: {
+  freeCoins: number;
+  qty: number;
+  avgCost: number;
+  markPrice: number | null;
+  markIsLive: boolean;
+  markAsOf: string;
+  escrowCoins: number;
+  escrowDuels: Array<{ id: number; opponent: string; wager: number; bounty: number; status: string }>;
+  onClose: () => void;
+  onGoTrade: () => void;
+  onGoBattle: () => void;
+  onFreeTap: () => void;
+}) {
+  const round1 = (n: number) => Math.round(n * 10) / 10;
+  const fmt1 = (n: number) =>
+    n.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const positionCoins = markPrice != null ? round1(qty * markPrice) : 0;
+  const costCoins = round1(qty * avgCost);
+  const unrealized = round1(positionCoins - costCoins);
+  const total = round1(freeCoins + positionCoins + escrowCoins);
+  const pct = (n: number) => (total > 0 ? (n / total) * 100 : 0);
+  const sliceRow =
+    "flex w-full items-center gap-3 rounded-2xl bg-[var(--surface2)] px-4 py-3.5 text-left";
+  return (
+    <BottomSheet
+      label="Where your coins are"
+      title="Where your coins are"
+      subtitle="Every coin you own, in three places — the slices add up to your Home total exactly."
+      onClose={onClose}
+    >
+      <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+        <p className="mono text-[11px] font-bold tracking-[0.18em] text-[#c9bdf5] uppercase">
+          Your total
+        </p>
+        <p className="font-display mt-1 text-4xl leading-none font-black">
+          {Math.round(total).toLocaleString()}{" "}
+          <span className="text-base font-extrabold text-[var(--dim)]">coins</span>
+        </p>
+        <p className="mono mt-2 text-[12px] leading-relaxed font-semibold text-[#d8cff7]">
+          {freeCoins.toLocaleString()} free + {fmt1(positionCoins)} in BTC +{" "}
+          {escrowCoins.toLocaleString()} in duels = {fmt1(total)} coins
+        </p>
+        <div
+          className="mt-3 flex h-2.5 overflow-hidden rounded-full bg-[var(--surface3)]"
+          aria-hidden
+        >
+          <span style={{ width: `${pct(freeCoins)}%`, background: "var(--accent)" }} />
+          <span style={{ width: `${pct(positionCoins)}%`, background: "var(--gold)" }} />
+          <span style={{ width: `${pct(escrowCoins)}%`, background: "var(--violet)" }} />
+        </div>
+        <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--faint)]">
+          {markPrice != null
+            ? `${markIsLive ? "Live mark" : "Last stored mark"}: BTC $${fmtPrice(markPrice)} · as of ${markAsOf}`
+            : "No BTC position to mark — the position slice is honestly zero."}
+        </p>
+      </div>
+
+      <div className="mt-3 flex flex-col gap-2.5">
+        <button
+          type="button"
+          className={sliceRow}
+          onClick={onFreeTap}
+          aria-label={
+            freeCoins < 100
+              ? `Free coins: ${freeCoins}. Under the 100-coin Gauntlet line — tap for Road Back and every way to earn.`
+              : `Free coins: ${freeCoins}. Tap for quests and ways to earn more.`
+          }
+        >
+          <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: "var(--accent)" }} aria-hidden />
+          <span className="min-w-0 flex-1">
+            <span className="font-display block text-[15px] font-extrabold">Free coins</span>
+            <span className="mono mt-0.5 block text-[11px] font-semibold text-[var(--dim)]">
+              {freeCoins < 100
+                ? `${100 - freeCoins} short of the 100 Gauntlet line — tap for Road Back`
+                : "In your wallet, ready to trade or escrow"}
+            </span>
+          </span>
+          <span className="mono shrink-0 text-lg font-black">{freeCoins.toLocaleString()}</span>
+          <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+        </button>
+
+        <button
+          type="button"
+          className={sliceRow}
+          onClick={onGoTrade}
+          aria-label={
+            qty > 0
+              ? `BTC position: ${qty} BTC, ${fmt1(costCoins)} coins at cost, worth ${fmt1(positionCoins)} coins at the ${markIsLive ? "live" : "last stored"} mark, unrealized ${unrealized >= 0 ? "plus" : "minus"} ${fmt1(Math.abs(unrealized))} coins. Tap to open Trade.`
+              : "BTC position: 0 coins — no position open. Tap to open Trade."
+          }
+        >
+          <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: "var(--gold)" }} aria-hidden />
+          <span className="min-w-0 flex-1">
+            <span className="font-display block text-[15px] font-extrabold">BTC position</span>
+            <span className="mono mt-0.5 block text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+              {qty > 0 ? (
+                <>
+                  {qty.toFixed(8).replace(/0+$/, "").replace(/\.$/, "")} BTC · {fmt1(costCoins)} coins at cost
+                  (avg ${fmtPrice(avgCost)}) ·{" "}
+                  <span style={{ color: unrealized >= 0 ? "var(--gain)" : "var(--loss)" }}>
+                    unrealized {unrealized >= 0 ? "+" : "−"}{fmt1(Math.abs(unrealized))} coins
+                  </span>
+                </>
+              ) : (
+                "No position open — 0 BTC, 0 coins at cost, 0 unrealized"
+              )}
+            </span>
+          </span>
+          <span className="mono shrink-0 text-lg font-black">{fmt1(positionCoins)}</span>
+          <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+        </button>
+
+        <button
+          type="button"
+          className={sliceRow}
+          onClick={onGoBattle}
+          aria-label={
+            escrowCoins > 0
+              ? `Coins in live duels: ${escrowCoins} escrowed across ${escrowDuels.length} duel${escrowDuels.length === 1 ? "" : "s"}. Tap to open Battle.`
+              : "Coins in live duels: 0 — nothing escrowed. Tap to open Battle."
+          }
+        >
+          <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: "var(--violet)" }} aria-hidden />
+          <span className="min-w-0 flex-1">
+            <span className="font-display block text-[15px] font-extrabold">Coins in live duels</span>
+            <span className="mono mt-0.5 block text-[11px] leading-relaxed font-semibold text-[var(--dim)]">
+              {escrowDuels.length > 0
+                ? escrowDuels
+                    .map(
+                      (d) =>
+                        `vs ${d.opponent}: ${d.wager}${d.bounty > 0 ? ` + ${d.bounty} bounty` : ""} (${d.status})`,
+                    )
+                    .join(" · ")
+                : "Nothing escrowed right now"}
+            </span>
+          </span>
+          <span className="mono shrink-0 text-lg font-black">{escrowCoins.toLocaleString()}</span>
+          <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+        </button>
+      </div>
+
+      <p className="mt-4 text-xs leading-relaxed text-[var(--faint)]">
+        Escrowed coins are still yours until the duel settles — that's why they
+        count in your total. Tapping a slice only opens its screen; nothing here
+        moves coins.
+      </p>
+    </BottomSheet>
+  );
+}
 
 // ---------- Pattern Hunter — daily chart quiz (Home) ----------
 // Three rounds a day, each a real historical BTC/USD snippet from
@@ -31749,6 +38606,588 @@ function ReplaySheet({
   );
 }
 
+// ---------- Pattern Rush 60s sheet (Home) ----------
+// One full-screen sheet, three states: intro (the exact rule,
+// bests, scored vs practice-only), the live run (12 shown candles,
+// one tap per read, reveal flash, next window dealt by the
+// server), and the end screen. The server owns the windows, the
+// clock, grading, bests, and the once-a-day XP credit — this sheet
+// only shows the 12 candles it was dealt and sends taps; reveal
+// candles arrive only inside the answer response, never before.
+// Closing or quitting mid-run quits server-side: nothing scores,
+// no XP, bests stand. Reduced motion: the reveal is a static swap
+// with the verdict in text — nothing depends on animation.
+
+type RushShownCandle = RushRun["shown"][number];
+type RushLastRead = NonNullable<RushRun["last_read"]>;
+
+function RushChart({
+  shown,
+  reveal,
+}: {
+  shown: RushShownCandle[];
+  reveal?: RushLastRead["reveal"];
+}) {
+  const hasReveal = reveal != null && reveal.length > 0;
+  const all: RushShownCandle[] = hasReveal ? [...shown, ...reveal] : shown;
+  if (all.length === 0) return null;
+  const W = 340;
+  const H = 196;
+  const PAD = 6;
+  const min = Math.min(...all.map((c) => c.low));
+  const max = Math.max(...all.map((c) => c.high));
+  const span = max - min || 1;
+  const step = (W - PAD * 2) / 15; // fixed 15-slot grid: cut never jumps
+  const x = (i: number) => PAD + (i + 0.5) * step;
+  const y = (v: number) => PAD + (1 - (v - min) / span) * (H - PAD * 2);
+  const bw = Math.max(4, step * 0.62);
+  return (
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      className="w-full"
+      role="img"
+      aria-label={
+        hasReveal
+          ? "BTC/USD hourly candles with the three hours after the cut revealed past the gold line"
+          : "BTC/USD hourly candles, right edge cut off — call what happened next"
+      }
+    >
+      {all.map((c, i) => {
+        const up = c.close >= c.open;
+        const color = up ? "var(--accent)" : "var(--red)";
+        const inReveal = hasReveal && i >= shown.length;
+        return (
+          <g key={i} opacity={inReveal ? 0.55 : 1}>
+            <line
+              x1={x(i)}
+              x2={x(i)}
+              y1={y(c.high)}
+              y2={y(c.low)}
+              stroke={color}
+              strokeWidth={1.4}
+            />
+            <rect
+              x={x(i) - bw / 2}
+              y={y(Math.max(c.open, c.close))}
+              width={bw}
+              height={Math.max(2, Math.abs(y(c.open) - y(c.close)))}
+              fill={color}
+              rx={1}
+            />
+          </g>
+        );
+      })}
+      <line
+        x1={x(shown.length - 1) + step / 2}
+        x2={x(shown.length - 1) + step / 2}
+        y1={4}
+        y2={H - 4}
+        stroke="var(--gold)"
+        strokeWidth={1.4}
+        strokeDasharray="4 3"
+      />
+      <text x={PAD} y={H - 2} fill="var(--faint)" fontSize={8.5} fontFamily="var(--font-mono)">
+        ${fmtPrice(min)}
+      </text>
+      <text
+        x={W - PAD}
+        y={11}
+        textAnchor="end"
+        fill="var(--faint)"
+        fontSize={8.5}
+        fontFamily="var(--font-mono)"
+      >
+        ${fmtPrice(max)}
+      </text>
+    </svg>
+  );
+}
+
+function RushSheet({
+  status,
+  onClose,
+  onChanged,
+}: {
+  status: RushStatus | null;
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  const reduced = usePrefersReducedMotion();
+  const [run, setRun] = useState<RushRun | null>(null);
+  const [reveal, setReveal] = useState<{
+    shown: RushShownCandle[];
+    lastRead: RushLastRead;
+  } | null>(null);
+  const [error, setError] = useState("");
+  const [answering, setAnswering] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const offsetRef = useRef(0); // server_now − device_now, refreshed per response
+  const finishSentRef = useRef(false);
+  const runRef = useRef<RushRun | null>(null);
+  runRef.current = run;
+
+  const adopt = (r: RushRun) => {
+    offsetRef.current = r.server_now_ms - Date.now();
+    setRun(r);
+  };
+
+  const startMut = useMutation({
+    mutationFn: () => api.startRush({}),
+    onSuccess: (r) => {
+      if (r.ok && r.session_id != null) {
+        setError("");
+        setReveal(null);
+        finishSentRef.current = false;
+        adopt(r);
+        onChanged();
+      } else {
+        setError(r.message);
+      }
+    },
+    onError: (e) =>
+      setError(e.message || "That didn't go through — check your connection and try again."),
+  });
+
+  const finishRun = useCallback(
+    (sessionId: number) => {
+      api
+        .finishRush({ sessionId })
+        .then((r) => {
+          if (r.ok) {
+            adopt(r);
+            onChanged();
+            // Server said the clock is still running (device clock
+            // skew): allow the expiry effect to ask again.
+            if (r.state === "active") finishSentRef.current = false;
+          } else {
+            finishSentRef.current = false;
+            setError(r.message);
+          }
+        })
+        .catch(() => {
+          finishSentRef.current = false;
+          setError("Time's up, but the finish didn't go through — tap Finish run to record it.");
+        });
+    },
+    // adopt/onChanged are stable enough; the ref guards re-entry.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  // The visible clock ticks off the server's ends_at (offset-corrected
+  // for device skew). At zero, taps lock and the finish is sent a
+  // beat later so a tap made just before the bell can still land
+  // inside the server's grace window.
+  const active = run?.state === "active";
+  useEffect(() => {
+    if (!active) return;
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+      const r = runRef.current;
+      if (!r || r.state !== "active" || r.ends_at_ms == null) return;
+      const serverNow = Date.now() + offsetRef.current;
+      if (
+        serverNow > r.ends_at_ms + 800 &&
+        !finishSentRef.current &&
+        r.session_id != null
+      ) {
+        finishSentRef.current = true;
+        finishRun(r.session_id);
+      }
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [active, finishRun]);
+
+  // Reveal flash: hold the answered window + its real next candles
+  // briefly, then the next dealt window takes the screen. The clock
+  // keeps running through the flash — that is the game.
+  useEffect(() => {
+    if (!reveal) return;
+    const id = window.setTimeout(() => setReveal(null), 750);
+    return () => window.clearTimeout(id);
+  }, [reveal]);
+
+  const answer = (read: "up" | "down" | "sideways") => {
+    const r = runRef.current;
+    if (!r || r.state !== "active" || r.session_id == null || answering || reveal)
+      return;
+    const prevShown = r.shown;
+    setAnswering(true);
+    api
+      .answerRush({ sessionId: r.session_id, read })
+      .then((resp) => {
+        setAnswering(false);
+        if (!resp.ok) {
+          setError(resp.message);
+          return;
+        }
+        setError("");
+        adopt(resp);
+        if (resp.last_read) {
+          setReveal({ shown: prevShown, lastRead: resp.last_read });
+        }
+        if (resp.state === "completed") onChanged();
+      })
+      .catch((e: Error) => {
+        setAnswering(false);
+        setError(e.message || "That read didn't go through — tap again.");
+      });
+  };
+
+  const quitAndClose = () => {
+    const r = runRef.current;
+    if (r?.state === "active" && r.session_id != null) {
+      api
+        .quitRush({ sessionId: r.session_id })
+        .then(() => onChanged())
+        .catch(() => {});
+    }
+    onClose();
+  };
+
+  const xp = status?.xp_per_day ?? 10;
+  const xpEarnedToday = status?.xp_earned_today ?? false;
+  const endsMs = run?.ends_at_ms ?? null;
+  const remainingMs =
+    active && endsMs != null
+      ? Math.max(0, endsMs - (nowMs + offsetRef.current))
+      : 0;
+  const secondsLeft = Math.ceil(remainingMs / 1000);
+  const timeUp = active && remainingMs <= 0;
+  const completed = run?.state === "completed" && !reveal;
+  const nextRunPractice = xpEarnedToday || (run?.credit_awarded ?? false);
+
+  const readBtn = (
+    read: "up" | "down" | "sideways",
+    label: string,
+    sub: string,
+    style: CSSProperties,
+  ) => (
+    <button
+      type="button"
+      disabled={answering || reveal != null || timeUp}
+      onClick={() => answer(read)}
+      aria-label={`Read ${label} — ${sub}`}
+      className="min-w-0 flex-1 rounded-2xl border px-2 py-3.5 text-center disabled:opacity-50"
+      style={style}
+    >
+      <span className="font-display block text-base leading-tight font-black">
+        {label}
+      </span>
+      <span className="mono block text-[10px] leading-tight font-semibold">
+        {sub}
+      </span>
+    </button>
+  );
+
+  return (
+    <BottomSheet
+      label="Pattern Rush"
+      title="Pattern Rush"
+      subtitle="60 seconds · real BTC/USD history · dates hidden until each reveal"
+      onClose={quitAndClose}
+    >
+      {!run || run.state === "quit" ? (
+        <>
+          <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+            <p className="font-display text-lg leading-tight font-black">
+              Read the cut. Beat the clock.
+            </p>
+            <p className="mt-1 text-sm leading-snug text-[var(--dim)]">
+              Each read shows 12 closed hourly candles with the right
+              edge cut off. Call what happened next: the move from the
+              last shown close to the close 3 hourly candles later —
+              Up if over +0.15%, Down if under −0.15%, otherwise
+              Sideways. One tap per read, as many reads as you can in
+              60 seconds. Your score is your correct reads.
+            </p>
+          </div>
+
+          <div className="mt-3 flex flex-wrap gap-2">
+            {xpEarnedToday ? (
+              <span className="mono rounded-full bg-[var(--surface3)] px-3 py-1.5 text-[11px] font-bold text-[var(--dim)] uppercase">
+                Practice-only today
+              </span>
+            ) : (
+              <span className="mono rounded-full bg-[var(--accent)] px-3 py-1.5 text-[11px] font-black text-[var(--accent-ink)] uppercase">
+                Scored rush · +{xp} XP
+              </span>
+            )}
+            {status?.today_best != null ? (
+              <span className="mono rounded-full bg-[var(--gold)] px-3 py-1.5 text-[11px] font-black text-[var(--accent-ink)] uppercase">
+                Today&apos;s best {status.today_best}
+              </span>
+            ) : null}
+            {status?.personal_best != null ? (
+              <span className="mono rounded-full bg-[var(--surface3)] px-3 py-1.5 text-[11px] font-bold text-[var(--dim)] uppercase">
+                Personal best {status.personal_best}
+              </span>
+            ) : null}
+          </div>
+
+          <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
+            {xpEarnedToday
+              ? "Today's scored XP is already earned, so this run is practice-only — no second credit, and rushes never pay coins."
+              : `Finish the 60 seconds to earn +${xp} Trader Level XP — once per Detroit day, no coin prize, nothing to farm.`}{" "}
+            Quit mid-run and it scores nothing: no XP, and your bests
+            stand.
+          </p>
+          <p className="mono mt-2 text-[11px] leading-relaxed font-semibold text-[var(--faint)]">
+            Practice only — your wallet, position, and ledger are
+            untouched, ever.
+          </p>
+
+          {status?.last_result ? (
+            <p className="mono mt-3 text-[11px] font-semibold text-[var(--dim)]">
+              Last rush: {status.last_result.score} correct of{" "}
+              {status.last_result.attempted} · best streak{" "}
+              {status.last_result.best_streak}
+              {status.last_result.credit_awarded
+                ? ` · +${xp} XP earned`
+                : " · practice-only"}
+            </p>
+          ) : null}
+
+          <button
+            type="button"
+            disabled={startMut.isPending}
+            onClick={() => startMut.mutate()}
+            aria-label={
+              xpEarnedToday
+                ? "Start a practice-only Pattern Rush — today's scored XP is already earned"
+                : `Start today's scored Pattern Rush — finish the 60 seconds to earn ${xp} XP`
+            }
+            className="font-display mt-4 w-full rounded-[var(--radius)] bg-[var(--accent)] py-4 text-lg font-black tracking-wide text-[var(--accent-ink)] disabled:opacity-50"
+          >
+            {startMut.isPending
+              ? "Dealing real candles…"
+              : xpEarnedToday
+                ? "Start practice rush"
+                : "Start scored rush"}
+          </button>
+        </>
+      ) : completed ? (
+        <>
+          <div
+            className={`${run.credit_awarded ? "gold-wash" : "purple-card"} mt-4 rounded-[var(--radius)] p-4 text-center`}
+          >
+            <p className="mono text-[11px] font-bold tracking-wide text-[var(--dim)] uppercase">
+              Time&apos;s up — your score
+            </p>
+            <p className="font-display mt-1 text-6xl leading-none font-black">
+              {run.score}
+            </p>
+            <p className="mt-1.5 text-sm leading-snug text-[var(--dim)]">
+              {run.score} correct of {run.attempted} reads · best
+              streak {run.best_streak}
+              {run.personal_best != null &&
+              run.score >= run.personal_best &&
+              run.score > 0
+                ? " · personal best"
+                : ""}
+            </p>
+            <p className="mt-1 text-sm leading-snug font-semibold">
+              {run.credit_awarded
+                ? `+${run.xp_credit} XP earned — today's scored rush is banked.`
+                : "Practice-only run — no XP credit, and rushes never pay coins."}
+            </p>
+          </div>
+
+          <div className="mt-3 grid grid-cols-2 gap-2.5">
+            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface2)] p-3.5 text-center">
+              <p className="mono text-[10px] font-bold tracking-wide text-[var(--dim)] uppercase">
+                Today&apos;s best
+              </p>
+              <p className="font-display mt-1 text-2xl leading-none font-black">
+                {run.today_best ?? "—"}
+              </p>
+            </div>
+            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface2)] p-3.5 text-center">
+              <p className="mono text-[10px] font-bold tracking-wide text-[var(--dim)] uppercase">
+                Personal best
+              </p>
+              <p className="font-display mt-1 text-2xl leading-none font-black">
+                {run.personal_best ?? "—"}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={startMut.isPending}
+            onClick={() => startMut.mutate()}
+            aria-label={
+              nextRunPractice
+                ? "Run Pattern Rush again — practice-only, no second XP credit today"
+                : "Run Pattern Rush again"
+            }
+            className="font-display mt-4 w-full rounded-[var(--radius)] bg-[var(--accent)] py-4 text-lg font-black tracking-wide text-[var(--accent-ink)] disabled:opacity-50"
+          >
+            {startMut.isPending
+              ? "Dealing real candles…"
+              : nextRunPractice
+                ? "Run again · practice"
+                : "Run again"}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Done — close Pattern Rush"
+            className={`${ghostBtn} mt-2.5 w-full py-3`}
+          >
+            Done
+          </button>
+        </>
+      ) : (
+        <>
+          <div className="mt-4 flex items-center gap-2">
+            <span
+              className="mono rounded-full px-3 py-1.5 text-[13px] font-black"
+              style={
+                secondsLeft <= 10
+                  ? { background: "var(--red)", color: "#ffffff" }
+                  : { background: "var(--accent)", color: "var(--accent-ink)" }
+              }
+              role="timer"
+              aria-label={`${secondsLeft} seconds left`}
+            >
+              {timeUp ? "Time!" : `${secondsLeft}s`}
+            </span>
+            <span className="mono text-[12px] font-bold text-[var(--dim)]">
+              Score{" "}
+              <span className="text-[15px] font-black text-[var(--text)]">
+                {run.score}
+              </span>{" "}
+              · {run.attempted} read{run.attempted === 1 ? "" : "s"}
+            </span>
+            <span
+              className="mono ml-auto flex items-center gap-1 text-[12px] font-black"
+              style={{
+                color:
+                  run.current_streak >= 2 ? "var(--gold)" : "var(--faint)",
+              }}
+              aria-label={`Current streak ${run.current_streak} correct in a row`}
+            >
+              <Icon name="flame" size={16} />
+              {run.current_streak}
+            </span>
+          </div>
+          <div
+            className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--surface3)]"
+            aria-hidden
+          >
+            <div
+              className="h-full rounded-full"
+              style={{
+                width: `${(remainingMs / 60000) * 100}%`,
+                background:
+                  secondsLeft <= 10 ? "var(--red)" : "var(--accent)",
+                transition: reduced ? "none" : "width 100ms linear",
+              }}
+            />
+          </div>
+
+          <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] p-3">
+            {reveal ? (
+              <RushChart shown={reveal.shown} reveal={reveal.lastRead.reveal} />
+            ) : (
+              <RushChart shown={run.shown} />
+            )}
+            {reveal ? (
+              <p
+                role="status"
+                className="mono mt-1.5 text-[12px] leading-snug font-bold"
+                style={{
+                  color: reveal.lastRead.correct
+                    ? "var(--accent)"
+                    : "var(--red)",
+                }}
+              >
+                {reveal.lastRead.correct
+                  ? "Correct"
+                  : `It went ${reveal.lastRead.answer}`}{" "}
+                · {fmtOutcomePct(reveal.lastRead.move_pct)} in 3 hours
+                (${fmtPrice(reveal.lastRead.base_close)} → $
+                {fmtPrice(reveal.lastRead.final_close)}) ·{" "}
+                {reveal.lastRead.reveal[0]
+                  ? `${fmtDetroitDateTime(reveal.lastRead.reveal[0].t)} ET`
+                  : ""}
+              </p>
+            ) : (
+              <p className="mono mt-1.5 text-[11px] leading-snug font-semibold text-[var(--dim)]">
+                Read #{run.window_number} · 12 hourly candles · gold
+                line is the cut · last close $
+                {run.shown[run.shown.length - 1]
+                  ? fmtPrice(run.shown[run.shown.length - 1]!.close)
+                  : "—"}
+              </p>
+            )}
+          </div>
+
+          <p className={`${labelCls} mt-4`}>
+            What happened in the next 3 hours?
+          </p>
+          <div className="flex gap-2.5">
+            {readBtn("up", "Up", "over +0.15%", {
+              borderColor: "var(--accent)",
+              background: "var(--accent)",
+              color: "var(--accent-ink)",
+            })}
+            {readBtn("sideways", "Sideways", "within ±0.15%", {
+              borderColor: "var(--border)",
+              background: "var(--surface3)",
+              color: "var(--text)",
+            })}
+            {readBtn("down", "Down", "under −0.15%", {
+              borderColor: "var(--red)",
+              background: "var(--red)",
+              color: "#ffffff",
+            })}
+          </div>
+
+          <div className="mt-3 flex items-center justify-between gap-3">
+            <span className="mono text-[11px] font-semibold text-[var(--faint)]">
+              {run.scored_eligible
+                ? `Scored · +${xp} XP on finish · no coins`
+                : "Practice-only · no credit · no coins"}
+            </span>
+            {timeUp ? (
+              <button
+                type="button"
+                onClick={() => {
+                  if (run.session_id != null && !finishSentRef.current) {
+                    finishSentRef.current = true;
+                    finishRun(run.session_id);
+                  }
+                }}
+                aria-label="Finish run — record your Pattern Rush score"
+                className={`${ghostBtn} shrink-0 px-3 py-1.5 text-[12px]`}
+              >
+                Finish run
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={quitAndClose}
+                aria-label="Quit this Pattern Rush run — it scores nothing and earns no XP"
+                className={`${ghostBtn} shrink-0 px-3 py-1.5 text-[12px]`}
+              >
+                Quit run
+              </button>
+            )}
+          </div>
+        </>
+      )}
+
+      {error ? (
+        <p role="status" className="mono mt-3 text-[13px] font-semibold text-[var(--red)]">
+          {error}
+        </p>
+      ) : null}
+    </BottomSheet>
+  );
+}
+
 function PatternHunterSheet({
   patternState,
   onClose,
@@ -31769,6 +39208,7 @@ function PatternHunterSheet({
   const [reveal, setReveal] = useState<PatternAnswer | null>(null);
   const [error, setError] = useState("");
   const [libraryOpen, setLibraryOpen] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
 
   const answerMut = useMutation({
     mutationFn: (choice: string) =>
@@ -32090,6 +39530,27 @@ function PatternHunterSheet({
         </span>
       </button>
 
+      <button
+        type="button"
+        onClick={() => setArchiveOpen(true)}
+        aria-label="Open the Pattern Hunter Archive — replay past Detroit days' three rounds for practice, no coins or XP"
+        className="mt-2.5 flex w-full items-center gap-3 rounded-2xl px-3.5 py-3 text-left"
+        style={{ background: "linear-gradient(160deg, #33206e 0%, #1a0f3d 100%)" }}
+      >
+        <Icon name="list" size={20} className="shrink-0 text-[var(--gold)]" />
+        <span className="min-w-0 flex-1">
+          <span className="font-display block text-[15px] leading-tight font-black">
+            Archive
+          </span>
+          <span className="mono mt-0.5 block text-[11px] leading-snug text-[#c9bdf5]">
+            Replay past days' 3 rounds — practice only, no coins or XP
+          </span>
+        </span>
+        <span className="mono shrink-0 rounded-full bg-[var(--gold)] px-3 py-1.5 text-[11px] font-black text-[#1a1200]">
+          PRACTICE
+        </span>
+      </button>
+
       <p className="mt-4 text-xs leading-relaxed text-[var(--faint)]">
         Every snippet is a real stretch of BTC/USD hourly candles from
         Coinbase — the date under each chart is when it actually
@@ -32099,6 +39560,695 @@ function PatternHunterSheet({
       {libraryOpen ? (
         <PatternLibrarySheet onClose={() => setLibraryOpen(false)} />
       ) : null}
+      {archiveOpen ? (
+        <PatternArchiveSheet onClose={() => setArchiveOpen(false)} />
+      ) : null}
+    </BottomSheet>
+  );
+}
+
+// ---------- Pattern Hunter Archive (practice replay) ----------
+// Past Detroit days' three rounds, replayed practice-only inside
+// the Pattern Hunter sheet. Played days read the stored record
+// (reveal shows the original answer); days never played are dealt
+// from that day's seed and labeled not played. No coins, no XP,
+// no streak/quest/season credit — the answer action writes
+// nothing. Future candles arrive only with the practice answer.
+type PatternArchiveDay = ApiResponse<typeof api, "getPatternArchiveDay">;
+type PatternArchiveAnswer = ApiResponse<
+  typeof api,
+  "answerPatternArchiveRound"
+>;
+
+function PatternArchiveSheet({ onClose }: { onClose: () => void }) {
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const [roundIdx, setRoundIdx] = useState(0);
+  const [reveal, setReveal] = useState<PatternArchiveAnswer | null>(null);
+  const [practiceResults, setPracticeResults] = useState<boolean[]>([]);
+  const [error, setError] = useState("");
+
+  const listQ = useQuery({
+    queryKey: ["patternArchive"],
+    queryFn: () => api.getPatternArchive({}),
+    retry: 2,
+  });
+  const dayQ = useQuery({
+    queryKey: ["patternArchiveDay", selectedDay],
+    queryFn: () => api.getPatternArchiveDay({ dayKey: selectedDay ?? "" }),
+    enabled: selectedDay != null,
+    retry: 2,
+  });
+  const day: PatternArchiveDay | null = dayQ.data?.ok ? dayQ.data : null;
+
+  const answerMut = useMutation({
+    mutationFn: (choice: string) =>
+      api.answerPatternArchiveRound({
+        dayKey: selectedDay ?? "",
+        roundIndex: roundIdx,
+        choice,
+      }),
+    onSuccess: (r) => {
+      if (r.ok) {
+        setError("");
+        setReveal(r);
+        setPracticeResults((prev) => [...prev, r.correct === true]);
+      } else {
+        setError(r.message);
+      }
+    },
+    onError: (e) =>
+      setError(
+        e.message || "That didn't go through — check your connection and try again.",
+      ),
+  });
+
+  const openDay = (dayKey: string) => {
+    setSelectedDay(dayKey);
+    setRoundIdx(0);
+    setReveal(null);
+    setPracticeResults([]);
+    setError("");
+  };
+  const quitToList = () => {
+    setSelectedDay(null);
+    setReveal(null);
+    setPracticeResults([]);
+    setError("");
+  };
+
+  const round = day?.rounds[roundIdx];
+  const finished = day != null && practiceResults.length >= 3 && reveal == null;
+
+  return (
+    <BottomSheet
+      label="Pattern Hunter Archive — practice replay"
+      title="Pattern Hunter Archive"
+      subtitle="Past Detroit days, replayed for practice. No coins, no XP, no streak or season credit — ever."
+      onClose={onClose}
+    >
+      <p className="mono mt-4 inline-flex items-center gap-1.5 rounded-full bg-[var(--surface3)] px-3 py-1 text-[11px] font-black tracking-wide text-[var(--gold)] uppercase">
+        Practice / Archive
+      </p>
+
+      {selectedDay == null ? (
+        <>
+          <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
+            Pick a past day and replay its three real charts with the right edge
+            cut off. Days you played show your original answer at the reveal;
+            days you didn't are labeled not played.
+          </p>
+          {listQ.isPending ? (
+            <p className="mono mt-4 text-[12px] font-semibold text-[var(--dim)]" role="status">
+              Loading the archive…
+            </p>
+          ) : listQ.isError || !listQ.data?.ok ? (
+            <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-4">
+              <p className="text-sm text-[var(--dim)]">
+                The archive couldn't load — nothing was guessed.
+              </p>
+              <button
+                type="button"
+                className={`${ghostBtn} mt-3`}
+                onClick={() => listQ.refetch()}
+                aria-label="Retry loading the Pattern Hunter archive"
+              >
+                Retry
+              </button>
+            </div>
+          ) : (
+            <div className="mt-3 flex flex-col gap-2">
+              {listQ.data.days.map((d) => {
+                const played = d.answered_count > 0;
+                return (
+                  <button
+                    key={d.day_key}
+                    type="button"
+                    onClick={() => openDay(d.day_key)}
+                    aria-label={`Replay ${fmtDate(`${d.day_key}T12:00:00`)} — ${played ? `you answered ${d.answered_count} of 3, ${d.correct_count} correct, plus ${d.coins_earned} coins that day` : "not played"}. Practice only, no coins or XP.`}
+                    className="flex w-full items-center gap-3 rounded-2xl bg-[var(--surface2)] px-4 py-3 text-left"
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="font-display block text-[15px] font-extrabold">
+                        {fmtDate(`${d.day_key}T12:00:00`)}
+                      </span>
+                      <span className="mono mt-0.5 block text-[11px] font-semibold text-[var(--dim)]">
+                        {played
+                          ? `You went ${d.correct_count} of ${d.answered_count} answered · +${d.coins_earned} coins that day`
+                          : d.dealt
+                            ? "Dealt that day, never answered — not played"
+                            : "Not played"}
+                      </span>
+                    </span>
+                    <span
+                      className="mono shrink-0 rounded-full px-2.5 py-1 text-[10px] font-black tracking-wide uppercase"
+                      style={
+                        played
+                          ? { background: "rgba(198,241,53,0.14)", color: "var(--accent)" }
+                          : { background: "var(--surface3)", color: "var(--dim)" }
+                      }
+                    >
+                      {played ? "Replay" : "Not played"}
+                    </span>
+                    <Icon name="chevron" size={18} className="shrink-0 text-[var(--faint)]" />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </>
+      ) : dayQ.isPending ? (
+        <p className="mono mt-4 text-[12px] font-semibold text-[var(--dim)]" role="status">
+          Loading {fmtDate(`${selectedDay}T12:00:00`)} from real Coinbase candles…
+        </p>
+      ) : !day ? (
+        <div className="mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-4">
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            {dayQ.data?.message ??
+              "That archive day couldn't load from Coinbase — nothing was guessed."}
+          </p>
+          <button
+            type="button"
+            className={`${ghostBtn} mt-3`}
+            onClick={quitToList}
+            aria-label="Back to the archive day list"
+          >
+            Back to archive
+          </button>
+        </div>
+      ) : finished ? (
+        <>
+          <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+            <p className="font-display text-lg leading-tight font-black">
+              Practice done — {practiceResults.filter(Boolean).length} of 3 on{" "}
+              {fmtDate(`${selectedDay}T12:00:00`)}
+            </p>
+            <p className="mt-1 text-sm leading-snug text-[var(--dim)]">
+              Practice / Archive: 0 coins, 0 XP, no streak, quest, or season
+              credit. Your record is exactly as it was.
+            </p>
+          </div>
+          <button
+            type="button"
+            className={`${primaryBtn} mt-3 w-full`}
+            onClick={quitToList}
+            aria-label="Back to the archive day list"
+          >
+            Back to archive
+          </button>
+        </>
+      ) : round ? (
+        <>
+          <div className="mt-3 flex items-center gap-2">
+            <span className="mono text-[11px] font-bold text-[var(--dim)]">
+              {fmtDate(`${selectedDay}T12:00:00`)} · Round {roundIdx + 1} of 3 ·{" "}
+              {practiceResults.filter(Boolean).length} correct in practice
+            </span>
+            <button
+              type="button"
+              className="mono ml-auto shrink-0 rounded-full bg-[var(--surface2)] px-3 py-1.5 text-[11px] font-bold text-[var(--dim)]"
+              onClick={quitToList}
+              aria-label="Quit this archive replay and go back to the day list — nothing is recorded"
+            >
+              Quit replay
+            </button>
+          </div>
+          <p className="mt-2 text-[12px] leading-snug text-[var(--dim)]">
+            {day.played
+              ? "You played this day — the reveal shows your original answer."
+              : "You didn't play this day — no original answer on record. Practice only."}
+          </p>
+          <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] p-3">
+            {round.snippet.length > 0 ? (
+              <>
+                <SnippetChart
+                  snippet={round.snippet}
+                  next={reveal ? reveal.next : undefined}
+                />
+                <p className="mono mt-1.5 text-[11px] font-semibold text-[var(--dim)]">
+                  BTC/USD · {fmtDetroitDate(round.snippet[0]!.t)} · 24 hourly
+                  candles
+                  {reveal
+                    ? " · gold line = the cut — the faded candles are what really happened next"
+                    : " · the chart is cut off at the right edge"}
+                </p>
+              </>
+            ) : (
+              <p className="text-sm leading-relaxed text-[var(--dim)]">
+                This chart couldn't load from Coinbase just now. Quit and reopen
+                the day in a moment — nothing is recorded either way.
+              </p>
+            )}
+          </div>
+
+          {reveal ? (
+            <>
+              <div
+                className="mt-3 rounded-[var(--radius)] border p-4"
+                style={{
+                  borderColor: reveal.correct
+                    ? "rgba(198,241,53,0.55)"
+                    : "rgba(255,82,82,0.55)",
+                  background: "var(--surface)",
+                }}
+              >
+                <p className="font-display leading-tight font-black">
+                  {reveal.correct
+                    ? "Correct read — practice only, 0 coins / 0 XP"
+                    : "Not this time — practice only, nothing lost"}
+                </p>
+                <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+                  {round.kind === "direction" ? (
+                    <>
+                      BTC moved {fmtOutcomePct(reveal.outcome_pct ?? 0)} over the
+                      next 6 hours — it went{" "}
+                      <span className="font-bold text-[var(--text)]">
+                        {reveal.correct_choice}
+                      </span>
+                      .
+                    </>
+                  ) : (
+                    <>
+                      The pattern was{" "}
+                      <span className="font-bold text-[var(--text)]">
+                        {reveal.correct_choice}
+                      </span>
+                      . After the cut, BTC moved{" "}
+                      {fmtOutcomePct(reveal.outcome_pct ?? 0)} over the next 6
+                      hours.
+                    </>
+                  )}
+                </p>
+                <p className="mono mt-2 text-[12px] leading-snug font-bold text-[var(--gold)]">
+                  {reveal.original_chosen != null
+                    ? round.kind === "direction"
+                      ? `You called ${reveal.original_chosen} that day — it went ${reveal.correct_choice}.`
+                      : `You named “${reveal.original_chosen}” that day — it was “${reveal.correct_choice}”.`
+                    : "You didn't play this day — no original answer on record."}
+                </p>
+                {reveal.indicator_line ? (
+                  <p className="mono mt-2 flex items-start gap-1.5 text-[11px] leading-snug font-semibold text-[var(--dim)]">
+                    <Icon name="signal" size={13} className="mt-px shrink-0" />
+                    {reveal.indicator_line}
+                  </p>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                className={`${primaryBtn} mt-3 w-full`}
+                aria-label={
+                  practiceResults.length >= 3
+                    ? "See the practice summary for this archive day"
+                    : "Next archive round"
+                }
+                onClick={() => {
+                  setReveal(null);
+                  setError("");
+                  if (practiceResults.length < 3) setRoundIdx(roundIdx + 1);
+                }}
+              >
+                {practiceResults.length >= 3 ? "Practice summary" : "Next round"}
+              </button>
+            </>
+          ) : round.snippet.length > 0 ? (
+            <>
+              <p className="font-display mt-4 text-lg leading-tight font-black">
+                {round.question}
+              </p>
+              <div className="mt-2.5 flex flex-col gap-2">
+                {round.choices.map((choice) => (
+                  <button
+                    key={choice}
+                    type="button"
+                    disabled={answerMut.isPending}
+                    onClick={() => answerMut.mutate(choice)}
+                    aria-label={`Practice answer, archive round ${roundIdx + 1}: ${choice}`}
+                    className="font-display w-full rounded-2xl border border-[var(--border)] bg-[var(--surface2)] px-4 py-3.5 text-left text-[15px] font-extrabold disabled:opacity-50"
+                  >
+                    {round.kind === "direction"
+                      ? choice === "Up"
+                        ? "▲ Up"
+                        : choice === "Down"
+                          ? "▼ Down"
+                          : "→ Sideways"
+                      : choice}
+                  </button>
+                ))}
+              </div>
+            </>
+          ) : null}
+          {error ? (
+            <p role="status" className="mono mt-3 text-[13px] font-semibold text-[var(--red)]">
+              {error}
+            </p>
+          ) : null}
+        </>
+      ) : null}
+    </BottomSheet>
+  );
+}
+
+// ---------- Beat Buy-and-Hold sheet (Home — Vs holding BTC row) ----------
+// You vs just holding BTC: your real total coins (free wallet + BTC
+// position marked at the live Coinbase spot) against converting
+// your starting total at the season's opening Detroit midnight into
+// BTC at that day's real Coinbase price and simply holding. Both
+// lines chart at each Detroit midnight from real Coinbase prices
+// (server-derived from the real ledger + trades). Read-only:
+// opening this sheet stores nothing and moves no coins.
+function BuyHoldSheet({
+  state,
+  onClose,
+  onRetry,
+}: {
+  state: BuyHoldState;
+  onClose: () => void;
+  onRetry: () => void;
+}) {
+  const usd = (n: number) =>
+    `$${n.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+  const coins = (n: number) =>
+    `${Math.round(n).toLocaleString()} coin${Math.round(n) === 1 ? "" : "s"}`;
+  if (!state.ok) {
+    return (
+      <BottomSheet
+        label="Vs holding BTC — you vs just holding"
+        title="Vs holding BTC"
+        subtitle="Your total coins vs buy-and-hold since the season started"
+        onClose={onClose}
+      >
+        <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+          <p className="text-[13px] leading-relaxed text-[#d8cff7]">
+            {state.message}
+          </p>
+          <button
+            type="button"
+            onClick={onRetry}
+            aria-label="Retry the Vs holding BTC comparison"
+            className={`${primaryBtn} mt-3 w-full`}
+          >
+            Retry
+          </button>
+        </div>
+      </BottomSheet>
+    );
+  }
+  const pts = state.points;
+  const all = pts.flatMap((p) => [p.you_coins, p.hold_coins]);
+  const min = Math.min(...all);
+  const max = Math.max(...all);
+  const span = Math.max(1, max - min);
+  const W = 320;
+  const H = 150;
+  const padX = 8;
+  const padY = 14;
+  const x = (i: number) =>
+    padX + (pts.length > 1 ? (i / (pts.length - 1)) * (W - padX * 2) : 0);
+  const y = (v: number) => padY + (1 - (v - min) / span) * (H - padY * 2);
+  const line = (key: "you_coins" | "hold_coins") =>
+    pts.map((p, i) => `${x(i).toFixed(1)},${y(p[key]).toFixed(1)}`).join(" ");
+  const first = pts[0];
+  const lastPt = pts[pts.length - 1];
+  const ahead = state.diff_coins > 0;
+  const behind = state.diff_coins < 0;
+  return (
+    <BottomSheet
+      label="Vs holding BTC — you vs just holding"
+      title="Vs holding BTC"
+      subtitle={`Season ${state.season} · ${fmtDate(`${state.season_start_day}T12:00:00`)} to now · real ledger, real Coinbase prices`}
+      onClose={onClose}
+    >
+      <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+        <p
+          className="font-display text-xl leading-tight font-black"
+          style={{
+            color: ahead
+              ? "var(--accent)"
+              : behind
+                ? "var(--red)"
+                : "var(--text)",
+          }}
+        >
+          {ahead
+            ? `Ahead by ${coins(state.diff_coins)}`
+            : behind
+              ? `Behind by ${coins(Math.abs(state.diff_coins))} — holding would have paid more`
+              : "Dead even with just holding BTC"}
+        </p>
+        <p className="mono mt-1.5 text-[12px] leading-snug font-semibold text-[#d8cff7]">
+          You: {coins(state.you_now_coins)} total · Just holding:{" "}
+          {coins(state.hold_now_coins)} · both from {coins(state.start_total_coins)}{" "}
+          at the Season {state.season} start.
+        </p>
+        <div className="mt-3 grid grid-cols-2 gap-2 text-center">
+          <div className="rounded-2xl bg-[var(--surface2)] px-2 py-3">
+            <p className="mono font-display text-xl leading-none font-black text-[var(--accent)]">
+              {Math.round(state.you_now_coins).toLocaleString()}
+            </p>
+            <p className="mt-1.5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+              Your total coins now
+            </p>
+          </div>
+          <div className="rounded-2xl bg-[var(--surface2)] px-2 py-3">
+            <p className="mono font-display text-xl leading-none font-black text-[#c9bdf5]">
+              {Math.round(state.hold_now_coins).toLocaleString()}
+            </p>
+            <p className="mt-1.5 text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase">
+              If you'd just held BTC
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Both lines over the season — Detroit midnights + live point */}
+      <p className={`${labelCls} mt-5`}>Both lines since the season started</p>
+      <div
+        className="rounded-2xl border border-[var(--border)] bg-[var(--surface2)] p-3"
+        role="img"
+        aria-label={`Line chart in coins from ${fmtDate(`${state.season_start_day}T12:00:00`)} to now. Your line starts at ${first ? Math.round(first.you_coins) : 0} coins and ends at ${Math.round(state.you_now_coins)}. The just-holding line starts at ${first ? Math.round(first.hold_coins) : 0} and ends at ${Math.round(state.hold_now_coins)}.`}
+      >
+        <svg viewBox={`0 0 ${W} ${H}`} className="block w-full" aria-hidden>
+          <polyline
+            points={line("hold_coins")}
+            fill="none"
+            stroke="#8b7fd4"
+            strokeWidth="2.5"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+            strokeDasharray="5 4"
+          />
+          <polyline
+            points={line("you_coins")}
+            fill="none"
+            stroke="var(--accent)"
+            strokeWidth="2.5"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+          />
+          {first ? (
+            <>
+              <circle cx={x(0)} cy={y(first.you_coins)} r="3.5" fill="var(--accent)" />
+              <circle cx={x(0)} cy={y(first.hold_coins)} r="3.5" fill="#8b7fd4" />
+            </>
+          ) : null}
+          {lastPt ? (
+            <>
+              <circle cx={x(pts.length - 1)} cy={y(lastPt.you_coins)} r="3.5" fill="var(--accent)" />
+              <circle cx={x(pts.length - 1)} cy={y(lastPt.hold_coins)} r="3.5" fill="#8b7fd4" />
+            </>
+          ) : null}
+        </svg>
+        <div className="mono mt-1 flex items-center justify-between text-[10px] font-bold text-[var(--dim)]">
+          <span>
+            {fmtDate(`${state.season_start_day}T12:00:00`)} ·{" "}
+            {coins(state.start_total_coins)}
+          </span>
+          <span>Now · live</span>
+        </div>
+        <div className="mono mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-bold">
+          <span className="text-[var(--accent)]">
+            — You · {coins(state.you_now_coins)}
+          </span>
+          <span className="text-[#c9bdf5]">
+            - - Just holding · {coins(state.hold_now_coins)}
+          </span>
+        </div>
+      </div>
+
+      {/* The derivation, printed plainly */}
+      <p className={`${labelCls} mt-5`}>How the starting coins are derived</p>
+      <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface2)] px-3.5 py-2">
+        {[
+          {
+            label: `Free coins at Season ${state.season} start (midnight Detroit, ${fmtDate(`${state.season_start_day}T12:00:00`)})`,
+            value: coins(state.start_free_coins),
+          },
+          {
+            label: `BTC position then (${state.start_btc_qty.toFixed(8)} BTC marked at the start price)`,
+            value: coins(state.start_position_coins),
+          },
+          {
+            label: "Starting total — both lines start here",
+            value: coins(state.start_total_coins),
+          },
+          {
+            label: `BTC price at the season start (Coinbase, ${fmtDate(`${state.season_start_day}T12:00:00`)})`,
+            value: state.start_price != null ? usd(state.start_price) : "—",
+          },
+          {
+            label: "Live BTC price (Coinbase spot, position marked at this)",
+            value: state.live_price != null ? usd(state.live_price) : "—",
+          },
+          {
+            label: `Your total now (${coins(state.current_free_coins)} free + ${state.current_btc_qty.toFixed(8)} BTC marked live)`,
+            value: coins(state.you_now_coins),
+          },
+        ].map((r, i) => (
+          <div
+            key={r.label}
+            className={`flex items-center gap-3 py-2.5 ${i > 0 ? "border-t border-[var(--border)]" : ""}`}
+          >
+            <span className="min-w-0 flex-1 text-[12px] leading-snug font-semibold break-words">
+              {r.label}
+            </span>
+            <span className="mono shrink-0 text-[12px] font-black">
+              {r.value}
+            </span>
+          </div>
+        ))}
+      </div>
+      <p className="mono mt-3 text-[11px] leading-relaxed text-[var(--dim)]">
+        Free coins at the start come straight from your ledger: today's{" "}
+        {coins(state.current_free_coins)} free, minus the net{" "}
+        {state.ledger_net_since_start >= 0 ? "+" : ""}
+        {state.ledger_net_since_start.toLocaleString()} coins across{" "}
+        {state.ledger_entries_since_start} ledger entries since the season
+        started. The holding line converts that same starting total to BTC
+        at the start price and never trades again. Your BTC position is
+        marked at the live Coinbase price on both the headline and the
+        chart's last point
+        {state.escrowed_coins > 0
+          ? `; ${coins(state.escrowed_coins)} escrowed in live duels sit in neither side`
+          : ""}
+        .
+      </p>
+      <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+        A past comparison does not predict what holding or trading pays
+        next. Reading this sheet moves no coins and stores nothing.
+      </p>
+    </BottomSheet>
+  );
+}
+
+// ---------- Season-end ceremony sheet (exactly once) ----------
+// Fires once when a season has closed and its ceremony hasn't been
+// shown: final points, milestones claimed, Veteran flair earned or
+// not with the numbers, season dates, what expired, and the next
+// season's preview. Showing it stamps the server bookkeeping
+// (claimSeasonCeremony) so reopen/reload never re-fires it; no
+// coins move and nothing is claimed here. The archive card in the
+// season sheet stays viewable forever after.
+function SeasonCeremonySheet({
+  ceremony,
+  preview,
+  onClose,
+  onOpenSeason,
+  onMarked,
+}: {
+  ceremony: SeasonCeremony;
+  preview: SeasonState["next_preview"];
+  onClose: () => void;
+  onOpenSeason: () => void;
+  onMarked: () => void;
+}) {
+  const markedRef = useRef(false);
+  useEffect(() => {
+    if (markedRef.current) return;
+    markedRef.current = true;
+    // Bookkeeping only — mark shown so it never re-fires. If this
+    // fails (offline), the ceremony honestly re-offers next load.
+    api
+      .claimSeasonCeremony({ season: ceremony.season })
+      .then(() => onMarked())
+      .catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ceremony.season]);
+  return (
+    <BottomSheet
+      label={`Season ${ceremony.season} ceremony — final results`}
+      title={`Season ${ceremony.season} complete`}
+      subtitle={`${fmtDate(`${ceremony.start_day}T12:00:00`)} – ${fmtDate(`${ceremony.end_day}T12:00:00`)} · 14 days, Detroit time`}
+      onClose={onClose}
+    >
+      <div className="purple-card mt-4 rounded-[var(--radius)] p-4 text-center">
+        <div className="flex justify-center" aria-hidden>
+          <Trophy3D size={52} />
+        </div>
+        <p className="font-display mt-2 text-2xl leading-tight font-black">
+          {ceremony.points} Season Points
+        </p>
+        <p className="mono mt-1 text-[12px] leading-snug font-semibold text-[#d8cff7]">
+          {ceremony.milestones_claimed} of {ceremony.milestones_total}{" "}
+          milestones claimed · {ceremony.coins_claimed} coins claimed and
+          kept
+          {ceremony.milestones_expired > 0
+            ? ` · ${ceremony.milestones_expired} unclaimed expired at season end`
+            : ""}
+          .
+        </p>
+        <p
+          className="mono mt-2 text-[13px] leading-snug font-black"
+          style={{
+            color: ceremony.flair_claimed
+              ? "var(--accent)"
+              : ceremony.flair_earned
+                ? "var(--gold)"
+                : "var(--dim)",
+          }}
+        >
+          {ceremony.flair_claimed
+            ? `${ceremony.flair_label} flair earned — it's on your Profile and in title history, kept for good.`
+            : ceremony.flair_earned
+              ? `${ceremony.flair_label} flair was earned at ${ceremony.flair_threshold} pts but never claimed — unclaimed milestones expire at season end.`
+              : `${ceremony.flair_label} flair needed ${ceremony.flair_threshold} pts — finished at ${ceremony.points}, ${ceremony.flair_threshold - ceremony.points} short.`}
+        </p>
+      </div>
+      {preview ? (
+        <div className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface2)] p-4">
+          <p className="font-display text-sm font-extrabold">
+            Season {preview.season} {preview.live ? "is live" : "preview"}
+          </p>
+          <p className="mono mt-1 text-[12px] leading-snug font-semibold text-[var(--dim)]">
+            {fmtDate(`${preview.start_day}T12:00:00`)} –{" "}
+            {fmtDate(`${preview.end_day}T12:00:00`)} · 14 days, same free
+            track, points from the same table.
+            {preview.live
+              ? " Points count only from actions inside its window."
+              : ` It starts no points or rewards until ${fmtDate(`${preview.start_day}T12:00:00`)}.`}
+          </p>
+        </div>
+      ) : null}
+      <p className="mono mt-3 text-[11px] leading-relaxed text-[var(--dim)]">
+        Unclaimed milestones expired at season end; claimed coins and
+        flair are kept. This ceremony shows once — the Season{" "}
+        {ceremony.season} archive card stays in the season sheet, viewable
+        forever. No coins moved here.
+      </p>
+      <button
+        type="button"
+        onClick={onOpenSeason}
+        aria-label={`Open the season sheet — Season ${ceremony.season} archive card and the current track`}
+        className={`${primaryBtn} mt-4 w-full`}
+      >
+        View the archive card
+      </button>
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label="Close the season ceremony"
+        className={`${ghostBtn} mt-2.5 w-full`}
+      >
+        Done
+      </button>
     </BottomSheet>
   );
 }
@@ -32114,9 +40264,13 @@ function SeasonSheet({
   seasonState,
   onClose,
   onPaid,
+  onOpenYear,
 }: {
   seasonState: SeasonState;
   onClose: () => void;
+  // Opens Your 2026 in the League from the Season 1 archive card
+  // (its permanent home after January).
+  onOpenYear?: () => void;
   onPaid: (
     message: string,
     gainOrigin?: { x: number; y: number } | null,
@@ -32125,6 +40279,12 @@ function SeasonSheet({
   const [error, setError] = useState("");
   const [viewSeason, setViewSeason] = useState(seasonState.current.season);
   const [openMilestone, setOpenMilestone] = useState<string | null>(null);
+  // Finale countdown ticks every second while the sheet is open.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
   const claimOriginRef = useRef<{ x: number; y: number } | null>(null);
   const view: SeasonView =
     viewSeason === seasonState.current.season
@@ -32135,6 +40295,25 @@ function SeasonSheet({
   const claimableCount = view.milestones.filter(
     (m) => m.state === "claimable",
   ).length;
+  // Finale state: the final 48 hours (last two Detroit days) of the
+  // current season. Countdown runs to midnight Detroit after the
+  // stored end day — the season record's real end.
+  const isFinale = view.is_current && view.days_left <= 2;
+  const seasonEndMs =
+    detroitWallSecClient(addDaysKeyClient(view.end_day, 1), 0) * 1000;
+  const msLeft = Math.max(0, seasonEndMs - nowMs);
+  const cdH = Math.floor(msLeft / 3600000);
+  const cdM = Math.floor((msLeft % 3600000) / 60000);
+  const cdS = Math.floor((msLeft % 60000) / 1000);
+  const claimedCount = view.milestones.filter(
+    (m) => m.state === "claimed",
+  ).length;
+  const claimableCoins = view.milestones
+    .filter((m) => m.state === "claimable")
+    .reduce((s, m) => s + m.coins, 0);
+  const flairMilestone = view.milestones.find((m) => m.flair_label != null);
+  const preview = seasonState.next_preview;
+  const contract = seasonState.contract;
   const ringR = 34;
   const ringC = 2 * Math.PI * ringR;
   const ringFrac = Math.min(1, view.points / 700);
@@ -32153,6 +40332,48 @@ function SeasonSheet({
     },
     onError: (e) =>
       setError(
+        e.message || "That didn't go through — check your connection and try again.",
+      ),
+  });
+
+  // Season 2 Contract picks: local selection seeded from the saved
+  // picks; re-seeded only when the saved picks themselves change
+  // (a save landing), never on a plain refetch, so unsaved taps
+  // are never discarded. Exactly-3 and the lock are enforced
+  // server-side — the save button stays live at any count so the
+  // server's refusal is what the player reads.
+  const [contractSelected, setContractSelected] = useState<string[]>(
+    contract.picked,
+  );
+  const [contractMsg, setContractMsg] = useState("");
+  const contractSavedKey = `${contract.picked.join(",")}|${contract.saved_at ?? ""}`;
+  const contractSeededRef = useRef(contractSavedKey);
+  useEffect(() => {
+    if (contractSeededRef.current !== contractSavedKey) {
+      contractSeededRef.current = contractSavedKey;
+      setContractSelected(contract.picked);
+    }
+  }, [contractSavedKey, contract.picked]);
+  const toggleContractGoal = (key: string) =>
+    setContractSelected((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
+    );
+  const contractMut = useMutation({
+    mutationFn: (args: { goalKeys: string[] }) =>
+      api.saveSeasonContract(args),
+    onSuccess: (r) => {
+      // Refusals stay inline beside the Save button; a saved
+      // contract confirms by toast (onPaid) plus the "saved"
+      // count line — never the same long message twice.
+      if (r.ok) {
+        setContractMsg("");
+        onPaid(r.message, null);
+      } else {
+        setContractMsg(r.message);
+      }
+    },
+    onError: (e) =>
+      setContractMsg(
         e.message || "That didn't go through — check your connection and try again.",
       ),
   });
@@ -32235,7 +40456,7 @@ function SeasonSheet({
             <p className="mt-1 text-[13px] leading-snug text-[var(--dim)]">
               {view.is_current
                 ? `Ends ${fmtDate(`${view.end_day}T12:00:00`)} at midnight Detroit. Season ${view.season} started ${fmtDate(`${view.start_day}T12:00:00`)} — day 1 is the first Detroit day the track was live in your game, and only actions inside the window earn points.`
-                : `Ran ${fmtDate(`${view.start_day}T12:00:00`)} – ${fmtDate(`${view.end_day}T12:00:00`)}. Earned milestones below stay claimable.`}
+                : `Ran ${fmtDate(`${view.start_day}T12:00:00`)} – ${fmtDate(`${view.end_day}T12:00:00`)}. Unclaimed milestones expired at season end; claimed coins and flair are kept.`}
             </p>
             {claimableCount > 0 ? (
               <p className="mono mt-2 inline-flex items-center gap-1.5 rounded-full bg-[var(--gold)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent-ink)]">
@@ -32266,6 +40487,312 @@ function SeasonSheet({
           and nothing pays out until you tap Claim.
         </p>
       </div>
+
+      {/* Finale — the final 48 hours: exact countdown, claimed vs
+          still-claimable with exact gaps, Veteran flair status.
+          Unclaimed milestones expire at season end; claimed
+          coins/flair are kept. Nothing auto-claims. */}
+      {isFinale ? (
+        <div
+          className="mt-4 rounded-[var(--radius)] border p-4"
+          style={{
+            borderColor: "rgba(255,194,75,0.55)",
+            background: "var(--surface)",
+          }}
+        >
+          <p className="font-display flex items-center gap-2 text-[15px] font-black text-[var(--gold)]">
+            <Icon name="clock" size={18} />
+            Final 48 hours — Season {view.season} finale
+          </p>
+          <p
+            className="mono font-display mt-2 text-3xl leading-none font-black"
+            aria-label={`Season ${view.season} ends in ${cdH} hours, ${cdM} minutes, ${cdS} seconds — midnight Detroit after ${fmtDate(`${view.end_day}T12:00:00`)}`}
+          >
+            {cdH}h {String(cdM).padStart(2, "0")}m{" "}
+            {String(cdS).padStart(2, "0")}s
+          </p>
+          <p className="mono mt-1 text-[11px] font-semibold text-[var(--dim)]">
+            until Season {view.season} ends at midnight Detroit after{" "}
+            {fmtDate(`${view.end_day}T12:00:00`)}.
+          </p>
+          <div className="mono mt-3 flex flex-col gap-1.5 text-[12px] leading-snug font-semibold">
+            <p>
+              {view.points} Season Points · {claimedCount} of{" "}
+              {view.milestones.length} milestones claimed
+              {claimableCount > 0
+                ? ` · ${claimableCount} still claimable now${claimableCoins > 0 ? ` (${claimableCoins} coins waiting)` : ""} — claim below before the end`
+                : " · none waiting to claim"}
+              .
+            </p>
+            {nextMilestone ? (
+              <p className="text-[var(--dim)]">
+                Next milestone: {nextMilestone.name} at{" "}
+                {nextMilestone.threshold} pts — {nextMilestone.points_to_go}{" "}
+                points to go
+                {nextMilestone.flair_label
+                  ? ` for the ${nextMilestone.flair_label} flair`
+                  : ` for ${nextMilestone.coins} coins`}
+                .
+              </p>
+            ) : (
+              <p className="text-[var(--accent)]">
+                Every milestone on the track is reached.
+              </p>
+            )}
+            {flairMilestone ? (
+              <p
+                style={{
+                  color:
+                    flairMilestone.state === "claimed" ||
+                    flairMilestone.state === "claimable"
+                      ? "var(--accent)"
+                      : "var(--dim)",
+                }}
+              >
+                {flairMilestone.state === "claimed"
+                  ? `${flairMilestone.flair_label} flair earned and claimed — it's yours for good.`
+                  : flairMilestone.state === "claimable"
+                    ? `${flairMilestone.flair_label} flair earned at ${flairMilestone.threshold} pts — claim it below before season end or it expires.`
+                    : `${flairMilestone.flair_label} flair needs ${flairMilestone.threshold} pts — you have ${view.points}, ${flairMilestone.points_to_go} short.`}
+              </p>
+            ) : null}
+            <p className="text-[var(--dim)]">
+              Unclaimed milestones expire at season end. Claimed coins and
+              flair are kept. Nothing auto-claims — every claim is your tap.
+            </p>
+          </div>
+          {preview && !preview.live ? (
+            <p className="mono mt-3 rounded-2xl bg-[var(--surface2)] px-3 py-2.5 text-[11px] leading-snug font-semibold text-[var(--dim)]">
+              Season {preview.season} preview: {fmtDate(`${preview.start_day}T12:00:00`)}{" "}
+              – {fmtDate(`${preview.end_day}T12:00:00`)}, 14 days, same free
+              track. It starts no points or rewards until{" "}
+              {fmtDate(`${preview.start_day}T12:00:00`)}.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Season 2 Contract — pick exactly 3 goals from the fixed
+          menu before Season 2 day 1; picks lock at Season 2's
+          opening Detroit midnight. Reachable here during the
+          finale/preview so the pick moment is live before the
+          season starts. Progress is the server's in-window
+          derivation only; unpicked goals show no progress. */}
+      <p className="font-display mt-5 mb-2.5 text-[13px] font-extrabold tracking-[0.16em] uppercase">
+        Your Season {contract.season} contract
+      </p>
+      <div className="purple-card rounded-[var(--radius)] p-4">
+        <p className="font-display flex items-center gap-2 text-[15px] font-black">
+          <Icon name="target" size={18} className="text-[var(--accent)]" />
+          Pick your 3 goals
+        </p>
+        <p className="mono mt-1.5 text-[12px] leading-relaxed font-semibold text-[#d8cff7]">
+          {contract.phase === "picking"
+            ? `Pick exactly 3 goals from the menu below. Change your picks freely until they lock on ${contract.lock_label}, when Season ${contract.season} starts. Progress starts when Season ${contract.season} starts — anything before then counts 0. Completing all 3 earns the Contract Kept — Season ${contract.season} flair on your Profile. Cosmetic only — no coins move.`
+            : contract.phase === "live"
+              ? `Your picks locked on ${contract.lock_label}, when Season ${contract.season} started. ${contract.completed_count} of 3 goals complete — progress counts only your real record inside Season ${contract.season} (${fmtDate(`${contract.start_day}T12:00:00`)} – ${fmtDate(`${contract.end_day}T12:00:00`)}). Completing all 3 earns the Contract Kept — Season ${contract.season} flair on your Profile. Cosmetic only — no coins move.`
+              : `Season ${contract.season} ended ${fmtDate(`${contract.end_day}T12:00:00`)} — your final contract progress stays here. ${contract.completed_count} of 3 goals complete. Picks locked on ${contract.lock_label}.`}
+        </p>
+        {contract.flair ? (
+          <p className="mono mt-2.5 flex items-center gap-1.5 rounded-full bg-[var(--gold)] px-3 py-1.5 text-[12px] font-black text-[var(--accent-ink)]">
+            <Icon name="medal" size={14} strokeWidth={2.6} />
+            {contract.flair.label} · earned {fmtDate(contract.flair.granted_at)}
+          </p>
+        ) : null}
+        <div className="mt-3 flex flex-col gap-2.5">
+          {contract.goals.map((g) => {
+            const selected = contractSelected.includes(g.key);
+            const pct =
+              g.progress != null && g.target > 0
+                ? Math.min(100, (g.progress / g.target) * 100)
+                : 0;
+            return (
+              <button
+                key={g.key}
+                type="button"
+                disabled={contract.locked}
+                onClick={() => toggleContractGoal(g.key)}
+                aria-pressed={contract.locked ? g.picked : selected}
+                aria-label={`${g.label}. ${g.detail}${g.progress_label ? ` Progress: ${g.progress_label}.` : ""}${contract.locked ? (g.picked ? " Picked and locked." : " Not picked.") : selected ? " Picked — tap to unpick." : " Tap to pick."}`}
+                className="rounded-2xl border p-3.5 text-left disabled:opacity-100"
+                style={{
+                  borderColor: selected
+                    ? "var(--accent)"
+                    : "var(--border)",
+                  background: selected
+                    ? "rgba(163,230,53,0.08)"
+                    : "var(--surface2)",
+                  boxShadow: selected
+                    ? "inset 0 0 0 1px var(--accent)"
+                    : undefined,
+                }}
+              >
+                <span className="flex items-start gap-3">
+                  <span
+                    className="grid h-7 w-7 shrink-0 place-items-center rounded-full"
+                    style={{
+                      background: selected
+                        ? "var(--accent)"
+                        : "var(--surface3)",
+                      color: selected
+                        ? "var(--accent-ink)"
+                        : "var(--faint)",
+                    }}
+                    aria-hidden
+                  >
+                    <Icon
+                      name={selected ? "check" : "target"}
+                      size={15}
+                      strokeWidth={2.6}
+                    />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-display block text-sm leading-tight font-bold break-words">
+                      {g.label}
+                    </span>
+                    <span className="mt-0.5 block text-[12px] leading-relaxed text-[var(--dim)]">
+                      {g.detail}
+                    </span>
+                    {g.progress_label ? (
+                      <>
+                        <span className="mt-2 block h-2 overflow-hidden rounded-full bg-[var(--surface3)]" aria-hidden>
+                          <span
+                            className="bar-anim block h-full rounded-full"
+                            style={{
+                              width: `${pct}%`,
+                              background: g.complete
+                                ? "var(--gold)"
+                                : "var(--accent)",
+                            }}
+                          />
+                        </span>
+                        <span
+                          className="mono mt-1 block text-[11px] font-bold"
+                          style={{
+                            color: g.complete
+                              ? "var(--gold)"
+                              : "var(--accent)",
+                          }}
+                        >
+                          {g.complete ? "Goal complete · " : ""}
+                          {g.progress_label}
+                        </span>
+                      </>
+                    ) : contract.locked ? (
+                      <span className="mono mt-1 block text-[11px] font-semibold text-[var(--faint)]">
+                        Not picked
+                      </span>
+                    ) : null}
+                  </span>
+                  {!contract.locked ? (
+                    <span
+                      className="mono shrink-0 rounded-full px-2.5 py-1 text-[11px] font-bold"
+                      style={{
+                        background: selected
+                          ? "var(--accent)"
+                          : "var(--surface3)",
+                        color: selected
+                          ? "var(--accent-ink)"
+                          : "var(--dim)",
+                      }}
+                    >
+                      {selected ? "Picked" : "Pick"}
+                    </span>
+                  ) : g.picked ? (
+                    <span className="mono shrink-0 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--accent)]">
+                      Locked pick
+                    </span>
+                  ) : null}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        {!contract.locked ? (
+          <>
+            <p className="mono mt-3 text-[12px] font-bold">
+              {contractSelected.length} of 3 picked
+              {contract.picked.length === 3 &&
+              contractSelected.join(",") !== contract.picked.join(",")
+                ? " · unsaved changes — your saved picks stay until you save"
+                : contract.picked.length === 3
+                  ? " · saved"
+                  : ""}
+            </p>
+            <button
+              type="button"
+              className={`${primaryBtn} mt-2.5 w-full`}
+              disabled={contractMut.isPending}
+              aria-label={`Save Season ${contract.season} contract — ${contractSelected.length} of 3 goals picked`}
+              onClick={() =>
+                contractMut.mutate({ goalKeys: contractSelected })
+              }
+            >
+              {contractMut.isPending
+                ? "Saving…"
+                : `Save contract — ${contractSelected.length} of 3 picked`}
+            </button>
+          </>
+        ) : contract.picked.length === 0 ? (
+          <p className="mono mt-3 text-[12px] leading-relaxed font-semibold text-[#d8cff7]">
+            No contract picks were saved before the lock on{" "}
+            {contract.lock_label}, so there is no contract to track this
+            season.
+          </p>
+        ) : null}
+        {contractMsg ? (
+          <p
+            role="status"
+            className="mono mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] px-3 py-2.5 text-[13px] leading-relaxed"
+          >
+            {contractMsg}
+          </p>
+        ) : null}
+      </div>
+
+      {/* Past-season archive card — viewable forever */}
+      {!view.is_current ? (
+        <div className="purple-card mt-4 rounded-[var(--radius)] p-4">
+          <p className="font-display flex items-center gap-2 text-[15px] font-black">
+            <Icon name="trophy" size={18} className="text-[var(--gold)]" />
+            Season {view.season} archive
+          </p>
+          <p className="mono mt-1.5 text-[12px] leading-snug font-semibold text-[#d8cff7]">
+            {fmtDate(`${view.start_day}T12:00:00`)} –{" "}
+            {fmtDate(`${view.end_day}T12:00:00`)} · {view.points} final Season
+            Points · {claimedCount} of {view.milestones.length} milestones
+            claimed
+            {view.final
+              ? ` · ${view.final.coins_claimed} coins claimed · ${view.final.milestones_expired} unclaimed expired`
+              : ""}
+            .
+          </p>
+          {flairMilestone ? (
+            <p className="mono mt-1 text-[12px] leading-snug font-semibold text-[#d8cff7]">
+              {flairMilestone.state === "claimed"
+                ? `${flairMilestone.flair_label} flair earned and kept — it stays on your Profile and in title history.`
+                : view.points >= flairMilestone.threshold
+                  ? `${flairMilestone.flair_label} flair was earned at ${flairMilestone.threshold} pts but never claimed — it expired at season end.`
+                  : `${flairMilestone.flair_label} flair needed ${flairMilestone.threshold} pts — finished ${flairMilestone.threshold - view.points} short.`}
+            </p>
+          ) : null}
+          <p className="mono mt-1 text-[11px] leading-snug font-semibold text-[#d8cff7]">
+            Unclaimed milestones expired at season end; claimed coins and
+            flair are kept. This archive stays viewable forever.
+          </p>
+          {view.season === 1 && onOpenYear ? (
+            <button
+              type="button"
+              onClick={onOpenYear}
+              aria-label="Open Your 2026 in the League — archived with Season 1, story cards from your real record since you joined"
+              className="mono mt-3 flex w-full items-center justify-center gap-1.5 rounded-full bg-[var(--gold)] px-4 py-2.5 text-[13px] font-black text-[var(--accent-ink)]"
+            >
+              <Icon name="trophy" size={15} strokeWidth={2.6} />
+              Your 2026 in the League
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Exact points table + your counts */}
       <p className="font-display mt-5 mb-2.5 text-[13px] font-extrabold tracking-[0.16em] uppercase">
@@ -32323,7 +40850,7 @@ function SeasonSheet({
                   type="button"
                   onClick={() => setOpenMilestone(open ? null : m.id)}
                   aria-expanded={open}
-                  aria-label={`${m.name} milestone — ${m.threshold} Season Points, ${m.flair_label ? `${m.flair_label} flair` : `${m.coins} coins`}, ${m.state === "claimed" ? "claimed" : m.state === "claimable" ? "ready to claim" : `locked, ${m.points_to_go} points to go`}. ${open ? "Hide" : "Show"} details.`}
+                  aria-label={`${m.name} milestone — ${m.threshold} Season Points, ${m.flair_label ? `${m.flair_label} flair` : `${m.coins} coins`}, ${m.state === "claimed" ? "claimed" : m.state === "claimable" ? "ready to claim" : m.state === "expired" ? "expired unclaimed at season end" : `locked, ${m.points_to_go} points to go`}. ${open ? "Hide" : "Show"} details.`}
                   className="flex min-w-0 flex-1 items-start gap-3 text-left"
                 >
                   <span
@@ -32332,12 +40859,12 @@ function SeasonSheet({
                     aria-hidden
                   >
                     <Icon
-                      name={m.state === "claimed" ? "check" : m.flair_label ? "medal" : m.state === "locked" ? "lock" : "trophy"}
+                      name={m.state === "claimed" ? "check" : m.state === "expired" ? "clock" : m.flair_label ? "medal" : m.state === "locked" ? "lock" : "trophy"}
                       size={19}
                       className={
                         m.state === "claimed"
                           ? "text-[var(--accent)]"
-                          : m.state === "locked"
+                          : m.state === "locked" || m.state === "expired"
                             ? "text-[var(--faint)]"
                             : "text-[var(--gold)]"
                       }
@@ -32365,6 +40892,11 @@ function SeasonSheet({
                     <Icon name="check" size={12} strokeWidth={2.6} />
                     Claimed
                   </span>
+                ) : m.state === "expired" ? (
+                  <span className="mono flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface3)] px-2.5 py-1 text-[11px] font-bold text-[var(--faint)]">
+                    <Icon name="clock" size={12} strokeWidth={2.6} />
+                    Expired
+                  </span>
                 ) : m.state === "claimable" ? (
                   <button
                     type="button"
@@ -32388,7 +40920,11 @@ function SeasonSheet({
                   <p className="text-[13px] leading-relaxed text-[var(--dim)]">
                     {m.state === "claimed"
                       ? `Claimed${m.claimed_at ? ` ${fmtDate(m.claimed_at)}` : ""} — paid once${m.flair_label ? ", flair is on your Profile and in title history" : ", through your coin ledger"}. It never pays again.`
-                      : m.state === "claimable"
+                      : m.state === "expired"
+                        ? view.points >= m.threshold
+                          ? `Earned at ${m.threshold} Season Points but never claimed — unclaimed milestones expire at season end, so this one is gone. Claimed coins and flair are kept.`
+                          : `Needed ${m.threshold} Season Points; Season ${view.season} finished at ${view.points}. Unclaimed milestones expire at season end.`
+                        : m.state === "claimable"
                         ? `Earned: your ${view.points} Season Points pass the ${m.threshold}-point mark. Tap Claim and ${m.flair_label ? `the ${m.flair_label} flair lands on your Profile and in title history` : `${m.coins} coins land in your wallet through the ledger`} — once, by your tap only.`
                         : `Locked: needs ${m.threshold} Season Points, you have ${view.points} — ${m.points_to_go} to go. Points come only from the table above, inside Season ${view.season}'s window.`}
                   </p>
@@ -32486,8 +41022,10 @@ function SeasonSheet({
       ) : null}
 
       <p className="mono mt-4 text-[11px] leading-relaxed text-[var(--dim)]">
-        When Season {view.season} ends, its final points and standings stay
-        here and the next 14-day season starts clean. Earned, never bought.
+        When Season {view.season} ends, unclaimed milestones expire at
+        season end — claimed coins and flair are kept — its final points
+        and standings stay here as an archive card, and the next 14-day
+        season starts clean the next Detroit day. Earned, never bought.
       </p>
     </BottomSheet>
   );
@@ -33634,6 +42172,19 @@ function nameplateStyle(style: string | undefined): CSSProperties | undefined {
   }
 }
 
+// One Saved Looks preset as getState returns it: a combo reference
+// (avatar + ring/frame/nameplate equip values). A piece here is
+// owned only if it is free or in the owned list — the sheet names
+// unowned pieces plainly and equipping skips them server-side.
+interface SavedLook {
+  slot: number;
+  name: string;
+  avatar_id: string;
+  ring_color: string;
+  card_frame: string;
+  nameplate_style: string;
+}
+
 function CosmeticsSheet({
   name,
   avatarId,
@@ -33641,6 +42192,7 @@ function CosmeticsSheet({
   frame,
   nameplate,
   owned,
+  savedLooks,
   levelGranted,
   levelUnlocks,
   claimedSets,
@@ -33654,6 +42206,8 @@ function CosmeticsSheet({
   frame: string;
   nameplate: string;
   owned: string[];
+  // Saved Looks presets by slot (1..3); missing slot = empty.
+  savedLooks: SavedLook[];
   // Collection sets whose one-time bonus is already paid — shown
   // claimed, never offered again (server: cosmetic_set_claims).
   claimedSets: string[];
@@ -33681,6 +42235,15 @@ function CosmeticsSheet({
   const tryOnItems = (["ring", "frame", "nameplate"] as CosmeticKind[])
     .map((k) => tryOn[k])
     .filter((i): i is ShopItem => i != null);
+  // Saved Looks: the selected preset slot, a whole-look preview
+  // (renders on the card above through the same Try-On path — local
+  // to this sheet, closing reverts), the rename draft, and the
+  // two-tap delete arm. Presets themselves persist server-side.
+  const [lookSlot, setLookSlot] = useState(1);
+  const [lookPreview, setLookPreview] = useState<SavedLook | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [confirmDeleteSlot, setConfirmDeleteSlot] = useState<number | null>(null);
+  const [lookError, setLookError] = useState("");
   const ownedSet = new Set(owned);
   const levelGrantedSet = new Set(levelGranted);
   const claimedSetIds = new Set(claimedSets);
@@ -33736,7 +42299,109 @@ function CosmeticsSheet({
     onError: (e) =>
       setError(e.message || "The bonus didn't claim — check your connection and try again."),
   });
-  const busy = buyMut.isPending || equipMut.isPending || claimMut.isPending;
+  // Saved Looks actions: save/overwrite, one-tap equip whole look,
+  // rename (≤16 chars, longer refused plainly by the server), and
+  // delete. Success toasts through onChanged like every shop move;
+  // refusals show in the Saved Looks panel, right where tapped.
+  const lookMut = useMutation({
+    mutationFn: async (
+      call:
+        | { kind: "save"; slot: number }
+        | { kind: "equip"; slot: number }
+        | { kind: "rename"; slot: number; name: string }
+        | { kind: "delete"; slot: number },
+    ) => {
+      if (call.kind === "save") {
+        return await api.saveSavedLook({
+          slot: call.slot,
+          avatarId: effAvatar as Parameters<typeof api.saveSavedLook>[0]["avatarId"],
+          ringColor: effRing,
+          cardFrame: effFrame,
+          nameplateStyle: effPlate,
+        });
+      }
+      if (call.kind === "equip") return await api.equipSavedLook({ slot: call.slot });
+      if (call.kind === "rename") {
+        return await api.renameSavedLook({ slot: call.slot, name: call.name });
+      }
+      return await api.deleteSavedLook({ slot: call.slot });
+    },
+    onSuccess: (r, call) => {
+      if (r.ok) {
+        setLookError("");
+        setConfirmDeleteSlot(null);
+        if (call.kind === "equip") {
+          // The look is worn for real now — preview state clears so
+          // the card shows the equipped look, not a preview of it.
+          setLookPreview(null);
+          setTryOn({});
+        }
+        if (call.kind === "delete" && lookPreview?.slot === call.slot) {
+          setLookPreview(null);
+        }
+        onChanged(r.message);
+      } else {
+        setLookError(r.message);
+      }
+    },
+    onError: (e) =>
+      setLookError(e.message || "That didn't go through — check your connection and try again."),
+  });
+  const busy =
+    buyMut.isPending || equipMut.isPending || claimMut.isPending || lookMut.isPending;
+
+  // Saved Looks helpers: piece ownership + display names, mirroring
+  // the server rules (free rings and default frame/nameplate are
+  // always owned; shop pieces need an owned row).
+  const shopItemFor = (kind: CosmeticKind, equip: string): ShopItem | undefined =>
+    SHOP_ITEMS.find((i) => i.kind === kind && i.equip === equip);
+  const pieceOwned = (kind: CosmeticKind, equip: string): boolean => {
+    if (kind === "ring" && RING_COLORS.some((r) => r.id === equip)) return true;
+    if (kind !== "ring" && equip === "default") return true;
+    const item = shopItemFor(kind, equip);
+    return item ? ownedSet.has(item.id) : false;
+  };
+  const pieceName = (kind: CosmeticKind, equip: string): string => {
+    const item = shopItemFor(kind, equip);
+    if (item) return item.name;
+    if (kind === "ring") {
+      const free = RING_COLORS.find((r) => r.id === equip);
+      return free ? `${free.label} ring` : "Ring";
+    }
+    return kind === "frame" ? "Default frame" : "Default nameplate";
+  };
+  const lookPieces = (look: SavedLook) =>
+    (
+      [
+        { kind: "ring", equip: look.ring_color },
+        { kind: "frame", equip: look.card_frame },
+        { kind: "nameplate", equip: look.nameplate_style },
+      ] as Array<{ kind: CosmeticKind; equip: string }>
+    ).map((p) => ({
+      ...p,
+      name: pieceName(p.kind, p.equip),
+      owned: pieceOwned(p.kind, p.equip),
+      item: shopItemFor(p.kind, p.equip),
+    }));
+  const lookBySlot = (slot: number): SavedLook | undefined =>
+    savedLooks.find((l) => l.slot === slot);
+  const slotName = (slot: number): string => lookBySlot(slot)?.name || `Look ${slot}`;
+
+  // What the player card at the top wears right now: a whole-look
+  // preview wins, then single-piece Try-On, then the equipped look.
+  const effAvatar = lookPreview?.avatar_id ?? avatarId;
+  const effRing = lookPreview?.ring_color ?? tryOn.ring?.equip ?? ringId;
+  const effFrame = lookPreview?.card_frame ?? tryOn.frame?.equip ?? frame;
+  const effPlate = lookPreview?.nameplate_style ?? tryOn.nameplate?.equip ?? nameplate;
+  const previewing = lookPreview != null || tryOnItems.length > 0;
+  // Buy buttons under the card: the unowned pieces being previewed,
+  // whether they came from single-piece Try-On or a whole look.
+  const previewBuyItems: ShopItem[] = lookPreview
+    ? lookPieces(lookPreview)
+        .filter((p) => !p.owned && p.item)
+        .map((p) => p.item as ShopItem)
+    : tryOnItems;
+  const previewUnownedNames = previewBuyItems.map((i) => i.name);
 
   const equippedOf = (item: ShopItem): boolean =>
     item.kind === "ring"
@@ -33921,6 +42586,7 @@ function CosmeticsSheet({
             aria-label={`Preview the ${item.name} on your player card — preview only, not owned, nothing charged`}
             onClick={() => {
               setError("");
+              setLookPreview(null);
               setTryOn((prev) => ({ ...prev, [item.kind]: item }));
             }}
             className="flex min-w-0 flex-1 items-center gap-3 text-left"
@@ -34017,37 +42683,252 @@ function CosmeticsSheet({
       subtitle="Rings, card frames, and nameplates — bought with coins or earned free at Trader Levels, kept forever."
       onClose={onClose}
     >
+      {/* Saved Looks: three named outfit presets (avatar + ring +
+          frame + nameplate together) as a chip row at the top of
+          the locker. Save the equipped or previewed combo, equip a
+          whole look in one tap, preview it on the card below,
+          rename, overwrite, or delete. Cosmetic only. */}
+      <p className={`${labelCls} mt-4`}>Saved Looks</p>
+      <div className="flex gap-2" role="group" aria-label="Saved Looks preset slots">
+        {[1, 2, 3].map((slot) => {
+          const look = lookBySlot(slot);
+          const selected = lookSlot === slot;
+          const unownedCount = look
+            ? lookPieces(look).filter((p) => !p.owned).length
+            : 0;
+          return (
+            <button
+              key={slot}
+              type="button"
+              aria-pressed={selected}
+              aria-label={
+                look
+                  ? `Saved look slot ${slot}: ${slotName(slot)}${unownedCount ? `, ${unownedCount} piece${unownedCount === 1 ? "" : "s"} not owned` : ""}`
+                  : `Saved look slot ${slot}: empty`
+              }
+              onClick={() => {
+                setLookSlot(slot);
+                setRenameDraft(look?.name ?? "");
+                setConfirmDeleteSlot(null);
+                setLookError("");
+              }}
+              className="flex min-w-0 flex-1 flex-col items-center gap-1 rounded-2xl bg-[var(--surface2)] px-2 py-2.5"
+              style={{
+                boxShadow: selected
+                  ? "inset 0 0 0 2px var(--accent)"
+                  : "inset 0 0 0 1px var(--border)",
+              }}
+            >
+              {look ? (
+                <AvatarFace avatarId={look.avatar_id} ring={ringHex(look.ring_color)} size={38} />
+              ) : (
+                <span
+                  className="grid h-[38px] w-[38px] place-items-center rounded-full text-[var(--dim)]"
+                  style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+                  aria-hidden
+                >
+                  <span className="font-display text-lg leading-none font-black">+</span>
+                </span>
+              )}
+              <span className="font-display w-full truncate text-center text-[13px] leading-tight font-extrabold">
+                {slotName(slot)}
+              </span>
+              <span
+                className="mono text-[10px] leading-tight font-bold uppercase"
+                style={{ color: unownedCount ? "var(--gold)" : "var(--dim)" }}
+              >
+                {!look ? "Empty" : unownedCount ? `${unownedCount} not owned` : "Ready"}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {(() => {
+        const look = lookBySlot(lookSlot);
+        const pieces = look ? lookPieces(look) : [];
+        const unowned = pieces.filter((p) => !p.owned);
+        return (
+          <div
+            className="mt-2 rounded-2xl bg-[var(--surface2)] p-3.5"
+            style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+          >
+            {look ? (
+              <>
+                <p className="text-sm leading-snug break-words">
+                  <span className="font-display font-extrabold">{slotName(lookSlot)}</span>
+                  <span className="text-[var(--dim)]">
+                    {" — "}
+                    {avatarById(look.avatar_id).name} avatar ·{" "}
+                    {pieces.map((p) => p.name).join(" · ")}
+                  </span>
+                </p>
+                {unowned.length ? (
+                  <p className="mono mt-1.5 text-[11px] leading-relaxed font-semibold" style={{ color: "var(--gold)" }}>
+                    Not owned: {unowned.map((p) => p.name).join(", ")} — equipping skips{" "}
+                    {unowned.length === 1 ? "it" : "them"} (your current piece stays), never
+                    charges coins, and never grants ownership.
+                  </p>
+                ) : null}
+                <div className="mt-3 flex gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => lookMut.mutate({ kind: "equip", slot: lookSlot })}
+                    aria-label={`Equip the whole ${slotName(lookSlot)} look — avatar, ring, frame, and nameplate together`}
+                    className="mono flex-1 rounded-full bg-[var(--accent)] py-2.5 text-xs font-black text-[var(--accent-ink)] uppercase disabled:opacity-40"
+                  >
+                    Equip look
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setLookError("");
+                      setTryOn({});
+                      setLookPreview(look);
+                    }}
+                    aria-label={`Preview the ${slotName(lookSlot)} look on your player card — preview only, not equipped`}
+                    className="mono flex-1 rounded-full py-2.5 text-xs font-black uppercase disabled:opacity-40"
+                    style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+                  >
+                    Preview
+                  </button>
+                </div>
+                <div className="mt-2 flex gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => lookMut.mutate({ kind: "save", slot: lookSlot })}
+                    aria-label={`Overwrite ${slotName(lookSlot)} with your ${previewing ? "previewed" : "current equipped"} combo`}
+                    className="mono flex-1 rounded-full py-2.5 text-xs font-black text-[var(--dim)] uppercase disabled:opacity-40"
+                    style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+                  >
+                    Overwrite with {previewing ? "preview" : "current"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      if (confirmDeleteSlot === lookSlot) {
+                        lookMut.mutate({ kind: "delete", slot: lookSlot });
+                      } else {
+                        setConfirmDeleteSlot(lookSlot);
+                      }
+                    }}
+                    aria-label={
+                      confirmDeleteSlot === lookSlot
+                        ? `Tap again to delete the ${slotName(lookSlot)} look`
+                        : `Delete the ${slotName(lookSlot)} look`
+                    }
+                    className="mono flex-1 rounded-full py-2.5 text-xs font-black uppercase disabled:opacity-40"
+                    style={{
+                      color: "var(--red)",
+                      boxShadow: `inset 0 0 0 1px ${confirmDeleteSlot === lookSlot ? "var(--red)" : "var(--border-strong)"}`,
+                    }}
+                  >
+                    {confirmDeleteSlot === lookSlot ? "Tap again to delete" : "Delete"}
+                  </button>
+                </div>
+                <div className="mt-3 flex items-center gap-2">
+                  <input
+                    {...FIELDS.renameSavedLook.name}
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    placeholder={slotName(lookSlot)}
+                    aria-label={`New name for ${slotName(lookSlot)}, up to 16 characters`}
+                    className="min-w-0 flex-1 rounded-full bg-[var(--surface3)] px-3.5 py-2.5 text-sm font-semibold outline-none"
+                    style={{ boxShadow: "inset 0 0 0 1px var(--border)" }}
+                  />
+                  <span className="mono shrink-0 text-[11px] font-bold text-[var(--dim)]" aria-hidden>
+                    {renameDraft.trim().length}/16
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      lookMut.mutate({ kind: "rename", slot: lookSlot, name: renameDraft })
+                    }
+                    aria-label={`Rename ${slotName(lookSlot)} to ${renameDraft.trim() || "the typed name"}`}
+                    className="mono shrink-0 rounded-full px-4 py-2.5 text-xs font-black uppercase disabled:opacity-40"
+                    style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
+                  >
+                    Rename
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="text-sm leading-snug break-words text-[var(--dim)]">
+                  Empty slot. Save your {previewing ? "previewed" : "equipped"} combo — avatar,
+                  ring, frame, and nameplate together — and equip the whole look in one tap
+                  whenever you like.
+                </p>
+                {previewing && previewUnownedNames.length ? (
+                  <p className="mono mt-1.5 text-[11px] leading-relaxed font-semibold" style={{ color: "var(--gold)" }}>
+                    Not owned: {previewUnownedNames.join(", ")} — the look will name{" "}
+                    {previewUnownedNames.length === 1 ? "it" : "them"} as not owned and skip{" "}
+                    {previewUnownedNames.length === 1 ? "it" : "them"} on equip until you own{" "}
+                    {previewUnownedNames.length === 1 ? "it" : "them"}. Saving charges nothing.
+                  </p>
+                ) : null}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => lookMut.mutate({ kind: "save", slot: lookSlot })}
+                  aria-label={`Save your ${previewing ? "previewed" : "current equipped"} combo as ${slotName(lookSlot)}`}
+                  className="mono mt-3 w-full rounded-full bg-[var(--accent)] py-3 text-sm font-black text-[var(--accent-ink)] uppercase disabled:opacity-40"
+                >
+                  Save {previewing ? "preview" : "current look"} as {slotName(lookSlot)}
+                </button>
+              </>
+            )}
+            {lookError ? (
+              <p role="alert" className="mono mt-3 rounded-2xl border border-[var(--red)] px-3 py-2.5 text-[13px] text-[var(--red)]">
+                {lookError}
+              </p>
+            ) : null}
+          </div>
+        );
+      })()}
+
       {/* Try-On Locker card: your player card, live. Previewed
           pieces render here and ONLY here. */}
       <div
-        className={`${cardFrameClass(tryOn.frame?.equip ?? frame)} mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-4`}
+        className={`${cardFrameClass(effFrame)} mt-4 rounded-2xl bg-[var(--surface2)] px-4 py-4`}
         aria-label={
-          tryOnItems.length
-            ? `Your player card previewing ${tryOnItems.map((i) => i.name).join(", ")} — preview, not owned`
-            : "Your player card in its equipped look"
+          lookPreview
+            ? `Your player card previewing the ${lookPreview.name || `Look ${lookPreview.slot}`} look — preview, not equipped`
+            : tryOnItems.length
+              ? `Your player card previewing ${tryOnItems.map((i) => i.name).join(", ")} — preview, not owned`
+              : "Your player card in its equipped look"
         }
       >
         <div className="flex items-center gap-3.5">
-          <AvatarFace avatarId={avatarId} ring={ringHex(tryOn.ring?.equip ?? ringId)} size={64} />
+          <AvatarFace avatarId={effAvatar} ring={ringHex(effRing)} size={64} />
           <div className="min-w-0 flex-1">
-            <p className="font-display text-xl leading-tight font-black break-words" style={nameplateStyle(tryOn.nameplate?.equip ?? nameplate)}>
+            <p className="font-display text-xl leading-tight font-black break-words" style={nameplateStyle(effPlate)}>
               {name}
             </p>
             <p className="mono mt-0.5 text-[11px] font-semibold text-[var(--dim)]">
-              {tryOnItems.length
-                ? `Trying on: ${tryOnItems.map((i) => i.name).join(" · ")}`
-                : "Your equipped look — tap any unowned piece below to try it on"}
+              {lookPreview
+                ? `Previewing ${lookPreview.name || `Look ${lookPreview.slot}`} — not equipped yet`
+                : tryOnItems.length
+                  ? `Trying on: ${tryOnItems.map((i) => i.name).join(" · ")}`
+                  : "Your equipped look — tap any unowned piece below to try it on"}
             </p>
-            {tryOnItems.length ? (
+            {previewing ? (
               <span className="mono mt-1.5 inline-block rounded-full px-2.5 py-1 text-[10px] font-black uppercase" style={{ background: "rgba(255,201,60,0.16)", color: "var(--gold)", boxShadow: "inset 0 0 0 1px var(--gold)" }}>
-                Preview — not owned
+                {lookPreview && previewUnownedNames.length === 0
+                  ? "Preview — not equipped"
+                  : "Preview — not owned"}
               </span>
             ) : null}
           </div>
         </div>
-        {tryOnItems.length ? (
+        {previewing ? (
           <div className="mt-3.5 space-y-2">
-            {tryOnItems.map((item) => (
+            {previewBuyItems.map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -34070,7 +42951,10 @@ function CosmeticsSheet({
             ))}
             <button
               type="button"
-              onClick={() => setTryOn({})}
+              onClick={() => {
+                setTryOn({});
+                setLookPreview(null);
+              }}
               aria-label="Clear the preview and go back to your equipped look"
               className="mono w-full rounded-full py-2.5 text-xs font-black text-[var(--dim)]"
               style={{ boxShadow: "inset 0 0 0 1px var(--border-strong)" }}
@@ -34122,7 +43006,9 @@ function CosmeticsSheet({
         level rewards are granted free by your XP and never touch your wallet. A completed
         set's bonus is the only coins a set ever moves — claimed by your tap, once per set.
         Equipping
-        is free forever. The five standard ring colors stay free in the avatar picker.
+        is free forever. The five standard ring colors stay free in the avatar picker. Saved
+        Looks only remember combos: a look naming a piece you don't own yet skips that piece
+        when equipped — it never grants ownership and never charges coins.
       </p>
     </BottomSheet>
   );
@@ -34217,7 +43103,8 @@ function LevelsSheet({
       </div>
       <p className="mono mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
         Counted by the server from your stored record — every trade row, every duel win,
-        every claimed quest, every Pattern Hunter round you aced, and every counted streak
+        every claimed quest, every Pattern Hunter round you aced, every scored Bar Replay
+        and Pattern Rush day, and every counted streak
         day (a day with a trade or a duel, or a day a freeze covered). Nothing you tap can
         add XP by itself.
       </p>
@@ -34337,6 +43224,7 @@ function PlayerCard({
   onOpenLevels,
   onOpenCard,
   onBadgeTap,
+  showcase,
 }: {
   name: string;
   avatarId: string;
@@ -34362,6 +43250,7 @@ function PlayerCard({
   homeMarket: string;
   leagueTitles: Titles;
   bestStreak: number;
+  showcase?: ReactNode;
 }) {
   const completed = wins + losses;
   const wr = completed > 0 ? Math.round((wins / completed) * 100) : null;
@@ -34698,6 +43587,7 @@ function PlayerCard({
                   </button>
                 ))}
               </div>
+              {showcase}
               <p className="mono mt-4 text-center text-[10px] font-bold tracking-[0.14em] text-[var(--faint)] uppercase" aria-hidden>
                 Drag to tilt · tap card to flip
               </p>

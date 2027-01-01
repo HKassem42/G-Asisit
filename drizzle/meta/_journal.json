@@ -253,6 +253,62 @@
       "when": 1798089193084,
       "tag": "0036_trailing_stops_and_chart_drawings",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1798261310217,
+      "tag": "0037_drawing_cross_alerts",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1798265625513,
+      "tag": "0038_saved_looks_presets",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1798434526160,
+      "tag": "0039_season_ceremony_seen",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1798522144939,
+      "tag": "0040_showcase_pins",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "6",
+      "when": 1798606980658,
+      "tag": "0041_pattern_rush_sessions_and_credits",
+      "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "6",
+      "when": 1798608315017,
+      "tag": "0042_chart_note_pins",
+      "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "6",
+      "when": 1798609134387,
+      "tag": "0043_season_contract_picks",
+      "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "6",
+      "when": 1798693582717,
+      "tag": "0044_combo_alerts_price_and_rsi",
+      "breakpoints": true
     }
   ]
 }

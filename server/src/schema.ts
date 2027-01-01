@@ -66,6 +66,12 @@ export const playerProfile = sqliteTable("player_profile", {
   // code path reads this column; it only silences the bot's preset
   // reply bubble in the duel surfaces.
   botReactionsMuted: integer("bot_reactions_muted").notNull().default(0),
+  // Trophy Showcase pins (Profile fighter card): JSON array of up
+  // to 3 earned-moment ids the player pinned to the card, in slot
+  // order. Cosmetic/identity only — no coin, score, XP, or
+  // settlement path reads this column; setShowcasePins validates
+  // every id against the server-derived earned set before writing.
+  showcasePins: text("showcase_pins").notNull().default("[]"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -355,13 +361,21 @@ export const streakSaves = sqliteTable("streak_saves", {
 // One-shot BTC/USD price alerts set from the Trade chart. A row is
 // an ACTIVE alert: firing (firePriceAlert) and deleting both remove
 // the row, so a stored alert can fire at most once and a deleted one
-// never fires. Max 3 active rows — enforced in createPriceAlert.
+// never fires. Max 3 active rows — enforced in createPriceAlert and
+// toggleDrawingAlert (drawing-cross alerts count in the same 3).
 // Alerts are evaluated client-side against the live Coinbase spot
 // price only (getBtcSpot); nothing else ever reads this table.
+// A drawing-cross alert carries drawing_id/drawing_kind: it watches
+// that drawing's line (a ray's fixed price, or a trendline's price
+// extrapolated to now from its time+price anchors) instead of the
+// static level, which only records the line price when it was set.
+// Deleting the drawing deletes its alert in the same action.
 export const priceAlerts = sqliteTable("price_alerts", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   level: real("level").notNull(), // BTC/USD price level in dollars
   direction: text("direction", { enum: ["up", "down"] }).notNull(), // crossing up | crossing down
+  drawingId: integer("drawing_id"), // chart_drawings.id for a drawing-cross alert, else null
+  drawingKind: text("drawing_kind", { enum: ["ray", "trendline"] }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -492,6 +506,30 @@ export const indicatorAlerts = sqliteTable("indicator_alerts", {
   macdSignal: integer("macd_signal"),
   emaFast: integer("ema_fast"), // fixed pair 9 (ema_cross only)
   emaSlow: integer("ema_slow"), // fixed pair 21 (ema_cross only)
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// One-shot BTC/USD combo alerts (Trade tab, Dec 31 nightly): a
+// price condition AND an RSI condition, both of which must be true
+// at the same evaluation. A row is an ACTIVE alert: firing
+// (fireComboAlert, which re-verifies both conditions server-side
+// against the live Coinbase spot and closed hourly candles) and
+// deleting both remove the row, so it fires at most once and a
+// deleted combo never fires. rsi_period is BOUND at set time from
+// the player's live RSI period shown in the set-flow — changing
+// the chart RSI period later never changes this row. A combo
+// counts inside BOTH existing caps (price alerts max 3 and
+// indicator alerts max 3; no cap is raised), enforced in
+// createComboAlert and in the price/indicator/drawing creates.
+export const comboAlerts = sqliteTable("combo_alerts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  level: real("level").notNull(), // BTC/USD price level in dollars
+  direction: text("direction", { enum: ["up", "down"] }).notNull(), // price at-or-past level in this direction
+  rsiThreshold: integer("rsi_threshold").notNull(), // 30 | 70
+  rsiDirection: text("rsi_direction", { enum: ["up", "down"] }).notNull(), // RSI at-or-past threshold in this direction
+  rsiPeriod: integer("rsi_period").notNull(), // bound RSI period
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -663,6 +701,31 @@ export const cosmeticSetClaims = sqliteTable("cosmetic_set_claims", {
     .$defaultFn(() => new Date()),
 });
 
+// Saved Looks (Profile → Customize → Try-On Locker chip row): up to
+// three named outfit presets, one row per slot (1..3). Each row is
+// only a reference to a combo — avatar id + the equip values for
+// ring / card frame / nameplate, exactly as stored on player_profile.
+// A preset may reference a shop piece the player does not own yet
+// (saved from a Try-On preview); that grants nothing — ownership
+// still lives only in cosmetic_purchases, equipping a look skips
+// unowned pieces, and no coin ever moves here. Cosmetic-only: no
+// duel, trade, scoring, or collection-set path reads this table;
+// set progress counts owned pieces only.
+export const savedLooks = sqliteTable("saved_looks", {
+  slot: integer("slot").primaryKey(), // 1 | 2 | 3
+  name: text("name").notNull().default(""), // player name, ≤16 chars
+  avatarId: text("avatar_id").notNull().default("crown"),
+  ringColor: text("ring_color").notNull().default("lime"),
+  cardFrame: text("card_frame").notNull().default("default"),
+  nameplateStyle: text("nameplate_style").notNull().default("default"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 // ---------- Free Season Track (Home row → sheet; Profile flair) ----------
 // One row per season: a 14-Detroit-day window. Season 1 anchors on
 // the first Detroit day the track is live in the player's game (the
@@ -674,8 +737,10 @@ export const cosmeticSetClaims = sqliteTable("cosmetic_set_claims", {
 // runs, so they can always be hand-recomputed. At close (first read
 // past end_day_key) final_points + final_standings (JSON snapshot:
 // points, milestones/coins claimed, league stacks) are stamped once
-// and the next season starts clean; past seasons stay viewable and
-// their earned milestones stay claimable. Free-only forever: no
+// and the next season starts clean the day after the previous end;
+// past seasons stay viewable forever as archive cards, and
+// unclaimed milestones expire at season end (claimed coins/flair
+// are kept). Free-only forever: no
 // premium track, points cannot be bought.
 export const seasons = sqliteTable("seasons", {
   id: integer("id").primaryKey(), // season number: 1, 2, ...
@@ -684,6 +749,11 @@ export const seasons = sqliteTable("seasons", {
   finalPoints: integer("final_points"), // stamped at close
   finalStandings: text("final_standings"), // JSON snapshot at close
   closedAt: integer("closed_at", { mode: "timestamp_ms" }),
+  // Season-end ceremony bookkeeping: stamped when the exactly-once
+  // ceremony sheet is shown (claimSeasonCeremony). No coins move —
+  // this only stops the ceremony re-firing on reopen/reload. The
+  // archive card stays viewable forever after.
+  ceremonySeenAt: integer("ceremony_seen_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -705,6 +775,25 @@ export const seasonClaims = sqliteTable("season_claims", {
   claimedAt: integer("claimed_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
+});
+
+// Season Contract (Season 2): the player's own 3 picked goals from
+// the fixed printed menu, one row per contract season. goal_keys is
+// a JSON array of exactly 3 goal keys (enforced server-side on every
+// save); picks change freely until the season's day 1, then lock —
+// the lock is derived from the seasons window, never stored, so it
+// can never drift from the real season dates. Progress is DERIVED
+// from the real in-window record on every read, never stored.
+// flair_granted_at stamps the exactly-once "Contract Kept" flair
+// grant (cosmetic only, no coins); the title-history row written in
+// the same step is the permanent record. No coin path reads this.
+export const seasonContracts = sqliteTable("season_contracts", {
+  seasonId: integer("season_id").primaryKey(), // contract season: 2
+  goalKeys: text("goal_keys").notNull(), // JSON array of 3 goal keys
+  savedAt: integer("saved_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  flairGrantedAt: integer("flair_granted_at", { mode: "timestamp_ms" }),
 });
 
 // ---------- Chart Bar Replay Trainer (Trade tab) ----------
@@ -750,6 +839,57 @@ export const replaySessions = sqliteTable("replay_sessions", {
 // counting these rows — no coin prize, no farming. Later replays
 // the same day are practice-only and insert nothing.
 export const replayCredits = sqliteTable("replay_credits", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  dayKey: text("day_key").notNull(), // Detroit day the credit was earned
+  sessionId: integer("session_id").notNull(),
+  xp: integer("xp").notNull().default(10),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---------- Pattern Rush 60s (Home tab) ----------
+// A 60-second speed-read run on REAL historical Coinbase hourly
+// candles. The server deals a shuffled pool of windows (12 candles
+// shown + the 3 that decide the answer) and stores the FULL pool
+// here; the player only ever receives the current window's 12 shown
+// candles (timestamps stripped) and, after tapping, that window's 3
+// reveal candles plus the next window's 12 shown. Future candles
+// never reach the device before the tap. Practice only: no rush
+// code path reads or writes wallet / ledger / positions / trades,
+// so no coin can be won, lost, or spent here. started_at is the
+// server's own clock start — the 60-second deadline and the answer
+// grace are validated against it server-side, never the device
+// clock. status: active | completed (clock ran out — the only
+// state that counts toward bests) | quit (abandoned mid-run:
+// scores nothing, earns nothing, updates no best).
+export const rushSessions = sqliteTable("rush_sessions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  dayKey: text("day_key").notNull(), // Detroit day the run started
+  status: text("status", { enum: ["active", "completed", "quit"] })
+    .notNull()
+    .default("active"),
+  windows: text("windows").notNull(), // JSON: dealt pool, each 15 candles incl. timestamps (server-only)
+  currentIndex: integer("current_index").notNull().default(0), // window being read
+  score: integer("score").notNull().default(0), // correct reads
+  attempted: integer("attempted").notNull().default(0), // reads tapped
+  currentStreak: integer("current_streak").notNull().default(0),
+  bestStreak: integer("best_streak").notNull().default(0),
+  scoredEligible: integer("scored_eligible").notNull().default(0), // no rush credit yet today at start
+  creditAwarded: integer("credit_awarded").notNull().default(0), // this run won today's XP credit
+  startedAt: integer("started_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  completedAt: integer("completed_at", { mode: "timestamp_ms" }),
+});
+
+// One scored rush per Detroit day: the first COMPLETED rush of the
+// day inserts the day's credit row (unique day_key in migration
+// 0041 makes a second credit impossible at the storage layer, even
+// for simultaneous finishes) and Trader Level XP derives from
+// counting these rows — no coin prize, no farming. Later rushes
+// the same day are practice-only and insert nothing.
+export const rushCredits = sqliteTable("rush_credits", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   dayKey: text("day_key").notNull(), // Detroit day the credit was earned
   sessionId: integer("session_id").notNull(),
@@ -993,6 +1133,27 @@ export const chartDrawings = sqliteTable("chart_drawings", {
   t2: integer("t2"), // trendline second anchor time (null for a ray)
   p2: real("p2"), // trendline second anchor price (null for a ray)
   createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+
+// ---------- Chart note pins (Trade tab) ----------
+// The player's own words pinned to one candle (anchor_t = that
+// candle's time in epoch seconds, anchor_price = the close the
+// scrub readout showed), max 10 rows and 80 characters each
+// (enforced in createChartNote / updateChartNote). Notes are
+// annotations only: no order, coin, duel, or scoring code path
+// ever reads this table.
+export const chartNotes = sqliteTable("chart_notes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  anchorT: integer("anchor_t").notNull(), // pinned candle time, epoch seconds
+  anchorPrice: real("anchor_price").notNull(), // pinned candle close
+  text: text("text").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
 });

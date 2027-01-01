@@ -81,6 +81,63 @@ import {
 
 const okResponse = z.object({ ok: z.boolean(), message: z.string() });
 
+// The one live BTC/USD spot read (free Coinbase public API): the
+// price alerts are checked against, and the price a drawing-cross
+// alert's direction is auto-set from. Never invents a price — a
+// failed read comes back ok:false with the reason.
+async function fetchCoinbaseSpot(): Promise<{
+  ok: boolean;
+  price: number | null;
+  message: string;
+}> {
+  try {
+    const res = await fetch("https://api.coinbase.com/v2/prices/BTC-USD/spot", {
+      headers: { accept: "application/json" },
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        price: null,
+        message: `Coinbase quote source returned ${res.status} — alerts keep waiting on the last live price.`,
+      };
+    }
+    const json = (await res.json()) as {
+      data?: { amount?: string; base?: string; currency?: string };
+    };
+    if (json.data?.base === "BTC" && json.data?.currency === "USD") {
+      const amount = Number(json.data.amount);
+      if (Number.isFinite(amount) && amount > 0) {
+        return { ok: true, price: amount, message: "Live BTC/USD spot from Coinbase." };
+      }
+    }
+    return {
+      ok: false,
+      price: null,
+      message: "Coinbase sent no usable BTC/USD spot price — alerts keep waiting on the last live price.",
+    };
+  } catch {
+    return {
+      ok: false,
+      price: null,
+      message: "Couldn't reach the Coinbase quote source — alerts keep waiting on the last live price.",
+    };
+  }
+}
+
+// A drawing's line price at a moment in time (epoch seconds): a
+// horizontal ray is its fixed anchor price; a trendline is the
+// straight line through its two time+price anchors, extrapolated
+// to that moment. Anchors are time+price, never candle index.
+function drawingLinePriceAt(
+  d: { kind: "ray" | "trendline"; t1: number; p1: number; t2: number | null; p2: number | null },
+  atSec: number,
+): number {
+  if (d.kind === "trendline" && d.t2 != null && d.p2 != null && d.t2 !== d.t1) {
+    return d.p1 + ((d.p2 - d.p1) * (atSec - d.t1)) / (d.t2 - d.t1);
+  }
+  return d.p1;
+}
+
 // Illustrated avatar catalog ids + ring colors. The artwork itself is
 // client-side inline SVG (client/src/avatars.tsx); the server stores
 // only the chosen ids on the player card and validates against these
@@ -226,6 +283,13 @@ const indicatorSettingsSchema = z.object({
   // hour never repaints them.
   adxOn: z.boolean(),
   adxPeriod: z.number().int().min(2).max(100),
+  // OBV + Volume pane (Trade sub-chart pane): obvOn toggles its
+  // own pane under the oscillator/ADX panes — volume bars plus the
+  // On-Balance Volume line from CLOSED hourly candles only.
+  // obvEmaPeriod is the optional EMA smoothing on the OBV line:
+  // 0 = Raw (the line is OBV itself), 2-50 = EMA of that period.
+  obvOn: z.boolean(),
+  obvEmaPeriod: z.number().int().min(0).max(50),
   // Ichimoku Cloud (Trade main-chart overlay): cloudOn toggles
   // the displaced Senkou span cloud, cloudTenkan / cloudKijun /
   // cloudSenkou are its three midpoint periods on CLOSED hourly
@@ -237,6 +301,32 @@ const indicatorSettingsSchema = z.object({
   cloudTenkan: z.number().int().min(2).max(100),
   cloudKijun: z.number().int().min(2).max(200),
   cloudSenkou: z.number().int().min(2).max(300),
+  // Pivot Points (Trade main-chart overlay): pivotOn toggles the
+  // classic floor levels P / R1–R3 / S1–S3, pivotPeriod picks the
+  // prior period they are computed from — the prior UTC day or
+  // the prior UTC week (Mon–Sun), from real Coinbase daily
+  // candles. Display-only: no alerting is bound to them.
+  pivotOn: z.boolean(),
+  pivotPeriod: z.enum(["daily", "weekly"]),
+  // My Trade Markers (Trade main chart): the player's own BTC
+  // fills drawn at their exact time + fill price. Display-only —
+  // markers never place orders or move coins.
+  tradeMarkersOn: z.boolean(),
+  // Market Structure Map (Trade main-chart overlay): structureOn
+  // toggles the swing labels (HH/HL/LH/LL), BOS/CHoCH break lines
+  // and flip level; structureLength is the swing length N — a
+  // swing high/low must beat the N closed hourly candles on each
+  // side and is only labeled once its N right-side candles have
+  // closed, so labels never repaint. Only 3 / 5 / 8 are offered.
+  structureOn: z.boolean(),
+  structureLength: z.union([z.literal(3), z.literal(5), z.literal(8)]),
+  // Donchian Channels (Trade main-chart overlay): dcOn toggles the
+  // breakout channel, dcPeriod is how many PRIOR closed hourly
+  // candles set its edges — upper = highest high, lower = lowest
+  // low, mid = their average. The forming hour never counts, so a
+  // close beyond an edge is a true new dcPeriod-hour high/low.
+  dcOn: z.boolean(),
+  dcPeriod: z.number().int().min(5).max(100),
 });
 
 type IndicatorSettings = z.infer<typeof indicatorSettingsSchema>;
@@ -282,6 +372,11 @@ const DEFAULT_INDICATOR_SETTINGS: IndicatorSettings = {
   // the player taps the ADX chip.
   adxOn: false,
   adxPeriod: 14,
+  // OBV ships OFF smoothed with EMA9, so a profile stored before
+  // it existed loads with its chart unchanged until the player
+  // taps the OBV chip.
+  obvOn: false,
+  obvEmaPeriod: 9,
   // Ichimoku Cloud ships OFF at the classic 9 / 26 / 52 setup,
   // so a profile stored before it existed loads with its chart
   // unchanged until the player taps the Cloud chip.
@@ -289,6 +384,25 @@ const DEFAULT_INDICATOR_SETTINGS: IndicatorSettings = {
   cloudTenkan: 9,
   cloudKijun: 26,
   cloudSenkou: 52,
+  // Pivot Points ship OFF on the daily (prior UTC day) period, so
+  // a profile stored before they existed loads with its chart
+  // unchanged until the player taps the Pivot chip.
+  pivotOn: false,
+  pivotPeriod: "daily",
+  // Trade markers ship ON: a profile stored before they existed
+  // loads with its own fills already on the chart (the toggle in
+  // the Setup area turns them off, persisted like the rest).
+  tradeMarkersOn: true,
+  // Market Structure Map ships OFF at swing length 5, so a
+  // profile stored before it existed loads with its chart
+  // unchanged until the player taps the Structure chip.
+  structureOn: false,
+  structureLength: 5,
+  // Donchian Channels ship OFF at the classic 20 closed hourly
+  // candles, so a profile stored before they existed loads with
+  // its chart unchanged until the player taps the DC chip.
+  dcOn: false,
+  dcPeriod: 20,
 };
 
 // Stored JSON → typed settings. Anything missing or out of range
@@ -703,6 +817,19 @@ const stateResponse = z.object({
       // paid (cosmetic_set_claims rows) — the Customize sheet shows
       // those as claimed and never offers the bonus again.
       claimed_cosmetic_sets: z.array(z.string()),
+      // Saved Looks presets (slots 1..3) — combo references only;
+      // a piece named here is owned only if it is also in
+      // owned_cosmetics (or a free piece). Cosmetic-only.
+      saved_looks: z.array(
+        z.object({
+          slot: z.number(),
+          name: z.string(),
+          avatar_id: z.string(),
+          ring_color: z.string(),
+          card_frame: z.string(),
+          nameplate_style: z.string(),
+        }),
+      ),
       indicator_settings: indicatorSettingsSchema,
       onboarded: z.boolean(),
       // Coached first duel: pending (offered) | skipped | done.
@@ -1436,6 +1563,77 @@ const duelReviewResponse = z.object({
 });
 type DuelReviewResponse = z.infer<typeof duelReviewResponse>;
 
+// ---------- ghost race (Battle, practice vs your best duel) ----------
+// Read-only: the ghost is the player's own best finished duel that
+// has a stored lap record — highest final your_points first, ties
+// to the most recent. Its real 30s lap points (the exact splits
+// Duel Review shows, from loadDuelReview) are the splits to beat.
+// No finished duel with lap data = no ghost, said plainly; a ghost
+// is never simulated. Nothing here writes.
+const ghostRaceResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  ghost: z
+    .object({
+      duel_id: z.number(),
+      opponent: z.string(),
+      kind: z.string(),
+      game_number: z.number(),
+      your_points: z.number(),
+      opp_points: z.number().nullable(),
+      winner: z.string().nullable(),
+      completed_at: z.string().nullable(),
+      laps: z.array(
+        z.object({
+          lap: z.number(),
+          mark_sec: z.number(),
+          your_points: z.number(),
+        }),
+      ),
+    })
+    .nullable(),
+});
+type GhostRaceResponse = z.infer<typeof ghostRaceResponse>;
+
+async function loadGhostRace(ctx: Ctx): Promise<GhostRaceResponse> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.duels)
+    .where(eq(schema.duels.status, "completed"))
+    .orderBy(desc(schema.duels.yourPoints), desc(schema.duels.id));
+  for (const d of rows) {
+    if (d.yourPoints == null) continue;
+    const review = await loadDuelReview(ctx, d.id);
+    if (!review.has_lap_data || review.laps.length === 0) continue;
+    return {
+      ok: true,
+      message: "Ghost loaded from your best finished duel with a lap record.",
+      ghost: {
+        duel_id: d.id,
+        opponent: d.opponent,
+        kind: d.kind,
+        game_number: d.gameNumber,
+        your_points: review.your_points ?? d.yourPoints,
+        opp_points: review.opp_points,
+        winner: d.winner ?? null,
+        completed_at: d.completedAt ? d.completedAt.toISOString() : null,
+        laps: review.laps.map((l) => ({
+          lap: l.lap,
+          mark_sec: l.mark_sec,
+          your_points: l.your_points,
+        })),
+      },
+    };
+  }
+  return {
+    ok: true,
+    message:
+      "No ghost yet — finish a duel with a lap record and your best one becomes the ghost to race.",
+    ghost: null,
+  };
+}
+
 async function loadDuelReview(ctx: Ctx, duelId: number): Promise<DuelReviewResponse> {
   const empty: DuelReviewResponse = {
     ok: true,
@@ -2049,6 +2247,77 @@ async function applyCosmeticEquip(ctx: Ctx, item: CosmeticItem): Promise<void> {
   } else {
     await setProfileCosmetics(ctx, { nameplateStyle: item.equip });
   }
+}
+
+// ---------- Saved Looks presets (Profile → Customize chip row) ----------
+// Three named outfit presets (saved_looks slots 1..3): avatar + ring
+// + card frame + nameplate stored as the same equip values the
+// player card wears. A preset is only a reference to a combo — it
+// can name a shop piece saved from a Try-On preview before that
+// piece is owned, but referencing is not owning: ownership lives
+// only in cosmetic_purchases, equipping a look applies owned/free
+// pieces atomically in one profile write and skips unowned ones
+// (named plainly in the reply), and no coin ever moves here.
+// Nothing in duel/trade/scoring/collection code reads saved_looks.
+type LookKind = "ring" | "frame" | "nameplate";
+const LOOK_KIND_LABEL: Record<LookKind, string> = {
+  ring: "ring",
+  frame: "card frame",
+  nameplate: "nameplate",
+};
+
+function lookPieceItem(kind: LookKind, equip: string): CosmeticItem | undefined {
+  return COSMETIC_CATALOG.find((i) => i.kind === kind && i.equip === equip);
+}
+
+// A piece value names a real piece: a free ring / default frame or
+// nameplate, or a shop catalog item of that kind.
+function validLookPiece(kind: LookKind, equip: string): boolean {
+  if (kind === "ring" && (RING_COLORS as readonly string[]).includes(equip)) {
+    return true;
+  }
+  if (kind !== "ring" && equip === "default") return true;
+  return lookPieceItem(kind, equip) != null;
+}
+
+// Owned = free piece, or a shop piece with a cosmetic_purchases row.
+function lookPieceOwned(
+  kind: LookKind,
+  equip: string,
+  ownedIds: Set<string>,
+): boolean {
+  if (kind === "ring" && (RING_COLORS as readonly string[]).includes(equip)) {
+    return true;
+  }
+  if (kind !== "ring" && equip === "default") return true;
+  const item = lookPieceItem(kind, equip);
+  return item ? ownedIds.has(item.id) : false;
+}
+
+async function ownedCosmeticIds(ctx: Ctx): Promise<Set<string>> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.cosmeticPurchases);
+  return new Set(rows.map((r) => r.itemId));
+}
+
+// The unowned shop pieces a combo references, named for plain copy.
+function unownedLookPieces(
+  combo: { ringColor: string; cardFrame: string; nameplateStyle: string },
+  ownedIds: Set<string>,
+): Array<{ kind: LookKind; name: string }> {
+  const pieces: Array<{ kind: LookKind; equip: string }> = [
+    { kind: "ring", equip: combo.ringColor },
+    { kind: "frame", equip: combo.cardFrame },
+    { kind: "nameplate", equip: combo.nameplateStyle },
+  ];
+  const out: Array<{ kind: LookKind; name: string }> = [];
+  for (const p of pieces) {
+    if (!lookPieceOwned(p.kind, p.equip, ownedIds)) {
+      const item = lookPieceItem(p.kind, p.equip);
+      if (item) out.push({ kind: p.kind, name: item.name });
+    }
+  }
+  return out;
 }
 
 // ---------- Massive Upgrade Phase 1: bot wallets + title ledger ----------
@@ -2688,6 +2957,11 @@ async function loadState(ctx: Ctx): Promise<StateResponse> {
     .from(schema.cosmeticSetClaims)
     .orderBy(asc(schema.cosmeticSetClaims.id));
 
+  const savedLooks = await db
+    .select()
+    .from(schema.savedLooks)
+    .orderBy(asc(schema.savedLooks.slot));
+
   const allDuelsForMeta = await db.select().from(schema.duels);
   const [txns, positions, trades, duels, signals, milestones] =
     await Promise.all([
@@ -2729,6 +3003,14 @@ async function loadState(ctx: Ctx): Promise<StateResponse> {
             .filter((c) => c.price === 0)
             .map((c) => c.itemId),
           claimed_cosmetic_sets: setClaims.map((c) => c.setId),
+          saved_looks: savedLooks.map((l) => ({
+            slot: l.slot,
+            name: l.name,
+            avatar_id: l.avatarId,
+            ring_color: l.ringColor,
+            card_frame: l.cardFrame,
+            nameplate_style: l.nameplateStyle,
+          })),
           indicator_settings: parseIndicatorSettings(prof.indicatorSettings),
           onboarded: prof.onboardedAt != null,
           coach_duel_state: prof.coachDuelState ?? "pending",
@@ -4738,6 +5020,10 @@ type PatternRoundGen = {
 async function generatePatternRounds(
   dayKey: string,
   settings: IndicatorSettings,
+  // Archive replay of a day that was never dealt: generate as of
+  // that day's Detroit close, so the seed deals the same cuts it
+  // would have dealt then instead of drifting with today's date.
+  asOfMs: number = Date.now(),
 ): Promise<PatternRoundGen[] | null> {
   const dayNum = Math.floor(Date.parse(`${dayKey}T00:00:00Z`) / 86400000);
   let s = (dayNum ^ 0x85ebca6b) >>> 0;
@@ -4747,7 +5033,7 @@ async function generatePatternRounds(
   };
   const firstCutHour = PATTERN_FIRST_CUT_HOUR + PATTERN_WINDOW_HOURS;
   const lastCutHour =
-    Math.floor(Date.now() / 3600000) - 48 - PATTERN_NEXT_HOURS;
+    Math.floor(asOfMs / 3600000) - 48 - PATTERN_NEXT_HOURS;
   if (lastCutHour <= firstCutHour) return null;
   const usedHours: number[] = [];
   const rounds: PatternRoundGen[] = [];
@@ -4928,6 +5214,119 @@ const patternAnswerResponse = z.object({
 });
 
 type PatternAnswerResponse = z.infer<typeof patternAnswerResponse>;
+
+
+// --- Pattern Hunter Archive (practice replay of past days) -------
+// Past Detroit days' three rounds, replayable practice-only. A day
+// that was dealt live reads its STORED rows (same cuts, choices,
+// and the player's original answer); a day never played is
+// generated from that day's seed as of its Detroit close and is
+// labeled not played — no original answer is invented. Nothing in
+// the archive writes: no coins, no XP, no streak/quest/season
+// credit, and the stored record is never touched. Future candles
+// are withheld until the practice answer, same as live Hunter.
+const PATTERN_ARCHIVE_DAYS = 14;
+
+type ArchiveRound = {
+  cutTs: number;
+  kind: "direction" | "pattern";
+  question: string;
+  choices: string[];
+  correctChoice: string;
+  indicatorLine: string;
+  outcomePct: number;
+  originalChosen: string | null;
+  originalCorrect: boolean | null;
+};
+
+function archiveDayValid(dayKey: string): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) return "That isn't a day on the archive board.";
+  const todayKey = detroitDayKey(new Date());
+  if (dayKey >= todayKey)
+    return "The archive holds past Detroit days only — today's quiz is the live one above.";
+  if (dayKey < addDaysKey(todayKey, -PATTERN_ARCHIVE_DAYS))
+    return `The archive reaches back ${PATTERN_ARCHIVE_DAYS} Detroit days — that day has rolled off.`;
+  return null;
+}
+
+async function loadArchiveDay(
+  ctx: Ctx,
+  dayKey: string,
+): Promise<{ dealt: boolean; rounds: ArchiveRound[] } | null> {
+  const rows = await loadPatternRows(ctx, dayKey);
+  if (rows.length === 3) {
+    return {
+      dealt: true,
+      rounds: rows.map((r) => ({
+        cutTs: r.cutTs,
+        kind: r.kind,
+        question: r.question,
+        choices: parsePatternChoices(r.choices),
+        correctChoice: r.correctChoice,
+        indicatorLine: r.indicatorLine,
+        outcomePct: r.outcomePct,
+        originalChosen: r.chosen,
+        originalCorrect: r.correct == null ? null : r.correct === 1,
+      })),
+    };
+  }
+  const db = ctx.db<typeof schema>();
+  const profileRows = await db.select().from(schema.playerProfile);
+  const settings = profileRows[0]
+    ? parseIndicatorSettings(profileRows[0].indicatorSettings)
+    : DEFAULT_INDICATOR_SETTINGS;
+  const asOfMs = detroitWallToUtcMs(addDaysKey(dayKey, 1), 0, 0);
+  const gens = await generatePatternRounds(dayKey, settings, asOfMs);
+  if (!gens) return null;
+  return {
+    dealt: false,
+    rounds: gens.map((g) => ({
+      cutTs: g.cutTs,
+      kind: g.kind,
+      question: g.question,
+      choices: g.choices,
+      correctChoice: g.correctChoice,
+      indicatorLine: g.indicatorLine,
+      outcomePct: g.outcomePct,
+      originalChosen: null,
+      originalCorrect: null,
+    })),
+  };
+}
+
+const patternArchiveDayResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  day_key: z.string(),
+  dealt: z.boolean(),
+  played: z.boolean(),
+  rounds: z.array(
+    z.object({
+      round_index: z.number(),
+      kind: z.enum(["direction", "pattern"]),
+      question: z.string(),
+      choices: z.array(z.string()),
+      snippet: z.array(patternCandleSchema),
+    }),
+  ),
+});
+type PatternArchiveDayResponse = z.infer<typeof patternArchiveDayResponse>;
+
+const patternArchiveAnswerResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  correct: z.boolean().nullable(),
+  correct_choice: z.string().nullable(),
+  outcome_pct: z.number().nullable(),
+  indicator_line: z.string().nullable(),
+  next: z.array(patternCandleSchema),
+  original_chosen: z.string().nullable(),
+  original_correct: z.boolean().nullable(),
+  dealt: z.boolean(),
+});
+type PatternArchiveAnswerResponse = z.infer<
+  typeof patternArchiveAnswerResponse
+>;
 
 // --- Pattern Library — every Radar pattern, with receipts --------
 // The library covers EXACTLY the eleven patterns Pattern Radar
@@ -7516,6 +7915,7 @@ const XP_PER_QUEST = 15;
 const XP_PER_QUIZ_CORRECT = 10;
 const XP_PER_STREAK_DAY = 2;
 const XP_PER_REPLAY_DAY = 10; // Bar Replay Trainer scored day (once per Detroit day)
+const XP_PER_RUSH_DAY = 10; // Pattern Rush scored day (once per Detroit day)
 
 const LEVEL_LADDER = [
   { level: 1, name: "Rookie", threshold: 0, unlockItemId: null },
@@ -7539,22 +7939,38 @@ type LevelRung = (typeof LEVEL_LADDER)[number];
 // feed's streak milestones are derived from (which mirrors
 // computeStreak's walk). Monotonic in practice: real activity and
 // recorded saves only ever add days.
-async function countedStreakDays(ctx: Ctx): Promise<number> {
+// beforeDayKey (Season Contract level baseline): the same counted
+// set and the same walk, anchored on the day before the cutoff and
+// reading only records dated before it — an as-of reading of this
+// one derivation, never a second streak formula.
+async function countedStreakDays(
+  ctx: Ctx,
+  beforeDayKey?: string,
+): Promise<number> {
   const db = ctx.db<typeof schema>();
   const [tradeRows, duelRows, saveRows] = await Promise.all([
     db.select().from(schema.trades),
     db.select().from(schema.duels),
     db.select().from(schema.streakSaves),
   ]);
+  const inScope = (k: string) => beforeDayKey == null || k < beforeDayKey;
   const activity = new Set<string>();
-  for (const t of tradeRows) activity.add(detroitDayKey(t.createdAt));
-  for (const d of duelRows) activity.add(detroitDayKey(d.createdAt));
+  for (const t of tradeRows) {
+    const k = detroitDayKey(t.createdAt);
+    if (inScope(k)) activity.add(k);
+  }
+  for (const d of duelRows) {
+    const k = detroitDayKey(d.createdAt);
+    if (inScope(k)) activity.add(k);
+  }
   const counted = new Set<string>([
     ...activity,
-    ...saveRows.map((s) => s.dayKey),
+    ...saveRows.map((s) => s.dayKey).filter(inScope),
   ]);
   if (activity.size > 0) {
-    const todayKey = detroitDayKey(new Date());
+    const todayKey = beforeDayKey
+      ? addDaysKey(beforeDayKey, -1)
+      : detroitDayKey(new Date());
     let cursor = todayKey;
     let gapHandled = false;
     for (let i = 0; i < 3660; i++) {
@@ -7567,7 +7983,7 @@ async function countedStreakDays(ctx: Ctx): Promise<number> {
       if (!activity.has(below)) break;
       const gapWeek = weekStartKey(cursor);
       const weekSaveUsed = saveRows.some(
-        (s) => weekStartKey(s.dayKey) === gapWeek,
+        (s) => inScope(s.dayKey) && weekStartKey(s.dayKey) === gapWeek,
       );
       if (weekSaveUsed) break; // at-risk gap: the missed day never counts
       counted.add(cursor); // the week's free freeze covers this miss
@@ -7604,26 +8020,54 @@ type TraderLevelInfo = {
 // counts quest-claim rows (a claim exists only after the server
 // verified the quest was complete); "quiz rounds aced" counts
 // Pattern Hunter plays the server marked correct.
-async function computeTraderLevel(ctx: Ctx): Promise<TraderLevelInfo> {
+// beforeDayKey (Season Contract level baseline): the same XP table
+// over only the records dated before the cutoff, each source on its
+// own Detroit day (trade/duel-completion day, quest_date, pick/quiz
+// day_key, credit day_key) — an as-of reading of this one
+// derivation, never a second XP formula.
+async function computeTraderLevel(
+  ctx: Ctx,
+  beforeDayKey?: string,
+): Promise<TraderLevelInfo> {
   const db = ctx.db<typeof schema>();
-  const [tradeRows, duelRows, claimRows, playRows, replayCreditRows, streakDays] =
-    await Promise.all([
-      db.select().from(schema.trades),
-      db.select().from(schema.duels),
-      db.select().from(schema.questClaims),
-      db.select().from(schema.patternHunterPlays),
-      db.select().from(schema.replayCredits),
-      countedStreakDays(ctx),
-    ]);
-  const tradeCount = tradeRows.length;
+  const [
+    tradeRows,
+    duelRows,
+    claimRows,
+    playRows,
+    replayCreditRows,
+    rushCreditRows,
+    streakDays,
+  ] = await Promise.all([
+    db.select().from(schema.trades),
+    db.select().from(schema.duels),
+    db.select().from(schema.questClaims),
+    db.select().from(schema.patternHunterPlays),
+    db.select().from(schema.replayCredits),
+    db.select().from(schema.rushCredits),
+    countedStreakDays(ctx, beforeDayKey),
+  ]);
+  const inScope = (k: string) => beforeDayKey == null || k < beforeDayKey;
+  const tradeCount = tradeRows.filter((t) =>
+    inScope(detroitDayKey(t.createdAt)),
+  ).length;
+  const duelInScope = (d: (typeof duelRows)[number]) =>
+    beforeDayKey == null ||
+    (d.completedAt != null && detroitDayKey(d.completedAt) < beforeDayKey);
   const duelWins = duelRows.filter(
-    (d) => d.status === "completed" && d.winner === "you",
+    (d) => d.status === "completed" && d.winner === "you" && duelInScope(d),
   ).length;
   // Nemesis double XP: the bonus stamped once at settlement.
-  const nemesisBonusXp = duelRows.reduce((sum, d) => sum + (d.xpBonus ?? 0), 0);
-  const nemesisWins = duelRows.filter((d) => (d.xpBonus ?? 0) > 0).length;
-  const questCount = claimRows.length;
-  const quizCorrect = playRows.filter((p) => p.correct === 1).length;
+  const nemesisBonusXp = duelRows
+    .filter(duelInScope)
+    .reduce((sum, d) => sum + (d.xpBonus ?? 0), 0);
+  const nemesisWins = duelRows.filter(
+    (d) => (d.xpBonus ?? 0) > 0 && duelInScope(d),
+  ).length;
+  const questCount = claimRows.filter((q) => inScope(q.questDate)).length;
+  const quizCorrect = playRows.filter(
+    (p) => p.correct === 1 && inScope(p.dayKey),
+  ).length;
   const sources: XpSource[] = [
     { key: "trades", label: "Trades made", each: XP_PER_TRADE, count: tradeCount, xp: tradeCount * XP_PER_TRADE },
     { key: "duel_wins", label: "Duels won", each: XP_PER_DUEL_WIN, count: duelWins, xp: duelWins * XP_PER_DUEL_WIN },
@@ -7632,7 +8076,8 @@ async function computeTraderLevel(ctx: Ctx): Promise<TraderLevelInfo> {
       : []),
     { key: "quests", label: "Quests completed", each: XP_PER_QUEST, count: questCount, xp: questCount * XP_PER_QUEST },
     { key: "quiz", label: "Quiz rounds aced", each: XP_PER_QUIZ_CORRECT, count: quizCorrect, xp: quizCorrect * XP_PER_QUIZ_CORRECT },
-    { key: "replay_days", label: "Bar Replay scored days", each: XP_PER_REPLAY_DAY, count: replayCreditRows.length, xp: replayCreditRows.length * XP_PER_REPLAY_DAY },
+    { key: "replay_days", label: "Bar Replay scored days", each: XP_PER_REPLAY_DAY, count: replayCreditRows.filter((r) => inScope(r.dayKey)).length, xp: replayCreditRows.filter((r) => inScope(r.dayKey)).length * XP_PER_REPLAY_DAY },
+    { key: "rush_days", label: "Pattern Rush scored days", each: XP_PER_RUSH_DAY, count: rushCreditRows.filter((r) => inScope(r.dayKey)).length, xp: rushCreditRows.filter((r) => inScope(r.dayKey)).length * XP_PER_RUSH_DAY },
     { key: "streak_days", label: "Streak days kept", each: XP_PER_STREAK_DAY, count: streakDays, xp: streakDays * XP_PER_STREAK_DAY },
   ];
   const xp = sources.reduce((s, x) => s + x.xp, 0);
@@ -7760,8 +8205,10 @@ type TraderLevelResponse = z.infer<typeof traderLevelResponse>;
 // so a pre-season pick settled after the season starts earns
 // nothing. At close (first read past the end day) the final points
 // + a standings snapshot stamp onto the season row, the next season
-// starts clean that day, and past seasons stay viewable with their
-// earned milestones still claimable.
+// starts clean that day, and past seasons stay viewable forever as
+// archive cards. Unclaimed milestones expire at season end;
+// claimed coins/flair are kept. The close also arms the exactly-
+// once season-end ceremony (claimSeasonCeremony bookkeeping).
 const SEASON_LENGTH_DAYS = 14;
 const SEASON_POINTS_TABLE = [
   { key: "duel", label: "Finished duel (win or lose)", points: 10 },
@@ -7918,7 +8365,14 @@ async function computeSeasonPoints(
 
 // Create Season 1 on first read; close a finished season (stamping
 // final points + standings snapshot once) and start the next clean
-// on the first read past its end day. Returns every season row.
+// on the first read past its end day. Seasons run back-to-back on a
+// fixed schedule — the next season's real start is the Detroit day
+// after the previous season's end, previewed during the finale, and
+// no points or rewards start before that day (points only ever
+// derive from actions inside a season's own window). Unclaimed
+// milestones expire at season end; claimed coins/flair are kept.
+// The close stamps the archive snapshot the season-end ceremony and
+// the past-season archive card read. Returns every season row.
 async function ensureSeasons(ctx: Ctx): Promise<SeasonRow[]> {
   const db = ctx.db<typeof schema>();
   const todayKey = detroitDayKey(new Date());
@@ -7937,8 +8391,11 @@ async function ensureSeasons(ctx: Ctx): Promise<SeasonRow[]> {
       .from(schema.seasons)
       .orderBy(asc(schema.seasons.id));
   }
-  const latest = rows[rows.length - 1];
-  if (latest && todayKey > latest.endDayKey) {
+  // Close every elapsed season in turn (a long absence can span
+  // more than one window) until the latest season contains today.
+  for (let guard = 0; guard < 60; guard++) {
+    const latest = rows[rows.length - 1];
+    if (!latest || todayKey <= latest.endDayKey) break;
     if (!latest.closedAt) {
       const pts = await computeSeasonPoints(
         ctx,
@@ -7958,6 +8415,9 @@ async function ensureSeasons(ctx: Ctx): Promise<SeasonRow[]> {
           stack: w.stack,
         })),
       ].sort((a, b) => b.stack - a.stack);
+      const flairThreshold =
+        SEASON_MILESTONES.find((m) => m.id === SEASON_FLAIR_MILESTONE)
+          ?.threshold ?? 200;
       await db
         .update(schema.seasons)
         .set({
@@ -7966,16 +8426,22 @@ async function ensureSeasons(ctx: Ctx): Promise<SeasonRow[]> {
             points: pts.total,
             milestones_claimed: claims.length,
             coins_claimed: claims.reduce((s, c) => s + c.rewardCoins, 0),
+            flair_earned: pts.total >= flairThreshold,
+            flair_claimed: claims.some(
+              (c) => c.milestoneId === SEASON_FLAIR_MILESTONE,
+            ),
+            milestones_expired: SEASON_MILESTONES.length - claims.length,
             standings,
           }),
           closedAt: new Date(),
         })
         .where(eq(schema.seasons.id, latest.id));
     }
+    const nextStart = addDaysKey(latest.endDayKey, 1);
     await db.insert(schema.seasons).values({
       id: latest.id + 1,
-      startDayKey: todayKey,
-      endDayKey: addDaysKey(todayKey, SEASON_LENGTH_DAYS - 1),
+      startDayKey: nextStart,
+      endDayKey: addDaysKey(nextStart, SEASON_LENGTH_DAYS - 1),
     });
     rows = await db
       .select()
@@ -7985,10 +8451,364 @@ async function ensureSeasons(ctx: Ctx): Promise<SeasonRow[]> {
   return rows;
 }
 
+// ---------- Season 2 Contract — pick your 3 goals ----------
+// Inside the season sheet: pick exactly 3 goals from the fixed
+// printed menu below before Season 2 day 1; picks change freely
+// until then and lock at Season 2's opening Detroit midnight (the
+// lock derives from the seasons window — the stored Season 2 row,
+// or the day after Season 1's stored end while Season 2 is still
+// the preview — never an invented date). Progress derives ONLY
+// from the real record inside the Season 2 window, reusing the
+// game's own derivations: completed wagered duels, settled Daily
+// Picks on their day_key, the Trade Journal's FIFO closes
+// (computeTradeJournal), the streak's counted days (trade/duel
+// days + freeze saves + the covered head gap, as Personal Records
+// reads them), Trader Level XP (computeTraderLevel, with the
+// baseline read as-of the Season 2 start), and completed Gauntlet
+// rounds. Pre-season record counts 0. Completing all 3 picked
+// goals earns the dated "Contract Kept — Season 2" flair exactly
+// once (flair_granted_at stamp + one title-history row), cosmetic
+// only — no coins move on pick, progress, or flair. Unpicked goals
+// show their printed target and no progress claim; partial
+// progress stays visible after the season ends.
+const CONTRACT_SEASON = 2;
+const CONTRACT_GOALS = [
+  {
+    key: "duel_wins",
+    label: "Win 5 wagered duels",
+    target: 5,
+    unit: "wagered duel wins",
+    detail:
+      "Completed duels you win with coins wagered, finished inside Season 2. Free title and comeback duels don't count.",
+  },
+  {
+    key: "daily_picks",
+    label: "10 correct Daily Picks",
+    target: 10,
+    unit: "correct Daily Picks",
+    detail:
+      "Daily Picks for Season 2 days that settle correct. A pick for a day before Season 2 never counts, whenever it settles.",
+  },
+  {
+    key: "green_closes",
+    label: "Close 3 trades green",
+    target: 3,
+    unit: "green closes",
+    detail:
+      "BTC closes inside Season 2 that book green on the Trade Journal's FIFO walk — the same closes the journal scores.",
+  },
+  {
+    key: "play_streak",
+    label: "7-day play streak",
+    target: 7,
+    unit: "streak days",
+    detail:
+      "Your longest run of counted play days inside Season 2 — a trade or duel entered each day, freeze saves counting exactly as they do on your streak flame.",
+  },
+  {
+    key: "next_level",
+    label: "Reach the next Trader Level",
+    target: 1,
+    unit: "XP gained in Season 2",
+    detail: "", // filled from the real level record below
+  },
+  {
+    key: "gauntlet_finish",
+    label: "Finish a Gauntlet",
+    target: 1,
+    unit: "Gauntlet round finished",
+    detail:
+      "Play a Gauntlet round to a result inside Season 2 — win or lose, the round must finish. An expired, unplayed round doesn't count.",
+  },
+] as const;
+type ContractGoalKey = (typeof CONTRACT_GOALS)[number]["key"];
+
+const seasonContractSchema = z.object({
+  season: z.number(),
+  start_day: z.string(),
+  end_day: z.string(),
+  // "picking": before Season 2 day 1, picks change freely.
+  // "live": Season 2 running, picks locked. "ended": final
+  // progress stays visible, picks stay locked.
+  phase: z.enum(["picking", "live", "ended"]),
+  locked: z.boolean(),
+  lock_label: z.string(), // e.g. "Dec 31, 2026 at 12:00 AM Detroit"
+  picked: z.array(z.string()),
+  saved_at: z.string().nullable(),
+  goals: z.array(
+    z.object({
+      key: z.string(),
+      label: z.string(),
+      detail: z.string(),
+      target: z.number(),
+      unit: z.string(),
+      picked: z.boolean(),
+      // Progress only for picked goals; unpicked goals claim none.
+      progress: z.number().nullable(),
+      progress_label: z.string().nullable(),
+      complete: z.boolean().nullable(),
+    }),
+  ),
+  completed_count: z.number(),
+  flair: z
+    .object({ label: z.string(), granted_at: z.string() })
+    .nullable(),
+});
+type SeasonContractView = z.infer<typeof seasonContractSchema>;
+
+// The Season 2 window from the stored season record: Season 2's own
+// row once it exists; while Season 1 is still running, the day
+// after Season 1's stored end (the same derivation the next-season
+// preview prints). Season dates are never invented or mutated here.
+function contractWindow(rows: SeasonRow[]): {
+  startDayKey: string;
+  endDayKey: string;
+} {
+  const row2 = rows.find((r) => r.id === CONTRACT_SEASON);
+  if (row2) return { startDayKey: row2.startDayKey, endDayKey: row2.endDayKey };
+  const prev = rows
+    .filter((r) => r.id < CONTRACT_SEASON)
+    .sort((a, b) => b.id - a.id)[0];
+  const startDayKey = prev
+    ? addDaysKey(prev.endDayKey, 1)
+    : detroitDayKey(new Date());
+  return {
+    startDayKey,
+    endDayKey: addDaysKey(startDayKey, SEASON_LENGTH_DAYS - 1),
+  };
+}
+
+function contractLockLabel(startDayKey: string): string {
+  const ms = detroitWallToUtcMs(startDayKey, 0, 0);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Detroit",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).formatToParts(new Date(ms));
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return `${get("month")} ${get("day")}, ${get("year")} at ${get("hour")}:${get("minute")} ${get("dayPeriod")} Detroit`;
+}
+
+async function loadSeasonContract(
+  ctx: Ctx,
+  rows: SeasonRow[],
+  todayKey: string,
+): Promise<SeasonContractView> {
+  const db = ctx.db<typeof schema>();
+  const { startDayKey, endDayKey } = contractWindow(rows);
+  const inWindow = (k: string) => k >= startDayKey && k <= endDayKey;
+  const phase =
+    todayKey < startDayKey
+      ? ("picking" as const)
+      : todayKey <= endDayKey
+        ? ("live" as const)
+        : ("ended" as const);
+  const contractRows = await db
+    .select()
+    .from(schema.seasonContracts)
+    .where(eq(schema.seasonContracts.seasonId, CONTRACT_SEASON));
+  const contractRow = contractRows[0] ?? null;
+  let picked: string[] = [];
+  if (contractRow) {
+    try {
+      const parsed: unknown = JSON.parse(contractRow.goalKeys);
+      if (Array.isArray(parsed)) {
+        picked = parsed.filter(
+          (k): k is string =>
+            typeof k === "string" &&
+            CONTRACT_GOALS.some((g) => g.key === k),
+        );
+      }
+    } catch {
+      picked = [];
+    }
+  }
+  const [duelRows, pickRows, tradeRows, txnRows, saveRows, streak] =
+    await Promise.all([
+      db.select().from(schema.duels),
+      db.select().from(schema.dailyPicks),
+      db.select().from(schema.trades),
+      db.select().from(schema.walletTxns),
+      db.select().from(schema.streakSaves),
+      computeStreak(ctx, false),
+    ]);
+  // Level goal: baseline is the Trader Level as of the Season 2
+  // start (records before day 1); progress is XP gained inside the
+  // window toward the next rung's threshold, so pre-season XP is
+  // the starting line and counts 0 toward the goal.
+  const [baseline, current] = await Promise.all([
+    computeTraderLevel(ctx, startDayKey),
+    computeTraderLevel(
+      ctx,
+      addDaysKey(todayKey <= endDayKey ? todayKey : endDayKey, 1),
+    ),
+  ]);
+  const journal = computeTradeJournal(tradeRows, txnRows, false, [], true);
+  // Longest counted-day run inside the window — the Personal
+  // Records play-streak counted set, windowed.
+  const countedAll = new Set<string>();
+  for (const t of tradeRows) countedAll.add(detroitDayKey(t.createdAt));
+  for (const d of duelRows) countedAll.add(detroitDayKey(d.createdAt));
+  for (const s of saveRows) countedAll.add(s.dayKey);
+  if (streak.virtualFreezeDay) countedAll.add(streak.virtualFreezeDay);
+  let streakRun = 0;
+  {
+    let run = 0;
+    let prev: string | null = null;
+    for (const key of [...countedAll].filter(inWindow).sort()) {
+      run = prev != null && addDaysKey(prev, 1) === key ? run + 1 : 1;
+      if (run > streakRun) streakRun = run;
+      prev = key;
+    }
+  }
+  const levelGap = baseline.next
+    ? baseline.next.threshold - baseline.xp
+    : 0;
+  const levelGained = baseline.next
+    ? Math.max(
+        0,
+        Math.min(current.xp, baseline.next.threshold) - baseline.xp,
+      )
+    : 0;
+  const counts: Record<ContractGoalKey, number> = {
+    duel_wins: duelRows.filter(
+      (d) =>
+        d.status === "completed" &&
+        d.winner === "you" &&
+        d.wager > 0 &&
+        d.completedAt != null &&
+        inWindow(detroitDayKey(d.completedAt)),
+    ).length,
+    daily_picks: pickRows.filter(
+      (p) => p.settledAt != null && p.correct === 1 && inWindow(p.dayKey),
+    ).length,
+    green_closes: journal.slices.filter(
+      (s) => s.pnl_coins > 0 && inWindow(s.day_key),
+    ).length,
+    play_streak: streakRun,
+    next_level: baseline.next ? levelGained : 1,
+    gauntlet_finish: duelRows.filter(
+      (d) =>
+        d.kind === "gauntlet" &&
+        d.status === "completed" &&
+        d.completedAt != null &&
+        inWindow(detroitDayKey(d.completedAt)),
+    ).length,
+  };
+  const targets: Record<ContractGoalKey, number> = {
+    duel_wins: 5,
+    daily_picks: 10,
+    green_closes: 3,
+    play_streak: 7,
+    next_level: baseline.next ? levelGap : 1,
+    gauntlet_finish: 1,
+  };
+  const levelDetail = baseline.next
+    ? `From where you stand when Season 2 starts: Level ${baseline.level} ${baseline.levelName} at ${baseline.xp} XP — reach Level ${baseline.next.level} ${baseline.next.name} at ${baseline.next.threshold} XP, ${levelGap} XP gained inside Season 2. XP from before Season 2 is your starting line and counts 0 toward this goal.`
+    : `You stand at Level ${baseline.level} ${baseline.levelName}, the top of the ladder — there is no next Trader Level to reach.`;
+  const goals = CONTRACT_GOALS.map((g) => {
+    const isPicked = picked.includes(g.key);
+    const target = targets[g.key];
+    const count = counts[g.key];
+    const progress = Math.min(count, target);
+    return {
+      key: g.key,
+      label: g.label,
+      detail: g.key === "next_level" ? levelDetail : g.detail,
+      target,
+      unit: g.unit,
+      picked: isPicked,
+      progress: isPicked ? progress : null,
+      progress_label: isPicked
+        ? phase === "picking"
+          ? `0 of ${target} ${g.unit} — progress starts when Season 2 starts`
+          : `${progress} of ${target} ${g.unit}${count > target ? ` (${count} on the record)` : ""}`
+        : null,
+      complete: isPicked ? count >= target : null,
+    };
+  });
+  const completedCount = goals.filter((g) => g.complete === true).length;
+  // Contract kept: all 3 picked goals complete inside the window
+  // earns the dated flair exactly once. The conditional stamp is
+  // the once-only gate; the title-history row is the permanent
+  // record. Cosmetic only — no wallet or ledger write anywhere.
+  let flairGrantedAt = contractRow?.flairGrantedAt ?? null;
+  if (
+    contractRow &&
+    picked.length === 3 &&
+    completedCount === 3 &&
+    !flairGrantedAt &&
+    phase !== "picking"
+  ) {
+    const now = new Date();
+    const stamped = await db
+      .update(schema.seasonContracts)
+      .set({ flairGrantedAt: now })
+      .where(
+        and(
+          eq(schema.seasonContracts.seasonId, CONTRACT_SEASON),
+          isNull(schema.seasonContracts.flairGrantedAt),
+        ),
+      )
+      .returning({ seasonId: schema.seasonContracts.seasonId });
+    if (stamped.length > 0) {
+      flairGrantedAt = now;
+      const profileRows = await db.select().from(schema.playerProfile);
+      const handle = profileRows[0]?.handle?.trim() || "You";
+      const keptLabels = CONTRACT_GOALS.filter((g) =>
+        picked.includes(g.key),
+      )
+        .map((g) => g.label)
+        .join("; ");
+      await db.insert(schema.titleHistory).values({
+        title: "season",
+        event: "contract_kept",
+        fromKind: null,
+        fromName: null,
+        toKind: "you",
+        toName: handle,
+        opponent: null,
+        score: null,
+        amountFrom: null,
+        amountTo: 3,
+        detail: `Contract Kept — Season ${CONTRACT_SEASON} flair earned — all 3 contract goals completed inside the Season ${CONTRACT_SEASON} window (${keptLabels}). Cosmetic only, no coins — earned, never bought.`,
+      });
+      ctx.invalidateQueries();
+    }
+  }
+  return {
+    season: CONTRACT_SEASON,
+    start_day: startDayKey,
+    end_day: endDayKey,
+    phase,
+    locked: phase !== "picking",
+    lock_label: contractLockLabel(startDayKey),
+    picked,
+    saved_at: contractRow ? contractRow.savedAt.toISOString() : null,
+    goals,
+    completed_count: completedCount,
+    flair: flairGrantedAt
+      ? {
+          label: `Contract Kept — Season ${CONTRACT_SEASON}`,
+          granted_at: flairGrantedAt.toISOString(),
+        }
+      : null,
+  };
+}
+
 const seasonFinalSchema = z.object({
   points: z.number(),
   milestones_claimed: z.number(),
   coins_claimed: z.number(),
+  // Stamped at close since the finale build; defaults keep any
+  // older snapshot readable.
+  flair_earned: z.boolean().default(false),
+  flair_claimed: z.boolean().default(false),
+  milestones_expired: z.number().default(0),
   standings: z.array(
     z.object({ name: z.string(), is_you: z.boolean(), stack: z.number() }),
   ),
@@ -8025,7 +8845,10 @@ const seasonViewSchema = z.object({
       threshold: z.number(),
       coins: z.number(),
       flair_label: z.string().nullable(),
-      state: z.enum(["claimed", "claimable", "locked"]),
+      // "expired": the season ended with this milestone unclaimed —
+      // unclaimed milestones expire at season end, claimed
+      // coins/flair are kept.
+      state: z.enum(["claimed", "claimable", "locked", "expired"]),
       points_to_go: z.number(),
       claimed_at: z.string().nullable(),
     }),
@@ -8041,6 +8864,37 @@ const seasonStateResponse = z.object({
   ),
   current: seasonViewSchema,
   past: z.array(seasonViewSchema),
+  // Season-end ceremony: the most recent closed season whose
+  // exactly-once ceremony sheet has not been shown yet, or null.
+  // Showing it stamps ceremony_seen_at (claimSeasonCeremony) — book-
+  // keeping only, no coins move; the archive card stays forever.
+  ceremony: z
+    .object({
+      season: z.number(),
+      start_day: z.string(),
+      end_day: z.string(),
+      points: z.number(),
+      milestones_claimed: z.number(),
+      milestones_total: z.number(),
+      coins_claimed: z.number(),
+      milestones_expired: z.number(),
+      flair_label: z.string(),
+      flair_threshold: z.number(),
+      flair_earned: z.boolean(),
+      flair_claimed: z.boolean(),
+    })
+    .nullable(),
+  // Next-season preview during the finale (final 48 hours) and
+  // alongside the ceremony: real dates only — it starts no points
+  // or rewards until its real start day.
+  next_preview: z
+    .object({
+      season: z.number(),
+      start_day: z.string(),
+      end_day: z.string(),
+      live: z.boolean(),
+    })
+    .nullable(),
   flair: z.array(
     z.object({
       season: z.number(),
@@ -8048,6 +8902,10 @@ const seasonStateResponse = z.object({
       claimed_at: z.string(),
     }),
   ),
+  // Season 2 Contract: pick exactly 3 goals before Season 2 day 1,
+  // locked at its opening Detroit midnight; progress from the real
+  // in-window record only. See loadSeasonContract.
+  contract: seasonContractSchema,
 });
 type SeasonStateResponse = z.infer<typeof seasonStateResponse>;
 type SeasonView = z.infer<typeof seasonViewSchema>;
@@ -8101,9 +8959,11 @@ async function seasonView(
           m.id === SEASON_FLAIR_MILESTONE ? seasonFlairLabel(row.id) : null,
         state: claim
           ? ("claimed" as const)
-          : points >= m.threshold
-            ? ("claimable" as const)
-            : ("locked" as const),
+          : todayKey > row.endDayKey
+            ? ("expired" as const)
+            : points >= m.threshold
+              ? ("claimable" as const)
+              : ("locked" as const),
         points_to_go: Math.max(0, m.threshold - points),
         claimed_at: claim ? claim.claimedAt.toISOString() : null,
       };
@@ -8123,6 +8983,67 @@ async function loadSeasonState(ctx: Ctx): Promise<SeasonStateResponse> {
   const currentRow = rows[rows.length - 1];
   if (!currentRow) throw new Error("Season failed to start.");
   const pastRows = rows.slice(0, -1).reverse();
+  const current = await seasonView(ctx, currentRow, claims, todayKey, true);
+  const contract = await loadSeasonContract(ctx, rows, todayKey);
+  const past = await Promise.all(
+    pastRows.map((r) => seasonView(ctx, r, claims, todayKey, false)),
+  );
+  // Exactly-once ceremony: newest closed season not yet shown.
+  const ceremonyRow = pastRows.find((r) => r.closedAt && !r.ceremonySeenAt);
+  const ceremonyView = ceremonyRow
+    ? past.find((p) => p.season === ceremonyRow.id)
+    : undefined;
+  const flairMilestone = SEASON_MILESTONES.find(
+    (m) => m.id === SEASON_FLAIR_MILESTONE,
+  );
+  const ceremony =
+    ceremonyRow && ceremonyView
+      ? {
+          season: ceremonyRow.id,
+          start_day: ceremonyRow.startDayKey,
+          end_day: ceremonyRow.endDayKey,
+          points: ceremonyView.points,
+          milestones_claimed: ceremonyView.milestones.filter(
+            (m) => m.state === "claimed",
+          ).length,
+          milestones_total: SEASON_MILESTONES.length,
+          coins_claimed: claims
+            .filter((c) => c.seasonId === ceremonyRow.id)
+            .reduce((s, c) => s + c.rewardCoins, 0),
+          milestones_expired: ceremonyView.milestones.filter(
+            (m) => m.state === "expired",
+          ).length,
+          flair_label: seasonFlairLabel(ceremonyRow.id),
+          flair_threshold: flairMilestone?.threshold ?? 200,
+          flair_earned:
+            ceremonyView.points >= (flairMilestone?.threshold ?? 200),
+          flair_claimed: claims.some(
+            (c) =>
+              c.seasonId === ceremonyRow.id &&
+              c.milestoneId === SEASON_FLAIR_MILESTONE,
+          ),
+        }
+      : null;
+  // Next-season preview: during the finale (final 48 hours — the
+  // last two Detroit days) preview the coming season; alongside a
+  // ceremony, preview the season that just started. Dates only —
+  // nothing earns before the real start day.
+  const nextPreview =
+    current.days_left <= 2
+      ? {
+          season: currentRow.id + 1,
+          start_day: addDaysKey(currentRow.endDayKey, 1),
+          end_day: addDaysKey(currentRow.endDayKey, SEASON_LENGTH_DAYS),
+          live: false,
+        }
+      : ceremony
+        ? {
+            season: currentRow.id,
+            start_day: currentRow.startDayKey,
+            end_day: currentRow.endDayKey,
+            live: todayKey >= currentRow.startDayKey,
+          }
+        : null;
   return {
     ok: true,
     today_key: todayKey,
@@ -8130,10 +9051,10 @@ async function loadSeasonState(ctx: Ctx): Promise<SeasonStateResponse> {
       label: r.label,
       points: r.points,
     })),
-    current: await seasonView(ctx, currentRow, claims, todayKey, true),
-    past: await Promise.all(
-      pastRows.map((r) => seasonView(ctx, r, claims, todayKey, false)),
-    ),
+    current,
+    past,
+    ceremony,
+    next_preview: nextPreview,
     flair: claims
       .filter((c) => c.milestoneId === SEASON_FLAIR_MILESTONE)
       .map((c) => ({
@@ -8141,6 +9062,231 @@ async function loadSeasonState(ctx: Ctx): Promise<SeasonStateResponse> {
         label: seasonFlairLabel(c.seasonId),
         claimed_at: c.claimedAt.toISOString(),
       })),
+    contract,
+  };
+}
+
+// ---------- Beat Buy-and-Hold (Home row → sheet) ----------
+// Read-only comparison: the player's real total coins (free wallet
+// + BTC position marked at the live Coinbase spot) against the
+// counterfactual of converting the same starting total at Season
+// start into BTC at that day's real Coinbase price and simply
+// holding. Starting total derives from the real record at the
+// season's opening Detroit midnight: free coins = current balance
+// minus every ledger entry since that instant; BTC qty = buys
+// minus sells before it; the position slice is marked at the
+// season-start price (the open of the Coinbase hourly candle
+// starting at that midnight). Both lines are charted at each
+// Detroit midnight since (real Coinbase hourly-candle opens) plus
+// the live point. Nothing is stored and no coins move. Coins
+// escrowed in live duels are in neither side and are named.
+const buyHoldResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  season: z.number(),
+  season_start_day: z.string(),
+  season_end_day: z.string(),
+  start_price: z.number().nullable(),
+  live_price: z.number().nullable(),
+  start_free_coins: z.number(),
+  start_btc_qty: z.number(),
+  start_position_coins: z.number(),
+  start_total_coins: z.number(),
+  ledger_entries_since_start: z.number(),
+  ledger_net_since_start: z.number(),
+  current_free_coins: z.number(),
+  current_btc_qty: z.number(),
+  current_position_coins: z.number(),
+  you_now_coins: z.number(),
+  hold_now_coins: z.number(),
+  diff_coins: z.number(),
+  escrowed_coins: z.number(),
+  points: z.array(
+    z.object({
+      day_key: z.string(),
+      label: z.string(),
+      price: z.number(),
+      you_coins: z.number(),
+      hold_coins: z.number(),
+    }),
+  ),
+});
+type BuyHoldResponse = z.infer<typeof buyHoldResponse>;
+
+async function loadBuyHoldComparison(ctx: Ctx): Promise<BuyHoldResponse> {
+  const db = ctx.db<typeof schema>();
+  const empty = (
+    message: string,
+    season: number,
+    startDay: string,
+    endDay: string,
+  ): BuyHoldResponse => ({
+    ok: false,
+    message,
+    season,
+    season_start_day: startDay,
+    season_end_day: endDay,
+    start_price: null,
+    live_price: null,
+    start_free_coins: 0,
+    start_btc_qty: 0,
+    start_position_coins: 0,
+    start_total_coins: 0,
+    ledger_entries_since_start: 0,
+    ledger_net_since_start: 0,
+    current_free_coins: 0,
+    current_btc_qty: 0,
+    current_position_coins: 0,
+    you_now_coins: 0,
+    hold_now_coins: 0,
+    diff_coins: 0,
+    escrowed_coins: 0,
+    points: [],
+  });
+  const seasonRows = await db
+    .select()
+    .from(schema.seasons)
+    .orderBy(asc(schema.seasons.id));
+  const season = seasonRows[seasonRows.length - 1];
+  if (!season) {
+    return empty(
+      "No season is on the record yet — open the season track first, then this comparison can start from its first day.",
+      0,
+      "",
+      "",
+    );
+  }
+  const now = new Date();
+  const startMs = detroitWallToUtcMs(season.startDayKey, 0, 0);
+  // Chart midnights: season start through today's Detroit midnight.
+  const todayKey = detroitDayKey(now);
+  const midnightKeys: string[] = [];
+  for (
+    let k = season.startDayKey;
+    k <= todayKey && midnightKeys.length <= SEASON_LENGTH_DAYS + 1;
+    k = addDaysKey(k, 1)
+  ) {
+    midnightKeys.push(k);
+  }
+  // Real Coinbase hourly candles covering every midnight (paged in
+  // 7-day windows under the host's candle cap).
+  const openBySec = new Map<number, number>();
+  const endSec = Math.floor(now.getTime() / 1000);
+  for (
+    let w = Math.floor(startMs / 1000) - 3600;
+    w <= endSec;
+    w += 7 * 86400
+  ) {
+    const page = await fetchBtcCandlesPage(
+      3600,
+      w,
+      Math.min(endSec, w + 7 * 86400),
+    );
+    if (!page.candles) {
+      return empty(
+        "Couldn't reach Coinbase for the season's BTC prices — nothing was guessed. Try again in a moment.",
+        season.id,
+        season.startDayKey,
+        season.endDayKey,
+      );
+    }
+    for (const c of page.candles) openBySec.set(c.t, c.open);
+  }
+  const startPrice = openBySec.get(Math.floor(startMs / 1000));
+  const livePrice = await fetchBtcSpotPrice();
+  if (startPrice == null || livePrice == null) {
+    return empty(
+      "Coinbase didn't send a usable BTC price for the season start or right now — nothing was guessed. Try again in a moment.",
+      season.id,
+      season.startDayKey,
+      season.endDayKey,
+    );
+  }
+  const [walletRows, txnRows, tradeRows, positionRows, duelRows] =
+    await Promise.all([
+      db.select().from(schema.wallet),
+      db.select().from(schema.walletTxns).orderBy(asc(schema.walletTxns.id)),
+      db.select().from(schema.trades).orderBy(asc(schema.trades.id)),
+      db.select().from(schema.positions),
+      db.select().from(schema.duels),
+    ]);
+  const balance = walletRows[0]?.balance ?? 0;
+  const freeAt = (ms: number) =>
+    balance -
+    txnRows
+      .filter((t) => t.createdAt.getTime() > ms)
+      .reduce((s, t) => s + t.amount, 0);
+  const qtyAt = (ms: number) =>
+    Math.max(
+      0,
+      tradeRows
+        .filter((t) => t.createdAt.getTime() <= ms)
+        .reduce((s, t) => s + (t.side === "buy" ? t.qty : -t.qty), 0),
+    );
+  const startFree = freeAt(startMs);
+  const startQty = qtyAt(startMs);
+  const startPositionCoins = startQty * startPrice;
+  const startTotal = startFree + startPositionCoins;
+  if (!(startTotal > 0)) {
+    return empty(
+      `Your ledger shows no coins at the Season ${season.id} start (${season.startDayKey}) to compare from — nothing to hold, nothing guessed.`,
+      season.id,
+      season.startDayKey,
+      season.endDayKey,
+    );
+  }
+  const holdBtc = startTotal / startPrice;
+  const points: BuyHoldResponse["points"] = [];
+  for (const k of midnightKeys) {
+    const ms = detroitWallToUtcMs(k, 0, 0);
+    const price = openBySec.get(Math.floor(ms / 1000));
+    if (price == null) continue;
+    points.push({
+      day_key: k,
+      label: k === season.startDayKey ? "Season start" : "Midnight",
+      price,
+      you_coins: Math.round((freeAt(ms) + qtyAt(ms) * price) * 10) / 10,
+      hold_coins: Math.round(holdBtc * price * 10) / 10,
+    });
+  }
+  const currentQty = positionRows
+    .filter((p) => p.symbol.toUpperCase() === "BTC" && p.qty > 0)
+    .reduce((s, p) => s + p.qty, 0);
+  const currentPositionCoins = currentQty * livePrice;
+  const youNow = balance + currentPositionCoins;
+  const holdNow = holdBtc * livePrice;
+  points.push({
+    day_key: todayKey,
+    label: "Now · live",
+    price: livePrice,
+    you_coins: Math.round(youNow * 10) / 10,
+    hold_coins: Math.round(holdNow * 10) / 10,
+  });
+  const sinceStart = txnRows.filter((t) => t.createdAt.getTime() > startMs);
+  return {
+    ok: true,
+    message: "Compared from your real ledger and real Coinbase prices.",
+    season: season.id,
+    season_start_day: season.startDayKey,
+    season_end_day: season.endDayKey,
+    start_price: startPrice,
+    live_price: livePrice,
+    start_free_coins: startFree,
+    start_btc_qty: startQty,
+    start_position_coins: Math.round(startPositionCoins * 10) / 10,
+    start_total_coins: Math.round(startTotal * 10) / 10,
+    ledger_entries_since_start: sinceStart.length,
+    ledger_net_since_start: sinceStart.reduce((s, t) => s + t.amount, 0),
+    current_free_coins: balance,
+    current_btc_qty: currentQty,
+    current_position_coins: Math.round(currentPositionCoins * 10) / 10,
+    you_now_coins: Math.round(youNow * 10) / 10,
+    hold_now_coins: Math.round(holdNow * 10) / 10,
+    diff_coins: Math.round(youNow - holdNow),
+    escrowed_coins: duelRows
+      .filter((d) => d.status === "open" || d.status === "active")
+      .reduce((s, d) => s + d.wager, 0),
+    points,
   };
 }
 
@@ -8439,6 +9585,391 @@ async function loadReplayStatus(ctx: Ctx): Promise<ReplayStatusResponse> {
           }
         : null,
   };
+}
+
+// ---------- Pattern Rush 60s (Home tab) ----------
+// A 60-second speed-read run on REAL historical Coinbase hourly
+// candles. The rule, printed in the sheet and implemented exactly:
+// show 12 closed hourly candles; the answer is the move from the
+// last shown close to the close 3 hourly candles later — Up if
+// > +0.15%, Down if < −0.15%, otherwise Sideways. The server deals
+// a shuffled pool of windows and stores it whole in rush_sessions;
+// start returns ONLY the first window's 12 shown candles
+// (timestamps stripped, so the date is hidden, not just
+// unrendered), and each answer returns correctness + that window's
+// 3 reveal candles (with their real dates) + the next window's 12
+// shown. Future/reveal candles never reach the device before the
+// tap — the same honesty rule as Pattern Hunter and Bar Replay.
+// Practice only: no rush path reads or writes wallet / ledger /
+// positions / trades, so no coin can be won, lost, or spent here.
+// The first COMPLETED rush of a Detroit day earns XP_PER_RUSH_DAY
+// Trader Level XP (rush_credits unique day_key makes a second
+// credit impossible); later rushes are practice-only. A quit or
+// unfinished run scores nothing, earns no XP, and updates no
+// best. The clock is the server's: started_at is stamped when the
+// first window is dealt, answers arriving after expiry + grace
+// are refused (and finish the run), and finishing is exactly-once
+// — a repeat finish returns the recorded result unchanged.
+
+const RUSH_SECONDS = 60;
+const RUSH_SHOWN = 12; // hourly candles shown per read
+const RUSH_REVEAL = 3; // hourly candles after the cut that decide it
+const RUSH_THRESHOLD_PCT = 0.15; // |move| beyond this is Up/Down, else Sideways
+const RUSH_GRACE_MS = 1500; // network grace for a tap made before the bell
+const RUSH_FIRST_HOUR = Math.floor(Date.UTC(2020, 0, 1) / 3600000);
+
+type RushRead = "up" | "down" | "sideways";
+type RushSessionRow = typeof schema.rushSessions.$inferSelect;
+
+function rushAnswerOf(window: PatternCandle[]): {
+  answer: RushRead;
+  movePct: number;
+  baseClose: number;
+  finalClose: number;
+} {
+  const baseClose = window[RUSH_SHOWN - 1]!.close;
+  const finalClose = window[RUSH_SHOWN + RUSH_REVEAL - 1]!.close;
+  const movePct = ((finalClose - baseClose) / baseClose) * 100;
+  const answer: RushRead =
+    movePct > RUSH_THRESHOLD_PCT
+      ? "up"
+      : movePct < -RUSH_THRESHOLD_PCT
+        ? "down"
+        : "sideways";
+  return { answer, movePct, baseClose, finalClose };
+}
+
+function parseRushWindows(raw: string): PatternCandle[][] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (w): w is PatternCandle[] =>
+        Array.isArray(w) &&
+        w.length === RUSH_SHOWN + RUSH_REVEAL &&
+        w.every(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            ["t", "open", "high", "low", "close", "volume"].every(
+              (k) =>
+                typeof (c as Record<string, unknown>)[k] === "number" &&
+                Number.isFinite((c as Record<string, unknown>)[k] as number),
+            ),
+        ),
+    );
+  } catch {
+    return [];
+  }
+}
+
+// One chunk of rush windows: a random 300-hour stretch of real
+// Coinbase hourly candles, cut into windows spaced 30 hours apart
+// (15 used + a 15-hour gap) so no dealt window's shown candles can
+// ever contain another window's reveal. Every window's 15 hourly
+// timestamps must be exactly consecutive — a gappy window is
+// dropped, never patched. Returns [] when Coinbase can't be
+// reached; callers say so honestly rather than inventing candles.
+async function fetchRushChunk(): Promise<PatternCandle[][]> {
+  const chunkHours = 300;
+  const lastStartHour =
+    Math.floor(Date.now() / 3600000) - 48 - chunkHours;
+  if (lastStartHour <= RUSH_FIRST_HOUR) return [];
+  const startHour =
+    RUSH_FIRST_HOUR +
+    Math.floor(Math.random() * (lastStartHour - RUSH_FIRST_HOUR));
+  const startSec = startHour * 3600;
+  const candles = await fetchBtcCandlesWindow(
+    new Date(startSec * 1000).toISOString(),
+    new Date((startSec + (chunkHours + 1) * 3600) * 1000).toISOString(),
+  );
+  if (!candles) return [];
+  const byT = new Map(candles.map((c) => [c.t, c]));
+  const offset = Math.floor(Math.random() * 16); // same offset per chunk keeps the gap
+  const windows: PatternCandle[][] = [];
+  for (let block = 0; block < 10; block++) {
+    const firstT = startSec + (block * 30 + offset) * 3600;
+    const window: PatternCandle[] = [];
+    for (let i = 0; i < RUSH_SHOWN + RUSH_REVEAL; i++) {
+      const c = byT.get(firstT + i * 3600);
+      if (!c || c.close <= 0) break;
+      window.push(c);
+    }
+    if (window.length === RUSH_SHOWN + RUSH_REVEAL) windows.push(window);
+  }
+  return windows;
+}
+
+// The dealt pool: four chunks fetched in parallel (≈40 windows —
+// more than a 60-second run can read), deduped by first-candle
+// time and shuffled so reads jump around history. Null when too
+// few real windows came back to run an honest rush.
+async function fetchRushPool(): Promise<PatternCandle[][] | null> {
+  const chunks = await Promise.all([
+    fetchRushChunk(),
+    fetchRushChunk(),
+    fetchRushChunk(),
+    fetchRushChunk(),
+  ]);
+  const seen = new Set<number>();
+  const pool: PatternCandle[][] = [];
+  for (const chunk of chunks) {
+    for (const w of chunk) {
+      const firstT = w[0]!.t;
+      if (seen.has(firstT)) continue;
+      seen.add(firstT);
+      pool.push(w);
+    }
+  }
+  if (pool.length < 16) return null;
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [pool[i], pool[j]] = [pool[j]!, pool[i]!];
+  }
+  return pool;
+}
+
+const rushLastReadSchema = z.object({
+  correct: z.boolean(),
+  your_read: z.enum(["up", "down", "sideways"]),
+  answer: z.enum(["up", "down", "sideways"]),
+  move_pct: z.number(),
+  base_close: z.number(),
+  final_close: z.number(),
+  reveal: z.array(patternCandleSchema),
+});
+
+const rushRunResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  session_id: z.number().nullable(),
+  state: z.enum(["active", "completed", "quit", "none"]),
+  scored_eligible: z.boolean(),
+  credit_awarded: z.boolean(),
+  xp_credit: z.number(),
+  score: z.number(),
+  attempted: z.number(),
+  current_streak: z.number(),
+  best_streak: z.number(),
+  window_number: z.number(), // 1-based read being shown (0 when none)
+  started_at_ms: z.number().nullable(),
+  ends_at_ms: z.number().nullable(),
+  server_now_ms: z.number(),
+  remaining_ms: z.number(),
+  shown: z.array(replayCandleSchema), // 12 shown candles, no timestamps
+  last_read: rushLastReadSchema.nullable(),
+  personal_best: z.number().nullable(),
+  today_best: z.number().nullable(),
+});
+
+type RushRunResponse = z.infer<typeof rushRunResponse>;
+type RushLastRead = z.infer<typeof rushLastReadSchema>;
+
+const rushStatusResponse = z.object({
+  ok: z.boolean(),
+  today_key: z.string(),
+  xp_earned_today: z.boolean(),
+  xp_per_day: z.number(),
+  run_seconds: z.number(),
+  personal_best: z.number().nullable(),
+  today_best: z.number().nullable(),
+  completed_today: z.number(),
+  last_result: z
+    .object({
+      score: z.number(),
+      attempted: z.number(),
+      best_streak: z.number(),
+      credit_awarded: z.boolean(),
+      completed_at: z.string(),
+    })
+    .nullable(),
+});
+
+type RushStatusResponse = z.infer<typeof rushStatusResponse>;
+
+// Bests derive from COMPLETED runs only — a quit run never counts.
+// Today's best is by Detroit completion day.
+async function rushBests(ctx: Ctx): Promise<{
+  personalBest: number | null;
+  todayBest: number | null;
+  completedToday: number;
+  last: RushSessionRow | null;
+}> {
+  const db = ctx.db<typeof schema>();
+  const todayKey = detroitDayKey(new Date());
+  const sessions = await db
+    .select()
+    .from(schema.rushSessions)
+    .orderBy(desc(schema.rushSessions.id));
+  const completed = sessions.filter((s) => s.status === "completed");
+  const today = completed.filter(
+    (s) => s.completedAt && detroitDayKey(s.completedAt) === todayKey,
+  );
+  return {
+    personalBest:
+      completed.length > 0
+        ? Math.max(...completed.map((s) => s.score))
+        : null,
+    todayBest:
+      today.length > 0 ? Math.max(...today.map((s) => s.score)) : null,
+    completedToday: today.length,
+    last: completed[0] ?? null,
+  };
+}
+
+async function loadRushStatus(ctx: Ctx): Promise<RushStatusResponse> {
+  const db = ctx.db<typeof schema>();
+  const todayKey = detroitDayKey(new Date());
+  const [credits, bests] = await Promise.all([
+    db.select().from(schema.rushCredits),
+    rushBests(ctx),
+  ]);
+  const last = bests.last;
+  return {
+    ok: true,
+    today_key: todayKey,
+    xp_earned_today: credits.some((c) => c.dayKey === todayKey),
+    xp_per_day: XP_PER_RUSH_DAY,
+    run_seconds: RUSH_SECONDS,
+    personal_best: bests.personalBest,
+    today_best: bests.todayBest,
+    completed_today: bests.completedToday,
+    last_result: last
+      ? {
+          score: last.score,
+          attempted: last.attempted,
+          best_streak: last.bestStreak,
+          credit_awarded: last.creditAwarded === 1,
+          completed_at: (last.completedAt ?? last.startedAt).toISOString(),
+        }
+      : null,
+  };
+}
+
+// The player's view of a run. While active, `shown` is ONLY the
+// current window's 12 shown candles with timestamps stripped — the
+// reveal and every later window stay server-side until tapped.
+async function rushView(
+  ctx: Ctx,
+  row: RushSessionRow,
+  message: string,
+  lastRead: RushLastRead | null = null,
+): Promise<RushRunResponse> {
+  const windows = parseRushWindows(row.windows);
+  const active = row.status === "active";
+  const current = active ? windows[row.currentIndex] : undefined;
+  const startedMs = row.startedAt.getTime();
+  const endsMs = startedMs + RUSH_SECONDS * 1000;
+  const nowMs = Date.now();
+  const bests = await rushBests(ctx);
+  return {
+    ok: true,
+    message,
+    session_id: row.id,
+    state: row.status,
+    scored_eligible: row.scoredEligible === 1,
+    credit_awarded: row.creditAwarded === 1,
+    xp_credit: row.creditAwarded === 1 ? XP_PER_RUSH_DAY : 0,
+    score: row.score,
+    attempted: row.attempted,
+    current_streak: row.currentStreak,
+    best_streak: row.bestStreak,
+    window_number: active && current ? row.currentIndex + 1 : 0,
+    started_at_ms: startedMs,
+    ends_at_ms: endsMs,
+    server_now_ms: nowMs,
+    remaining_ms: active ? Math.max(0, endsMs - nowMs) : 0,
+    shown: current
+      ? current.slice(0, RUSH_SHOWN).map((c) => ({
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+          volume: c.volume,
+        }))
+      : [],
+    last_read: lastRead,
+    personal_best: bests.personalBest,
+    today_best: bests.todayBest,
+  };
+}
+
+function rushEmptyView(message: string): RushRunResponse {
+  return {
+    ok: false,
+    message,
+    session_id: null,
+    state: "none",
+    scored_eligible: false,
+    credit_awarded: false,
+    xp_credit: 0,
+    score: 0,
+    attempted: 0,
+    current_streak: 0,
+    best_streak: 0,
+    window_number: 0,
+    started_at_ms: null,
+    ends_at_ms: null,
+    server_now_ms: Date.now(),
+    remaining_ms: 0,
+    shown: [],
+    last_read: null,
+    personal_best: null,
+    today_best: null,
+  };
+}
+
+// Complete a run exactly once and claim today's XP credit if it is
+// still unearned. The completion update is conditional on the run
+// still being active, so a concurrent finish/answer/quit can never
+// complete it twice; the credit insert rides after, and the unique
+// day_key refuses a second credit for the day no matter what.
+async function finishRushSession(
+  ctx: Ctx,
+  row: RushSessionRow,
+): Promise<RushSessionRow> {
+  const db = ctx.db<typeof schema>();
+  if (row.status !== "active") return row;
+  const updated = await db
+    .update(schema.rushSessions)
+    .set({ status: "completed", completedAt: new Date() })
+    .where(
+      and(
+        eq(schema.rushSessions.id, row.id),
+        eq(schema.rushSessions.status, "active"),
+      ),
+    )
+    .returning();
+  const completedRow = updated[0];
+  if (!completedRow) {
+    const rows = await db
+      .select()
+      .from(schema.rushSessions)
+      .where(eq(schema.rushSessions.id, row.id));
+    return rows[0] ?? row;
+  }
+  let creditAwarded = false;
+  try {
+    await db.insert(schema.rushCredits).values({
+      dayKey: detroitDayKey(new Date()),
+      sessionId: row.id,
+      xp: XP_PER_RUSH_DAY,
+    });
+    creditAwarded = true;
+  } catch {
+    // Today's credit was already earned — this run is practice-only.
+  }
+  if (creditAwarded) {
+    await db
+      .update(schema.rushSessions)
+      .set({ creditAwarded: 1 })
+      .where(eq(schema.rushSessions.id, row.id));
+  }
+  const rows = await db
+    .select()
+    .from(schema.rushSessions)
+    .where(eq(schema.rushSessions.id, row.id));
+  return rows[0] ?? completedRow;
 }
 
 // ---------- Receipts Wall (Profile row → sheet) ----------
@@ -9408,6 +10939,723 @@ async function claimPersonalRecordMoments(
   return { ok: true, moments, records };
 }
 
+// ---------- Trophy Showcase Pins (Profile fighter card) ----------
+// Three showcase slots on the fighter card, pinned from moments
+// already earned on the real record — nothing else is ever
+// listed: title-history moments involving the player (belt/crown,
+// never the opening house rows), the Receipts Wall cards (biggest
+// duel win, best closed trade, longest Daily Pick streak, best
+// Pattern Hunter day, highest season milestone reached), tiered
+// medals at bronze or better, and claimed season flair. The same
+// underlying event is never listed twice under two names (a flair
+// milestone receipt covers that season's flair; the season
+// title-history rows are the flair/track moments, not a second
+// copy). Pins are cosmetic identity only: no coin, score, XP, or
+// settlement path reads them, and setShowcasePins refuses any id
+// outside this derived earned set. Derivation is read-only —
+// settled picks only, stored season rows only, exactly like
+// Receipts and Personal Records.
+const showcaseMomentSchema = z.object({
+  id: z.string(),
+  category: z.enum(["title", "receipt", "medal", "flair"]),
+  glyph: z.enum([
+    "belt",
+    "crown",
+    "swords",
+    "chart",
+    "target",
+    "candles",
+    "season",
+    "medal",
+  ]),
+  kicker: z.string(),
+  headline: z.string(),
+  detail: z.string(),
+  short: z.string(),
+  tier: z.enum(["bronze", "silver", "gold"]).nullable(),
+  duel_id: z.number().nullable(),
+  sell_id: z.number().nullable(),
+  title_history_id: z.number().nullable(),
+  record_key: z.string().nullable(),
+  season: z.number().nullable(),
+});
+type ShowcaseMoment = z.infer<typeof showcaseMomentSchema>;
+
+const showcaseResponse = z.object({
+  ok: z.boolean(),
+  // Exactly 3 slot positions; null = empty slot. Slot identity
+  // is preserved — pinning slot 3 never compacts into slot 1.
+  pins: z.array(z.string().nullable()),
+  moments: z.array(showcaseMomentSchema),
+});
+type ShowcaseResponse = z.infer<typeof showcaseResponse>;
+
+const setShowcasePinsResponse = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  pins: z.array(z.string().nullable()),
+});
+type SetShowcasePinsResponse = z.infer<typeof setShowcasePinsResponse>;
+
+function showcaseSignedCoins(n: number): string {
+  return `${n >= 0 ? "+" : "−"}${Math.abs(n).toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })} coins`;
+}
+
+function showcasePoints(n: number): string {
+  const v = Math.round(n * 10) / 10;
+  return `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(1)}`;
+}
+
+// Mirror of the client's formatRecordValue, so a medal reads the
+// same in the picker as it does on the Records sheet.
+function showcaseRecordValue(key: string, value: number): string {
+  switch (key) {
+    case "best_duel_score":
+      return value.toFixed(1);
+    case "biggest_pot":
+      return `${value.toLocaleString()} coins`;
+    case "duel_win_streak":
+      return `${value} straight win${value === 1 ? "" : "s"}`;
+    case "best_closed_trade":
+      return showcaseSignedCoins(value);
+    case "daily_pick_streak":
+      return `${value} correct in a row`;
+    case "pattern_best_day":
+      return `${value} correct`;
+    case "season_points":
+      return `${value} pts`;
+    case "play_streak":
+      return `${value} day${value === 1 ? "" : "s"}`;
+    default:
+      return `${value}`;
+  }
+}
+
+function parseShowcasePins(
+  raw: string | null | undefined,
+): Array<string | null> {
+  const slots: Array<string | null> = [null, null, null];
+  if (!raw) return slots;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return slots;
+    for (let i = 0; i < 3; i++) {
+      const item: unknown = parsed[i];
+      if (
+        typeof item === "string" &&
+        item.length > 0 &&
+        !slots.includes(item)
+      ) {
+        slots[i] = item;
+      }
+    }
+    return slots;
+  } catch {
+    return slots;
+  }
+}
+
+async function deriveShowcaseMoments(ctx: Ctx): Promise<ShowcaseMoment[]> {
+  const db = ctx.db<typeof schema>();
+  const [historyRows, duelRows, receipts, records, claimRows] =
+    await Promise.all([
+      db
+        .select()
+        .from(schema.titleHistory)
+        .orderBy(desc(schema.titleHistory.id)),
+      db.select().from(schema.duels),
+      loadReceipts(ctx),
+      derivePersonalRecords(ctx),
+      db.select().from(schema.seasonClaims),
+    ]);
+  const moments: ShowcaseMoment[] = [];
+  const base = {
+    tier: null,
+    duel_id: null,
+    sell_id: null,
+    title_history_id: null,
+    record_key: null,
+    season: null,
+  } as const;
+
+  // Title moments: belt/crown ledger rows the player was part of,
+  // newest first — the Receipts Wall's title cards, same filter.
+  for (const h of historyRows) {
+    if (h.title === "season" || h.event === "opened") continue;
+    if (h.toKind !== "you" && h.fromKind !== "you") continue;
+    let headline: string;
+    let short: string;
+    if (h.title === "belt") {
+      if (h.event === "won") {
+        headline = `Won the Champion Belt vs ${h.opponent ?? h.fromName ?? ""} (BOT)${h.score ? `, ${h.score}` : ""}`;
+        short = "Belt won";
+      } else if (h.event === "defended" && h.toKind === "you") {
+        headline = `Defended the Champion Belt vs ${h.opponent ?? ""} (BOT)${h.score ? `, ${h.score}` : ""}`;
+        short = "Belt defended";
+      } else if (h.event === "lost") {
+        headline = `Lost the Champion Belt to ${h.toName} (BOT)${h.score ? `, ${h.score}` : ""}`;
+        short = "Belt fight";
+      } else if (h.event === "returned_to_house") {
+        headline = `Champion Belt returned to the house — ${h.toName} (BOT)`;
+        short = "Belt returned";
+      } else {
+        headline = `${h.toName} (BOT) defended the Champion Belt${h.score ? `, ${h.score}` : ""}`;
+        short = "Belt fight";
+      }
+    } else if (h.toKind === "you") {
+      headline = `Took the Richest Crown at ${(h.amountTo ?? 0).toLocaleString()} coins, past ${h.fromName ?? ""} (BOT) at ${(h.amountFrom ?? 0).toLocaleString()}`;
+      short = "Crown taken";
+    } else {
+      headline = `Richest Crown moved to ${h.toName} (BOT) at ${(h.amountTo ?? 0).toLocaleString()} coins, past your ${(h.amountFrom ?? 0).toLocaleString()}`;
+      short = "Crown held";
+    }
+    moments.push({
+      ...base,
+      id: `title-${h.id}`,
+      category: "title",
+      glyph: h.title === "belt" ? "belt" : "crown",
+      kicker:
+        h.title === "belt"
+          ? "Title moment · Champion Belt"
+          : "Title moment · Richest Crown",
+      headline,
+      detail: detroitDateLabel(h.createdAt),
+      short,
+      title_history_id: h.id,
+    });
+  }
+
+  // Biggest duel win: biggest pot, then most coins taken, then
+  // newest — the Receipts Wall's pick, derived the same way.
+  const biggestWin =
+    duelRows
+      .filter((d) => d.status === "completed" && d.winner === "you")
+      .slice()
+      .sort(
+        (a, b) =>
+          b.wager + b.opponentEscrow - (a.wager + a.opponentEscrow) ||
+          duelWinPayout(b) - duelWinPayout(a) ||
+          (b.completedAt ?? b.createdAt).getTime() -
+            (a.completedAt ?? a.createdAt).getTime(),
+      )[0] ?? null;
+  if (biggestWin) {
+    const d = biggestWin;
+    const pot = d.wager + d.opponentEscrow;
+    const payout = duelWinPayout(d);
+    const score =
+      d.yourPoints != null && d.oppPoints != null
+        ? `${showcasePoints(d.yourPoints)} – ${showcasePoints(d.oppPoints)} pts`
+        : d.yourScore != null && d.oppScore != null
+          ? `${d.yourScore.toFixed(1)} – ${d.oppScore.toFixed(1)}`
+          : null;
+    const money =
+      d.kind === "title"
+        ? `${pot}-coin pot · free title fight — the belt was the prize`
+        : d.kind === "comeback"
+          ? payout > 0
+            ? `${pot}-coin pot · +${payout} coins · Comeback room`
+            : `${pot}-coin pot · Comeback room win`
+          : payout !== pot
+            ? `${pot}-coin pot · you took ${payout} coins`
+            : `${pot}-coin pot`;
+    moments.push({
+      ...base,
+      id: `duel-${d.id}`,
+      category: "receipt",
+      glyph: "swords",
+      kicker: "Biggest duel win",
+      headline: `Beat ${d.opponent} (BOT)`,
+      detail: `${money}${score ? ` · ${score}` : ""} · ${detroitDateLabel(d.completedAt ?? d.createdAt)}`,
+      short: `${pot}-coin pot win`,
+      duel_id: d.id,
+    });
+  }
+
+  // Best closed trade: the Personal Records FIFO walk's best
+  // slice — the same close the Receipts Wall grades.
+  const bestTrade = records.find((r) => r.key === "best_closed_trade");
+  if (bestTrade && bestTrade.value != null && bestTrade.source.sell_id != null) {
+    moments.push({
+      ...base,
+      id: `trade-${bestTrade.source.sell_id}`,
+      category: "receipt",
+      glyph: "chart",
+      kicker: "Best closed trade · BTC/USD",
+      headline: `${showcaseSignedCoins(bestTrade.value)} booked`,
+      detail: [bestTrade.source.detail, bestTrade.source.label]
+        .filter((s): s is string => s != null && s.length > 0)
+        .join(" · "),
+      short: `${showcaseSignedCoins(bestTrade.value)} trade`,
+      sell_id: bestTrade.source.sell_id,
+    });
+  }
+
+  if (receipts.pick_streak) {
+    const s = receipts.pick_streak;
+    moments.push({
+      ...base,
+      id: "pick-streak",
+      category: "receipt",
+      glyph: "target",
+      kicker: "Longest Daily Pick streak",
+      headline:
+        s.length > 1
+          ? `${s.length} correct in a row`
+          : "Called it — correct pick",
+      detail: `+${s.coins_earned} coins · final call ${s.final_pick.pick.toUpperCase()} · ${dayKeyRangeLabel(s.start_day_key, s.end_day_key)}`,
+      short:
+        s.length > 1 ? `${s.length}-pick streak` : "Correct pick call",
+    });
+  }
+
+  if (receipts.pattern_best_day) {
+    const p = receipts.pattern_best_day;
+    moments.push({
+      ...base,
+      id: "pattern-day",
+      category: "receipt",
+      glyph: "candles",
+      kicker: "Best Pattern Hunter day",
+      headline: `${p.correct_count} of ${p.answered_count} correct`,
+      detail: `+${p.coins_earned} coins · ${dayKeyRangeLabel(p.day_key, p.day_key)}`,
+      short: `Pattern ${p.correct_count}/${p.answered_count}`,
+    });
+  }
+
+  if (receipts.season_milestone) {
+    const m = receipts.season_milestone;
+    moments.push({
+      ...base,
+      id: `season-${m.season}-${m.milestone_id}`,
+      category: "receipt",
+      glyph: "season",
+      kicker: `Season milestone reached · Season ${m.season}`,
+      headline: m.flair_label ?? m.name,
+      detail: `${m.threshold} Season Points · you have ${m.points} · ${m.claimed ? "claimed" : "reached — claim in the season sheet"}`,
+      short: m.flair_label ?? m.name,
+      season: m.season,
+    });
+  }
+
+  // Tiered medals at bronze or better, in record order.
+  for (const record of records) {
+    if (record.tier === "none" || record.value == null) continue;
+    const tierLabel =
+      record.tier === "gold"
+        ? "Gold"
+        : record.tier === "silver"
+          ? "Silver"
+          : "Bronze";
+    moments.push({
+      ...base,
+      id: `medal-${record.key}`,
+      category: "medal",
+      glyph: "medal",
+      kicker: `Medal · ${tierLabel}`,
+      headline: record.label,
+      detail: [
+        showcaseRecordValue(record.key, record.value),
+        record.source.label,
+      ]
+        .filter((s): s is string => s != null && s.length > 0)
+        .join(" · "),
+      short: `${tierLabel} · ${record.label}`,
+      tier: record.tier,
+      record_key: record.key,
+    });
+  }
+
+  // Season flair: a claimed flair milestone is the ownership
+  // record. Skipped when the season-milestone receipt above is
+  // that same flair — one moment, listed once.
+  const receiptFlairSeason =
+    receipts.season_milestone?.flair_label != null
+      ? receipts.season_milestone.season
+      : null;
+  for (const claim of claimRows
+    .filter((c) => c.milestoneId === SEASON_FLAIR_MILESTONE)
+    .sort((a, b) => b.seasonId - a.seasonId)) {
+    if (claim.seasonId === receiptFlairSeason) continue;
+    moments.push({
+      ...base,
+      id: `flair-${claim.seasonId}`,
+      category: "flair",
+      glyph: "season",
+      kicker: `Season flair · Season ${claim.seasonId}`,
+      headline: seasonFlairLabel(claim.seasonId),
+      detail: `Earned on the free season track · claimed ${detroitDateLabel(claim.claimedAt)}`,
+      short: seasonFlairLabel(claim.seasonId),
+      season: claim.seasonId,
+    });
+  }
+
+  return moments;
+}
+
+async function loadShowcase(ctx: Ctx): Promise<ShowcaseResponse> {
+  const db = ctx.db<typeof schema>();
+  const [profileRows, moments] = await Promise.all([
+    db.select().from(schema.playerProfile),
+    deriveShowcaseMoments(ctx),
+  ]);
+  const earned = new Set(moments.map((m) => m.id));
+  // A pin whose moment is no longer on the earned set (the record
+  // moved on) simply stops showing — never rendered as a trophy
+  // that is not there.
+  const pins = parseShowcasePins(profileRows[0]?.showcasePins).map((id) =>
+    id != null && earned.has(id) ? id : null,
+  );
+  return { ok: true, pins, moments };
+}
+
+// ---------- Year in the League + Trader Skills (read-only) ----------
+// One derivation feeding two sheets: the Home "Your 2026 in the
+// League" story cards and the Profile "Trader Skills" bars. Every
+// figure reuses an existing derivation — Personal Records (best
+// duel score / biggest pot / win streak / best closed trade /
+// Daily Pick streak / best Pattern Hunter day / season points /
+// play streak), the Trade Journal FIFO walk (closed trades and
+// their tags), rushBests (Pattern Rush), computeSeasonPoints +
+// stored season rows (Season 1 finish, read as stored — never
+// through ensureSeasons, so looking creates/closes nothing),
+// computeStreak read-only (current flame; the freeze walk records
+// nothing), and title history filtered exactly as Receipts
+// filters it (belt/crown rows involving the player, never the
+// opening house rows, never season-flair rows). The rest are
+// plain counts of stored rows (finished duels, settled picks,
+// answered Hunter rounds, claimed quests) — settled picks only,
+// this path never settles a pick. Nothing here writes, pays, or
+// grants XP; a category with no real event returns null/0 counts
+// and the sheet omits its card instead of zero-filling it.
+const recordYearResponse = z.object({
+  ok: z.boolean(),
+  handle: z.string(),
+  today_key: z.string(),
+  // Profile creation day (Detroit) and the earliest day any stored
+  // record touches — the honest "since you joined" window.
+  joined_day_key: z.string().nullable(),
+  first_record_day_key: z.string().nullable(),
+  // The eight Personal Records, verbatim — bests on the cards and
+  // bars are these figures, never a second formula.
+  records: z.array(personalRecordSchema),
+  duels: z.object({
+    finished: z.number(),
+    wins: z.number(),
+    losses: z.number(),
+    voided: z.number(),
+    win_pct: z.number().nullable(),
+    // Latest title-fight series on the record, if the player ever
+    // fought for the belt (win or lose — the shot itself is real).
+    title_shot: z
+      .object({
+        opponent: z.string(),
+        your_wins: z.number(),
+        opp_wins: z.number(),
+        games: z.number(),
+        date_label: z.string(),
+      })
+      .nullable(),
+  }),
+  streak: z.object({
+    current: z.number(),
+    // Pattern Hunter perfect days: quiz days answered 3 of 3.
+    perfect_pattern_days: z.number(),
+  }),
+  picks: z.object({
+    settled: z.number(),
+    correct: z.number(),
+    missed: z.number(),
+    coins_earned: z.number(),
+  }),
+  pattern: z.object({
+    answered: z.number(),
+    correct: z.number(),
+    days_played: z.number(),
+    perfect_days: z.number(),
+  }),
+  rush: z.object({
+    completed: z.number(),
+    best: z.number().nullable(),
+    best_streak: z.number().nullable(),
+  }),
+  trades: z.object({
+    count: z.number(),
+    buys: z.number(),
+    sells: z.number(),
+    closed: z.number(),
+    close_wins: z.number(),
+    close_losses: z.number(),
+    tagged: z.number(),
+    plan_followed: z.number(),
+    plan_not_followed: z.number(),
+    // The Journal's own tag-group unlock (3 tagged closes) — the
+    // Discipline bar gates on exactly this number.
+    tag_unlock_at: z.number(),
+  }),
+  quests: z.object({
+    daily_claimed: z.number(),
+    weekly_claimed: z.number(),
+    coins_earned: z.number(),
+  }),
+  season1: z
+    .object({
+      points: z.number(),
+      start_day: z.string(),
+      end_day: z.string(),
+      closed: z.boolean(),
+      milestones_claimed: z.number(),
+      milestones_total: z.number(),
+      coins_claimed: z.number(),
+      milestones_expired: z.number(),
+      flair_earned: z.boolean(),
+      flair_claimed: z.boolean(),
+      flair_threshold: z.number(),
+    })
+    .nullable(),
+  // Belt/crown moments involving the player (Receipts filter),
+  // newest first, detail verbatim from the stored ledger row.
+  title_moments: z.array(
+    z.object({
+      id: z.number(),
+      title: z.string(),
+      event: z.string(),
+      detail: z.string(),
+      date_label: z.string(),
+    }),
+  ),
+});
+type RecordYearResponse = z.infer<typeof recordYearResponse>;
+
+async function loadRecordYear(ctx: Ctx): Promise<RecordYearResponse> {
+  const db = ctx.db<typeof schema>();
+  const todayKey = detroitDayKey(new Date());
+  const [
+    profileRows,
+    duelRows,
+    tradeRows,
+    txnRows,
+    positionRows,
+    tagRows,
+    pickRows,
+    patternRows,
+    rushRows,
+    questRows,
+    weeklyQuestRows,
+    seasonRows,
+    claimRows,
+    titleRows,
+    records,
+    streak,
+  ] = await Promise.all([
+    db.select().from(schema.playerProfile),
+    db.select().from(schema.duels).orderBy(asc(schema.duels.id)),
+    db.select().from(schema.trades).orderBy(asc(schema.trades.id)),
+    db.select().from(schema.walletTxns).orderBy(asc(schema.walletTxns.id)),
+    db.select().from(schema.positions),
+    db.select().from(schema.journalTradeTags),
+    db.select().from(schema.dailyPicks).orderBy(asc(schema.dailyPicks.dayKey)),
+    db.select().from(schema.patternHunterPlays),
+    db.select().from(schema.rushSessions),
+    db.select().from(schema.questClaims),
+    db.select().from(schema.weeklyQuestClaims),
+    db.select().from(schema.seasons).orderBy(asc(schema.seasons.id)),
+    db.select().from(schema.seasonClaims),
+    db.select().from(schema.titleHistory).orderBy(desc(schema.titleHistory.id)),
+    derivePersonalRecords(ctx),
+    computeStreak(ctx, false),
+  ]);
+  const profile = profileRows[0];
+  const handle = profile?.handle?.trim() || "You";
+
+  const finished = duelRows.filter(
+    (d) => d.status === "completed" && d.winner != null,
+  );
+  const wins = finished.filter((d) => d.winner === "you").length;
+
+  // Latest title series: group finished title duels by series,
+  // take the newest group.
+  let titleShot: RecordYearResponse["duels"]["title_shot"] = null;
+  {
+    const titleDuels = finished.filter((d) => d.kind === "title");
+    const last = titleDuels[titleDuels.length - 1];
+    if (last) {
+      const series = last.seriesId
+        ? titleDuels.filter((d) => d.seriesId === last.seriesId)
+        : [last];
+      titleShot = {
+        opponent: last.opponent,
+        your_wins: series.filter((d) => d.winner === "you").length,
+        opp_wins: series.filter((d) => d.winner !== "you").length,
+        games: series.length,
+        date_label: detroitDateLabel(last.completedAt ?? last.createdAt),
+      };
+    }
+  }
+
+  const settledPicks = pickRows.filter(
+    (r) => r.settledAt != null && r.correct != null,
+  );
+
+  // Pattern Hunter days from answered rounds only (the Receipts
+  // grouping); a perfect day is 3 answered, 3 correct.
+  const patternByDay = new Map<string, { correct: number; answered: number }>();
+  for (const r of patternRows) {
+    if (r.answeredAt == null) continue;
+    const day = patternByDay.get(r.dayKey) ?? { correct: 0, answered: 0 };
+    day.answered += 1;
+    if (r.correct === 1) day.correct += 1;
+    patternByDay.set(r.dayKey, day);
+  }
+  const perfectDays = [...patternByDay.values()].filter(
+    (d) => d.answered >= 3 && d.correct >= 3,
+  ).length;
+
+  const rushCompleted = rushRows.filter((s) => s.status === "completed");
+  const rushBest = await rushBests(ctx);
+
+  const hasOpenBtc = positionRows.some(
+    (p) => p.symbol.toUpperCase() === "BTC" && p.qty > 0,
+  );
+  const journal = computeTradeJournal(tradeRows, txnRows, hasOpenBtc, tagRows, true);
+  const taggedSlices = journal.slices.filter((s) => s.setup_tag != null);
+
+  // Season 1 finish from the stored row + the season sheet's own
+  // points derivation; final points when stamped.
+  let season1: RecordYearResponse["season1"] = null;
+  const s1 = seasonRows.find((r) => r.id === 1);
+  if (s1) {
+    const points =
+      s1.finalPoints ??
+      (await computeSeasonPoints(ctx, s1.startDayKey, s1.endDayKey)).total;
+    const claims = claimRows.filter((c) => c.seasonId === 1);
+    const flairThreshold =
+      SEASON_MILESTONES.find((m) => m.id === SEASON_FLAIR_MILESTONE)
+        ?.threshold ?? 200;
+    const closed = s1.closedAt != null || todayKey > s1.endDayKey;
+    season1 = {
+      points,
+      start_day: s1.startDayKey,
+      end_day: s1.endDayKey,
+      closed,
+      milestones_claimed: claims.length,
+      milestones_total: SEASON_MILESTONES.length,
+      coins_claimed: claims.reduce((sum, c) => sum + c.rewardCoins, 0),
+      milestones_expired: closed
+        ? SEASON_MILESTONES.length - claims.length
+        : 0,
+      flair_earned: points >= flairThreshold,
+      flair_claimed: claims.some(
+        (c) => c.milestoneId === SEASON_FLAIR_MILESTONE,
+      ),
+      flair_threshold: flairThreshold,
+    };
+  }
+
+  const titleMoments = titleRows
+    .filter(
+      (h) =>
+        h.title !== "season" &&
+        h.event !== "opened" &&
+        (h.toKind === "you" || h.fromKind === "you"),
+    )
+    .map((h) => ({
+      id: h.id,
+      title: h.title,
+      event: h.event,
+      detail: h.detail,
+      date_label: detroitDateLabel(h.createdAt),
+    }));
+
+  // Earliest day the stored record touches (ledger, duels, trades,
+  // picks, profile) — the window's honest floor.
+  const recordDays: string[] = [];
+  for (const t of txnRows) recordDays.push(detroitDayKey(t.createdAt));
+  for (const d of duelRows) recordDays.push(detroitDayKey(d.createdAt));
+  for (const t of tradeRows) recordDays.push(detroitDayKey(t.createdAt));
+  for (const p of pickRows) recordDays.push(p.dayKey);
+  if (profile) recordDays.push(detroitDayKey(profile.createdAt));
+  recordDays.sort();
+
+  return {
+    ok: true,
+    handle,
+    today_key: todayKey,
+    joined_day_key: profile ? detroitDayKey(profile.createdAt) : null,
+    first_record_day_key: recordDays[0] ?? null,
+    records,
+    duels: {
+      finished: finished.length,
+      wins,
+      losses: finished.length - wins,
+      voided: duelRows.filter((d) => d.status === "void").length,
+      win_pct:
+        finished.length > 0 ? (wins / finished.length) * 100 : null,
+      title_shot: titleShot,
+    },
+    streak: {
+      current: streak.days,
+      perfect_pattern_days: perfectDays,
+    },
+    picks: {
+      settled: settledPicks.length,
+      correct: settledPicks.filter((r) => r.correct === 1).length,
+      missed: settledPicks.filter((r) => r.correct !== 1).length,
+      coins_earned: settledPicks.reduce((sum, r) => sum + r.reward, 0),
+    },
+    pattern: {
+      answered: [...patternByDay.values()].reduce(
+        (sum, d) => sum + d.answered,
+        0,
+      ),
+      correct: [...patternByDay.values()].reduce(
+        (sum, d) => sum + d.correct,
+        0,
+      ),
+      days_played: patternByDay.size,
+      perfect_days: perfectDays,
+    },
+    rush: {
+      completed: rushCompleted.length,
+      best: rushBest.personalBest,
+      best_streak:
+        rushCompleted.length > 0
+          ? Math.max(...rushCompleted.map((s) => s.bestStreak))
+          : null,
+    },
+    trades: {
+      count: journal.btc_trade_count,
+      buys: tradeRows.filter(
+        (t) => t.symbol.toUpperCase() === "BTC" && t.side === "buy",
+      ).length,
+      sells: tradeRows.filter(
+        (t) => t.symbol.toUpperCase() === "BTC" && t.side === "sell",
+      ).length,
+      closed: journal.closed_count,
+      close_wins: journal.wins,
+      close_losses: journal.losses,
+      tagged: taggedSlices.length,
+      plan_followed: taggedSlices.filter((s) => s.plan_followed === true)
+        .length,
+      plan_not_followed: taggedSlices.filter(
+        (s) => s.plan_followed === false,
+      ).length,
+      tag_unlock_at: journal.tag_unlock_at,
+    },
+    quests: {
+      daily_claimed: questRows.length,
+      weekly_claimed: weeklyQuestRows.length,
+      coins_earned:
+        questRows.reduce((sum, q) => sum + q.reward, 0) +
+        weeklyQuestRows.reduce((sum, q) => sum + q.reward, 0),
+    },
+    season1,
+    title_moments: titleMoments,
+  };
+}
+
 export const Actions = {
   getState: defineAction({
     description: "Load the full league state: wallet, positions, trades, duels, signals, and build milestones.",
@@ -9718,6 +11966,210 @@ export const Actions = {
     },
   }),
 
+  // Saved Looks — save/overwrite a preset slot (Profile → Customize
+  // chip row). The combo is the player's equipped look or their
+  // current Try-On preview combo; the server validates every piece
+  // names a real avatar/ring/frame/nameplate. Saving stores only a
+  // reference: a previewed-but-unowned shop piece is named in the
+  // reply as not owned, grants no ownership, and charges no coins —
+  // equipping later skips it until it is owned. Overwriting a slot
+  // keeps its custom name (rename is its own action).
+  saveSavedLook: defineAction({
+    description: "Save the current equipped or previewed outfit combo (avatar, ring, card frame, nameplate) into one of three Saved Looks preset slots, overwriting that slot.",
+    request: z.object({
+      slot: z.number().int().min(1).max(3),
+      avatarId: z.enum(AVATAR_IDS),
+      ringColor: z.string().min(1).max(24),
+      cardFrame: z.string().min(1).max(24),
+      nameplateStyle: z.string().min(1).max(24),
+    }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      if (
+        !validLookPiece("ring", args.ringColor) ||
+        !validLookPiece("frame", args.cardFrame) ||
+        !validLookPiece("nameplate", args.nameplateStyle)
+      ) {
+        return {
+          ok: false,
+          message: "That combo names a piece that doesn't exist. Nothing was saved.",
+        };
+      }
+      const existing = await db
+        .select()
+        .from(schema.savedLooks)
+        .where(eq(schema.savedLooks.slot, args.slot));
+      const prev = existing[0];
+      const name = prev?.name || `Look ${args.slot}`;
+      const combo = {
+        avatarId: args.avatarId,
+        ringColor: args.ringColor,
+        cardFrame: args.cardFrame,
+        nameplateStyle: args.nameplateStyle,
+      };
+      if (prev) {
+        await db
+          .update(schema.savedLooks)
+          .set({ ...combo, updatedAt: new Date() })
+          .where(eq(schema.savedLooks.slot, args.slot));
+      } else {
+        await db.insert(schema.savedLooks).values({
+          slot: args.slot,
+          name,
+          ...combo,
+        });
+      }
+      ctx.invalidateQueries();
+      const unowned = unownedLookPieces(combo, await ownedCosmeticIds(ctx));
+      const verb = prev ? `Overwrote ${name}` : `Saved as ${name}`;
+      if (unowned.length > 0) {
+        const names = unowned.map((p) => `the ${p.name}`).join(" and ");
+        return {
+          ok: true,
+          message: `${verb} — avatar, ring, frame, and nameplate together. Heads up: ${names} ${unowned.length === 1 ? "is" : "are"} not owned yet, so equipping this look skips ${unowned.length === 1 ? "it" : "them"} until you own ${unowned.length === 1 ? "it" : "them"}. Nothing was charged.`,
+        };
+      }
+      return {
+        ok: true,
+        message: `${verb} — avatar, ring, frame, and nameplate together. One tap equips the whole look.`,
+      };
+    },
+  }),
+
+  // Saved Looks — equip a whole preset atomically: avatar + ring +
+  // frame + nameplate land in ONE player_profile write, so the look
+  // never half-changes. Unowned shop pieces are skipped (the current
+  // piece of that kind stays) and named plainly — equipping never
+  // grants ownership and never charges coins.
+  equipSavedLook: defineAction({
+    description: "Equip a whole Saved Looks preset at once (avatar, ring, card frame, nameplate together); pieces not owned yet are skipped and named, never granted or charged.",
+    request: z.object({ slot: z.number().int().min(1).max(3) }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.savedLooks)
+        .where(eq(schema.savedLooks.slot, args.slot));
+      const look = rows[0];
+      if (!look) {
+        return {
+          ok: false,
+          message: `Slot ${args.slot} is empty — save a look there first. Nothing changed.`,
+        };
+      }
+      const ownedIds = await ownedCosmeticIds(ctx);
+      const skipped = unownedLookPieces(look, ownedIds);
+      const skippedKinds = new Set(skipped.map((p) => p.kind));
+      // Avatars are free; each cosmetic piece applies only if owned.
+      const patch: {
+        avatarId: string;
+        ringColor?: string;
+        cardFrame?: string;
+        nameplateStyle?: string;
+      } = { avatarId: look.avatarId };
+      if (!skippedKinds.has("ring")) patch.ringColor = look.ringColor;
+      if (!skippedKinds.has("frame")) patch.cardFrame = look.cardFrame;
+      if (!skippedKinds.has("nameplate")) {
+        patch.nameplateStyle = look.nameplateStyle;
+      }
+      const profiles = await db.select().from(schema.playerProfile);
+      if (profiles.length === 0) {
+        await db.insert(schema.playerProfile).values({ id: 1, ...patch });
+      } else {
+        await db
+          .update(schema.playerProfile)
+          .set({ ...patch, updatedAt: new Date() })
+          .where(eq(schema.playerProfile.id, 1));
+      }
+      ctx.invalidateQueries();
+      const name = look.name || `Look ${look.slot}`;
+      if (skipped.length > 0) {
+        const detail = skipped
+          .map((p) => `the ${p.name} (not owned — your current ${LOOK_KIND_LABEL[p.kind]} stayed)`)
+          .join("; ");
+        return {
+          ok: true,
+          message: `${name} equipped, except ${detail}. No coins charged — own ${skipped.length === 1 ? "it" : "them"} and the look equips whole.`,
+        };
+      }
+      return {
+        ok: true,
+        message: `${name} equipped — avatar, ring, frame, and nameplate changed together.`,
+      };
+    },
+  }),
+
+  // Saved Looks — rename a preset (up to 16 characters). Longer
+  // names refuse plainly with the count; nothing is truncated
+  // silently and the old name stays.
+  renameSavedLook: defineAction({
+    description: "Rename a Saved Looks preset, up to 16 characters; longer names are refused with the count and nothing changes.",
+    request: z.object({
+      slot: z.number().int().min(1).max(3),
+      name: z.string().max(64),
+    }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.savedLooks)
+        .where(eq(schema.savedLooks.slot, args.slot));
+      if (!rows[0]) {
+        return {
+          ok: false,
+          message: `Slot ${args.slot} is empty — save a look there before naming it.`,
+        };
+      }
+      const name = args.name.trim();
+      if (!name) {
+        return { ok: false, message: "Give the look a name first — it can't be blank." };
+      }
+      if (name.length > 16) {
+        return {
+          ok: false,
+          message: `Look names are up to 16 characters — that one's ${name.length}. Nothing was renamed.`,
+        };
+      }
+      await db
+        .update(schema.savedLooks)
+        .set({ name, updatedAt: new Date() })
+        .where(eq(schema.savedLooks.slot, args.slot));
+      ctx.invalidateQueries();
+      return { ok: true, message: `Renamed to ${name}.` };
+    },
+  }),
+
+  // Saved Looks — delete a preset; the slot returns to empty with
+  // its default "Look N" name. Equipped pieces and owned cosmetics
+  // are untouched.
+  deleteSavedLook: defineAction({
+    description: "Delete a Saved Looks preset, returning its slot to empty; equipped and owned cosmetics are untouched.",
+    request: z.object({ slot: z.number().int().min(1).max(3) }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.savedLooks)
+        .where(eq(schema.savedLooks.slot, args.slot));
+      const look = rows[0];
+      if (!look) {
+        return { ok: false, message: `Slot ${args.slot} is already empty.` };
+      }
+      await db
+        .delete(schema.savedLooks)
+        .where(eq(schema.savedLooks.slot, args.slot));
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `${look.name || `Look ${look.slot}`} deleted — slot ${args.slot} is empty again. Your equipped look didn't change.`,
+      };
+    },
+  }),
+
   // Collection-set bonus claim (Profile → Customize sheet): pays a
   // completed set's fixed bonus exactly once, through the wallet
   // ledger (type "cosmetic_set_bonus"). Server-enforced end to end:
@@ -9800,7 +12252,7 @@ export const Actions = {
   // the player card so it survives reloads. Touches nothing else:
   // handle, market, avatar, wallet, and history are left as they were.
   updateIndicatorSettings: defineAction({
-    description: "Save the player's Trade-chart indicator settings (periods, overlay toggles including anchored VWAP, Auto Fibonacci levels with its hourly lookback, Supertrend with its ATR period/multiplier, the Ichimoku Cloud on/off with its Tenkan/Kijun/Senkou periods, and the ADX trend-strength pane on/off with its Wilder period, active oscillator pane, ATR Risk Planner period/multiplier/risk budget) to the player card.",
+    description: "Save the player's Trade-chart indicator settings (periods, overlay toggles including anchored VWAP, Auto Fibonacci levels with its hourly lookback, Supertrend with its ATR period/multiplier, the Ichimoku Cloud on/off with its Tenkan/Kijun/Senkou periods, Pivot Points on/off with its daily/weekly (prior UTC period) choice, the Market Structure Map on/off with its swing length 3/5/8, the Donchian Channels on/off with its period of prior closed hourly candles (5–100), and the ADX trend-strength pane on/off with its Wilder period, active oscillator pane, ATR Risk Planner period/multiplier/risk budget, and the My Trade Markers on/off toggle) to the player card.",
     request: indicatorSettingsSchema,
     response: okResponse,
     async handler(ctx, args) {
@@ -9831,10 +12283,19 @@ export const Actions = {
         stMultiplier: args.stMultiplier,
         adxOn: args.adxOn,
         adxPeriod: args.adxPeriod,
+        obvOn: args.obvOn,
+        obvEmaPeriod: args.obvEmaPeriod,
         cloudOn: args.cloudOn,
         cloudTenkan: args.cloudTenkan,
         cloudKijun: args.cloudKijun,
         cloudSenkou: args.cloudSenkou,
+        pivotOn: args.pivotOn,
+        pivotPeriod: args.pivotPeriod,
+        tradeMarkersOn: args.tradeMarkersOn,
+        structureOn: args.structureOn,
+        structureLength: args.structureLength,
+        dcOn: args.dcOn,
+        dcPeriod: args.dcPeriod,
       };
       const existing = await db.select().from(schema.playerProfile);
       if (existing.length === 0) {
@@ -9876,7 +12337,7 @@ export const Actions = {
   // is refused with the reason and nothing is stored, so the player
   // deletes one first and is never stuck at the cap.
   saveChartTemplate: defineAction({
-    description: "Save the current Trade-chart setup as a named template (full indicator settings: overlays on/off, oscillator pane, periods, VWAP anchor, Fib lookback, Supertrend ATR period/multiplier, ADX pane on/off + period). Max 5 saved; reusing a name overwrites that template. Chart state only — no order is placed and no coins move.",
+    description: "Save the current Trade-chart setup as a named template (full indicator settings: overlays on/off including the Market Structure Map and its swing length and the Donchian Channels and its period, oscillator pane, periods, VWAP anchor, Fib lookback, Supertrend ATR period/multiplier, ADX pane on/off + period). Max 5 saved; reusing a name overwrites that template. Chart state only — no order is placed and no coins move.",
     request: z.object({
       name: z.string().trim().min(1, "Name your template first — a blank name can't be saved.").max(32),
       settings: indicatorSettingsSchema,
@@ -11201,6 +13662,15 @@ export const Actions = {
     },
   }),
 
+  getGhostRace: defineAction({
+    description: "Read-only ghost for Ghost Race practice: your best finished duel with a stored lap record (highest final points), with its real 30-second lap splits from the same record Duel Review shows. Returns ghost null with a plain message when no finished duel has lap data — a ghost is never simulated. Moves no coins and starts nothing.",
+    request: z.object({}),
+    response: ghostRaceResponse,
+    async handler(ctx): Promise<GhostRaceResponse> {
+      return loadGhostRace(ctx);
+    },
+  }),
+
   getSeriesReview: defineAction({
     description: "Read-only review of a finished best-of-3 series (title series included), opened from any game of the series: series score, each completed game's score and winner, combined lap deltas across the games with stored lap data reconciling exactly to their summed points gap, the series turning point (largest lap swing, by game and lap), and best/costliest laps. Games without lap data are named and excluded from the lap math; an undecided series or a gauntlet round returns ok false. Moves no coins and starts nothing.",
     request: z.object({ duelId: z.number().int().positive() }),
@@ -12476,6 +14946,154 @@ export const Actions = {
     },
   }),
 
+  // Pattern Hunter Archive: the last 14 past Detroit days, each
+  // with its real stored result or an honest not-played label.
+  // Read-only — listing the archive deals nothing and stores
+  // nothing.
+  getPatternArchive: defineAction({
+    description: "List the Pattern Hunter archive: the last 14 past Detroit days with each day's stored result (answered/correct/coins) or an honest not-played label. Read-only practice — nothing is dealt, stored, or paid.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      days: z.array(
+        z.object({
+          day_key: z.string(),
+          dealt: z.boolean(),
+          answered_count: z.number(),
+          correct_count: z.number(),
+          coins_earned: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const todayKey = detroitDayKey(new Date());
+      const rows = await db.select().from(schema.patternHunterPlays);
+      const days = Array.from({ length: PATTERN_ARCHIVE_DAYS }, (_, i) => {
+        const dayKey = addDaysKey(todayKey, -(i + 1));
+        const dayRows = rows.filter((r) => r.dayKey === dayKey);
+        return {
+          day_key: dayKey,
+          dealt: dayRows.length === 3,
+          answered_count: dayRows.filter((r) => r.chosen != null).length,
+          correct_count: dayRows.filter((r) => r.correct === 1).length,
+          coins_earned: dayRows.reduce((sum, r) => sum + r.reward, 0),
+        };
+      });
+      return {
+        ok: true,
+        message: "Pattern Hunter archive — practice only, no coins or XP.",
+        days,
+      };
+    },
+  }),
+
+  // One archive day's three rounds, snippets only: the future
+  // candles and the correct choices stay server-side until the
+  // practice answer, exactly like the live quiz.
+  getPatternArchiveDay: defineAction({
+    description: "Load one past Detroit day's Pattern Hunter rounds for practice replay (snippets and choices only — future candles and answers are withheld until you answer). Practice only: no coins, XP, or record changes.",
+    request: z.object({ dayKey: z.string().min(10).max(10) }),
+    response: patternArchiveDayResponse,
+    async handler(ctx, args): Promise<PatternArchiveDayResponse> {
+      const invalid = archiveDayValid(args.dayKey);
+      if (invalid) {
+        return { ok: false, message: invalid, day_key: args.dayKey, dealt: false, played: false, rounds: [] };
+      }
+      const day = await loadArchiveDay(ctx, args.dayKey);
+      if (!day) {
+        return {
+          ok: false,
+          message: "Couldn't reach Coinbase for that day's charts — nothing was guessed. Try again in a moment.",
+          day_key: args.dayKey,
+          dealt: false,
+          played: false,
+          rounds: [],
+        };
+      }
+      const rounds: PatternArchiveDayResponse["rounds"] = [];
+      for (const [i, r] of day.rounds.entries()) {
+        const candles = await fetchPatternWindow(r.cutTs);
+        rounds.push({
+          round_index: i,
+          kind: r.kind,
+          question: r.question,
+          choices: r.choices,
+          snippet: candles ? snippetOf(candles, r.cutTs) : [],
+        });
+      }
+      return {
+        ok: true,
+        message: day.dealt
+          ? "Archive day loaded from your stored record — practice only."
+          : "You didn't play this day — dealt now from that day's seed for practice only.",
+        day_key: args.dayKey,
+        dealt: day.dealt,
+        played: day.rounds.some((r) => r.originalChosen != null),
+        rounds,
+      };
+    },
+  }),
+
+  // Answer one archive round. Pure practice: this writes NOTHING
+  // — no wallet, ledger, XP, streak, quest, or season path reads
+  // it — and returns the real following candles plus the player's
+  // original answer that day when one is on record.
+  answerPatternArchiveRound: defineAction({
+    description: "Answer one Pattern Hunter archive round for practice: returns the real following Coinbase candles, the correct choice, and your original answer that day if you played it. Pays no coins and no XP and writes nothing to your record.",
+    request: z.object({
+      dayKey: z.string().min(10).max(10),
+      roundIndex: z.number().int().min(0).max(2),
+      choice: z.string().min(1).max(60),
+    }),
+    response: patternArchiveAnswerResponse,
+    async handler(ctx, args): Promise<PatternArchiveAnswerResponse> {
+      const base: PatternArchiveAnswerResponse = {
+        ok: false,
+        message: "",
+        correct: null,
+        correct_choice: null,
+        outcome_pct: null,
+        indicator_line: null,
+        next: [],
+        original_chosen: null,
+        original_correct: null,
+        dealt: false,
+      };
+      const invalid = archiveDayValid(args.dayKey);
+      if (invalid) return { ...base, message: invalid };
+      const day = await loadArchiveDay(ctx, args.dayKey);
+      if (!day) {
+        return {
+          ...base,
+          message: "Couldn't reach Coinbase for that day's charts — nothing was guessed. Try again in a moment.",
+        };
+      }
+      const round = day.rounds[args.roundIndex];
+      if (!round) return { ...base, dealt: day.dealt, message: "That round isn't in this archive day." };
+      if (!round.choices.includes(args.choice)) {
+        return { ...base, dealt: day.dealt, message: "That isn't one of this round's choices." };
+      }
+      const candles = await fetchPatternWindow(round.cutTs);
+      const correct = args.choice === round.correctChoice;
+      return {
+        ok: true,
+        message: correct
+          ? "Correct read — practice only, no coins or XP."
+          : "Not this time — practice only, nothing lost.",
+        correct,
+        correct_choice: round.correctChoice,
+        outcome_pct: round.outcomePct,
+        indicator_line: round.indicatorLine,
+        next: candles ? nextOf(candles, round.cutTs) : [],
+        original_chosen: round.originalChosen,
+        original_correct: round.originalCorrect,
+        dealt: day.dealt,
+      };
+    },
+  }),
+
   // Pattern Library: all eleven Radar patterns with a real recent
   // example, the forward-4h up/down/sideways split over the last
   // 720 closed Coinbase hourly candles, and the player's Pattern
@@ -12640,47 +15258,13 @@ export const Actions = {
     }),
     async handler() {
       const server_now = new Date().toISOString();
-      try {
-        const res = await fetch(
-          "https://api.coinbase.com/v2/prices/BTC-USD/spot",
-          { headers: { accept: "application/json" } },
-        );
-        if (!res.ok) {
-          return {
-            ok: false,
-            price: null,
-            message: `Coinbase quote source returned ${res.status} — alerts keep waiting on the last live price.`,
-            server_now,
-          };
-        }
-        const json = (await res.json()) as {
-          data?: { amount?: string; base?: string; currency?: string };
-        };
-        if (json.data?.base === "BTC" && json.data?.currency === "USD") {
-          const amount = Number(json.data.amount);
-          if (Number.isFinite(amount) && amount > 0) {
-            return { ok: true, price: amount, message: "Live BTC/USD spot from Coinbase.", server_now };
-          }
-        }
-        return {
-          ok: false,
-          price: null,
-          message: "Coinbase sent no usable BTC/USD spot price — alerts keep waiting on the last live price.",
-          server_now,
-        };
-      } catch {
-        return {
-          ok: false,
-          price: null,
-          message: "Couldn't reach the Coinbase quote source — alerts keep waiting on the last live price.",
-          server_now,
-        };
-      }
+      const spot = await fetchCoinbaseSpot();
+      return { ok: spot.ok, price: spot.price, message: spot.message, server_now };
     },
   }),
 
   getPriceAlerts: defineAction({
-    description: "List the player's active one-shot BTC/USD price alerts (level, direction, set time), oldest first.",
+    description: "List the player's active one-shot BTC/USD price alerts (level, direction, set time), oldest first. A drawing-cross alert also carries its drawing id, kind, and time+price anchors so its line price can be evaluated at any moment.",
     request: z.object({}),
     response: z.object({
       alerts: z.array(
@@ -12688,23 +15272,39 @@ export const Actions = {
           id: z.number(),
           level: z.number(),
           direction: z.enum(["up", "down"]),
+          drawing_id: z.number().nullable(),
+          drawing_kind: z.enum(["ray", "trendline"]).nullable(),
+          drawing_t1: z.number().nullable(),
+          drawing_p1: z.number().nullable(),
+          drawing_t2: z.number().nullable(),
+          drawing_p2: z.number().nullable(),
           created_at: z.string(),
         }),
       ),
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.priceAlerts)
-        .orderBy(asc(schema.priceAlerts.id));
+      const [rows, drawings] = await Promise.all([
+        db.select().from(schema.priceAlerts).orderBy(asc(schema.priceAlerts.id)),
+        db.select().from(schema.chartDrawings),
+      ]);
+      const byId = new Map(drawings.map((d) => [d.id, d]));
       return {
-        alerts: rows.map((a) => ({
-          id: a.id,
-          level: a.level,
-          direction: a.direction,
-          created_at: a.createdAt.toISOString(),
-        })),
+        alerts: rows.map((a) => {
+          const d = a.drawingId != null ? byId.get(a.drawingId) : undefined;
+          return {
+            id: a.id,
+            level: a.level,
+            direction: a.direction,
+            drawing_id: a.drawingId,
+            drawing_kind: a.drawingKind,
+            drawing_t1: d?.t1 ?? null,
+            drawing_p1: d?.p1 ?? null,
+            drawing_t2: d?.t2 ?? null,
+            drawing_p2: d?.p2 ?? null,
+            created_at: a.createdAt.toISOString(),
+          };
+        }),
       };
     },
   }),
@@ -12720,11 +15320,12 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const level = Math.round(args.level * 100) / 100;
       const rows = await db.select().from(schema.priceAlerts);
-      if (rows.length >= 3) {
+      const comboRows = await db.select().from(schema.comboAlerts);
+      if (rows.length + comboRows.length >= 3) {
         return {
           ok: false,
           message:
-            "You already have 3 active alerts — that's the max, so the chart stays readable. Delete one from the bell list first.",
+            "You already have 3 active price alerts — that's the max (drawing-cross and combo alerts count in the same 3), so the chart stays readable. Delete one from the bell list first.",
         };
       }
       if (rows.some((a) => a.level === level && a.direction === args.direction)) {
@@ -12763,6 +15364,12 @@ export const Actions = {
         .delete(schema.priceAlerts)
         .where(eq(schema.priceAlerts.id, args.id));
       ctx.invalidateQueries();
+      if (alert.drawingKind != null) {
+        return {
+          ok: true,
+          message: `Drawing alert off — your ${alert.drawingKind === "ray" ? "horizontal ray" : "trendline"} cross alert won't fire. The drawing itself stays on the chart.`,
+        };
+      }
       return {
         ok: true,
         message: `Alert deleted — BTC crossing ${alert.direction} through $${alert.level.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} won't fire.`,
@@ -12782,6 +15389,8 @@ export const Actions = {
       fired: z.boolean(),
       level: z.number().nullable(),
       direction: z.enum(["up", "down"]).nullable(),
+      drawing_kind: z.enum(["ray", "trendline"]).nullable(),
+      line_price: z.number().nullable(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -12791,13 +15400,122 @@ export const Actions = {
         .where(eq(schema.priceAlerts.id, args.id));
       const alert = rows[0];
       if (!alert) {
-        return { fired: false, level: null, direction: null };
+        return { fired: false, level: null, direction: null, drawing_kind: null, line_price: null };
+      }
+      let linePrice: number | null = null;
+      if (alert.drawingId != null) {
+        const dRows = await db
+          .select()
+          .from(schema.chartDrawings)
+          .where(eq(schema.chartDrawings.id, alert.drawingId));
+        const d = dRows[0];
+        if (d) linePrice = drawingLinePriceAt(d, Math.floor(Date.now() / 1000));
       }
       await db
         .delete(schema.priceAlerts)
         .where(eq(schema.priceAlerts.id, args.id));
       ctx.invalidateQueries();
-      return { fired: true, level: alert.level, direction: alert.direction };
+      return {
+        fired: true,
+        level: alert.level,
+        direction: alert.direction,
+        drawing_kind: alert.drawingKind,
+        line_price: linePrice,
+      };
+    },
+  }),
+
+  // Drawing-cross alerts: the "Alert me" toggle on a chart drawing
+  // (horizontal ray or trendline). The alert IS a price_alerts row
+  // linked to the drawing, so it counts toward the same max of 3,
+  // fires through the same firePriceAlert claim, and is listed and
+  // deleted in the same alerts sheet. Direction is auto-set here
+  // from the live Coinbase spot: spot below the line watches for a
+  // cross up, spot above watches for a cross down. Toggling a
+  // drawing that already has an alert deletes that alert (the
+  // drawing itself stays). No order is placed, no coins move.
+  toggleDrawingAlert: defineAction({
+    description: "Toggle the one-shot cross alert on a chart drawing (horizontal ray or trendline): sets it with direction auto-set from the live Coinbase spot versus the line's current price, or removes it if already set. Counts toward the max of 3 price alerts. Places no order and moves no coins.",
+    request: z.object({ drawingId: z.number().int().positive() }),
+    response: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      alert_on: z.boolean(),
+      direction: z.enum(["up", "down"]).nullable(),
+      line_price: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const dRows = await db
+        .select()
+        .from(schema.chartDrawings)
+        .where(eq(schema.chartDrawings.id, args.drawingId));
+      const d = dRows[0];
+      if (!d) {
+        return { ok: false, message: "That drawing is already gone — nothing to alert on.", alert_on: false, direction: null, line_price: null };
+      }
+      const name = d.kind === "ray" ? "horizontal ray" : "trendline";
+      const alerts = await db.select().from(schema.priceAlerts);
+      const existing = alerts.find((a) => a.drawingId === d.id);
+      if (existing) {
+        await db
+          .delete(schema.priceAlerts)
+          .where(eq(schema.priceAlerts.id, existing.id));
+        ctx.invalidateQueries();
+        return {
+          ok: true,
+          message: `Alert off — your ${name} won't ping you. The drawing stays on the chart.`,
+          alert_on: false,
+          direction: null,
+          line_price: null,
+        };
+      }
+      const comboCount = (await db.select().from(schema.comboAlerts)).length;
+      if (alerts.length + comboCount >= 3) {
+        return {
+          ok: false,
+          message: `You already have 3 active price alerts — that's the max, and drawing-cross and combo alerts count in the same 3. Delete one from the bell list first, then turn this one on. Nothing was set.`,
+          alert_on: false,
+          direction: null,
+          line_price: null,
+        };
+      }
+      const spot = await fetchCoinbaseSpot();
+      if (!spot.ok || spot.price == null) {
+        return {
+          ok: false,
+          message: "Couldn't get the live Coinbase spot price, so the crossing direction can't be set honestly — try again in a moment. Nothing was set.",
+          alert_on: false,
+          direction: null,
+          line_price: null,
+        };
+      }
+      const lineNow = drawingLinePriceAt(d, Math.floor(Date.now() / 1000));
+      if (Math.abs(spot.price - lineNow) < 0.01) {
+        return {
+          ok: false,
+          message: `Live spot ${setupUsd(spot.price)} is sitting right on your ${name} line (${setupUsd(lineNow)} now) — there's no side to cross from yet. Wait for price to move off the line, then turn the alert on. Nothing was set.`,
+          alert_on: false,
+          direction: null,
+          line_price: lineNow,
+        };
+      }
+      const direction: "up" | "down" = spot.price < lineNow ? "up" : "down";
+      const level = Math.round(lineNow * 100) / 100;
+      await db.insert(schema.priceAlerts).values({
+        level,
+        direction,
+        drawingId: d.id,
+        drawingKind: d.kind,
+      });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Alert on — your ${name} is at ${setupUsd(lineNow)} now and live spot ${setupUsd(spot.price)} is ${direction === "up" ? "below" : "above"} it, so this fires once when BTC crosses ${direction} through the line, then clears. It counts toward your 3 price alerts. No order placed, no coins moved.`,
+        alert_on: true,
+        direction,
+        line_price: lineNow,
+      };
     },
   }),
 
@@ -12933,11 +15651,12 @@ export const Actions = {
           message: `You already have that alert — ${label}. It's in the bell list on the chart.`,
         };
       }
-      if (rows.length >= 3) {
+      const comboCount = (await db.select().from(schema.comboAlerts)).length;
+      if (rows.length + comboCount >= 3) {
         return {
           ok: false,
           message:
-            "You already have 3 active indicator alerts — that's their max (price alerts have their own 3). Delete one from the bell list first.",
+            "You already have 3 active indicator alerts — that's their max (combo alerts count in this 3 too; price alerts have their own 3). Delete one from the bell list first.",
         };
       }
       await db.insert(schema.indicatorAlerts).values({
@@ -13027,6 +15746,220 @@ export const Actions = {
         message = `Indicator alert — EMA(${alert.emaFast ?? 9}) crossed ${args.direction === "up" ? "above" : "below"} EMA(${alert.emaSlow ?? 21}). Alert cleared.`;
       }
       return { fired: true, message };
+    },
+  }),
+
+  // ---------- BTC/USD combo alerts: price AND RSI (Trade chart) ----------
+  // One-shot alerts with TWO conditions that must both be true at
+  // the same evaluation: live Coinbase spot at-or-past a price
+  // level in the chosen direction, AND RSI — computed from CLOSED
+  // hourly candles at the period BOUND at set time — at-or-past
+  // 30/70 in the chosen direction. A row in combo_alerts IS an
+  // active alert; firing and deleting both remove it. A combo
+  // counts inside BOTH existing caps (price max 3, indicator max
+  // 3 — no cap raised), enforced here and in the price/indicator/
+  // drawing creates. The fire claim re-verifies both conditions
+  // server-side from fresh Coinbase reads before deleting the row,
+  // so a combo can never fire on one condition alone, never fires
+  // twice, and a deleted combo never fires. No order, no coins.
+
+  getComboAlerts: defineAction({
+    description: "List the player's active one-shot BTC/USD combo alerts (price level + direction AND RSI threshold + direction at the RSI period bound at set time), oldest first.",
+    request: z.object({}),
+    response: z.object({
+      alerts: z.array(
+        z.object({
+          id: z.number(),
+          level: z.number(),
+          direction: z.enum(["up", "down"]),
+          rsi_threshold: z.number(),
+          rsi_direction: z.enum(["up", "down"]),
+          rsi_period: z.number(),
+          created_at: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.comboAlerts)
+        .orderBy(asc(schema.comboAlerts.id));
+      return {
+        alerts: rows.map((a) => ({
+          id: a.id,
+          level: a.level,
+          direction: a.direction,
+          rsi_threshold: a.rsiThreshold,
+          rsi_direction: a.rsiDirection,
+          rsi_period: a.rsiPeriod,
+          created_at: a.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  createComboAlert: defineAction({
+    description: "Set a one-shot BTC/USD combo alert: a price level + direction AND an RSI cross of 30 or 70, bound to the RSI period shown at set time. Fires once only when both conditions are true at the same evaluation. Counts inside both existing alert caps (price max 3 and indicator max 3). Places no order and moves no coins.",
+    request: z.object({
+      level: z.number().positive().max(10_000_000),
+      direction: z.enum(["up", "down"]),
+      rsiThreshold: z.union([z.literal(30), z.literal(70)]),
+      rsiDirection: z.enum(["up", "down"]),
+      rsiPeriod: z.number().int().min(2).max(100),
+    }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const level = Math.round(args.level * 100) / 100;
+      const [priceRows, indRows, comboRows] = await Promise.all([
+        db.select().from(schema.priceAlerts),
+        db.select().from(schema.indicatorAlerts),
+        db.select().from(schema.comboAlerts),
+      ]);
+      if (
+        comboRows.some(
+          (a) =>
+            a.level === level &&
+            a.direction === args.direction &&
+            a.rsiThreshold === args.rsiThreshold &&
+            a.rsiDirection === args.rsiDirection &&
+            a.rsiPeriod === args.rsiPeriod,
+        )
+      ) {
+        return {
+          ok: false,
+          message: `You already have that exact combo alert — it's in the bell list on the chart. Nothing was set.`,
+        };
+      }
+      if (priceRows.length + comboRows.length >= 3) {
+        return {
+          ok: false,
+          message: `Combo alert refused — you already have 3 active price alerts, and a combo counts inside that same 3 (no cap raise). Delete one from the bell list first. Nothing was set.`,
+        };
+      }
+      if (indRows.length + comboRows.length >= 3) {
+        return {
+          ok: false,
+          message: `Combo alert refused — you already have 3 active indicator alerts, and a combo counts inside that same 3 (no cap raise). Delete one from the bell list first. Nothing was set.`,
+        };
+      }
+      await db.insert(schema.comboAlerts).values({
+        level,
+        direction: args.direction,
+        rsiThreshold: args.rsiThreshold,
+        rsiDirection: args.rsiDirection,
+        rsiPeriod: args.rsiPeriod,
+      });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Combo alert set — BTC ${args.direction === "up" ? "at or above" : "at or below"} $${level.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} AND RSI(${args.rsiPeriod}) ${args.rsiDirection === "up" ? "at or above" : "at or below"} ${args.rsiThreshold}. It fires once, only when both are true at the same check, then clears. RSI(${args.rsiPeriod}) is bound — changing your chart RSI period later won't change it. No order placed, no coins moved.`,
+      };
+    },
+  }),
+
+  deleteComboAlert: defineAction({
+    description: "Delete an active combo alert by id. A deleted combo alert never fires.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.comboAlerts)
+        .where(eq(schema.comboAlerts.id, args.id));
+      const alert = rows[0];
+      if (!alert) return { ok: false, message: "That combo alert is already gone." };
+      await db
+        .delete(schema.comboAlerts)
+        .where(eq(schema.comboAlerts.id, args.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Combo alert deleted — BTC ${alert.direction === "up" ? "at or above" : "at or below"} $${alert.level.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} AND RSI(${alert.rsiPeriod}) ${alert.rsiDirection === "up" ? "at or above" : "at or below"} ${alert.rsiThreshold} won't fire.`,
+      };
+    },
+  }),
+
+  // The fire claim, with server-side re-verification: fresh live
+  // Coinbase spot + RSI from closed hourly candles at the bound
+  // period must BOTH satisfy their condition in this same read
+  // before the row is deleted. Not both true (or Coinbase
+  // unreachable) = fired:false and the row stays armed. Deleting
+  // the row IS the exactly-once claim.
+  fireComboAlert: defineAction({
+    description: "Claim a combo alert as fired: the server re-checks both conditions against fresh Coinbase reads (live spot and RSI from closed hourly candles at the bound period) and only removes the alert when both are true at the same evaluation. Only the first successful claim returns fired=true.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({
+      fired: z.boolean(),
+      message: z.string(),
+      price_met: z.boolean().nullable(),
+      rsi_met: z.boolean().nullable(),
+      spot: z.number().nullable(),
+      rsi: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.comboAlerts)
+        .where(eq(schema.comboAlerts.id, args.id));
+      const alert = rows[0];
+      if (!alert) {
+        return { fired: false, message: "", price_met: null, rsi_met: null, spot: null, rsi: null };
+      }
+      const endSec = Math.floor(Date.now() / 3600000) * 3600;
+      const [spot, page] = await Promise.all([
+        fetchCoinbaseSpot(),
+        fetchBtcCandlesPage(3600, endSec - 300 * 3600, endSec),
+      ]);
+      const closed = (page.candles ?? [])
+        .filter((c) => c.t < endSec)
+        .sort((a, b) => a.t - b.t);
+      const newestClosed = closed[closed.length - 1];
+      const rsi =
+        newestClosed && newestClosed.t === endSec - 3600
+          ? rsiAtPoint(closed.map((c) => c.close), alert.rsiPeriod)
+          : null;
+      if (!spot.ok || spot.price == null || rsi == null) {
+        return {
+          fired: false,
+          message: "Combo check waiting — Coinbase spot or closed hourly candles unavailable, so neither condition was judged. The alert stays armed.",
+          price_met: null,
+          rsi_met: null,
+          spot: spot.price,
+          rsi,
+        };
+      }
+      const priceMet =
+        alert.direction === "up" ? spot.price >= alert.level : spot.price <= alert.level;
+      const rsiMet =
+        alert.rsiDirection === "up"
+          ? rsi >= alert.rsiThreshold
+          : rsi <= alert.rsiThreshold;
+      if (!priceMet || !rsiMet) {
+        return {
+          fired: false,
+          message: `Combo not fired — price ${priceMet ? "met" : "not met"} (live $${spot.price.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} vs $${alert.level.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}), RSI(${alert.rsiPeriod}) ${rsiMet ? "met" : "not met"} (now ${rsi.toFixed(1)} vs ${alert.rsiThreshold}). Both must be true at the same check; the alert stays armed.`,
+          price_met: priceMet,
+          rsi_met: rsiMet,
+          spot: spot.price,
+          rsi,
+        };
+      }
+      await db
+        .delete(schema.comboAlerts)
+        .where(eq(schema.comboAlerts.id, args.id));
+      ctx.invalidateQueries();
+      return {
+        fired: true,
+        message: `Combo alert — BTC $${spot.price.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} is ${alert.direction === "up" ? "at or above" : "at or below"} $${alert.level.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} AND RSI(${alert.rsiPeriod}) is ${rsi.toFixed(1)}, ${alert.rsiDirection === "up" ? "at or above" : "at or below"} ${alert.rsiThreshold}. Both true at the same check — alert cleared. No order placed, no coins moved.`,
+        price_met: true,
+        rsi_met: true,
+        spot: spot.price,
+        rsi,
+      };
     },
   }),
 
@@ -14200,7 +17133,7 @@ export const Actions = {
   }),
 
   deleteChartDrawing: defineAction({
-    description: "Delete one saved chart drawing by id. The line clears from the chart at once.",
+    description: "Delete one saved chart drawing by id. The line clears from the chart at once, and its cross alert (if set) is deleted with it.",
     request: z.object({ id: z.number().int().positive() }),
     response: okResponse,
     async handler(ctx, args) {
@@ -14213,19 +17146,26 @@ export const Actions = {
       if (!d) {
         return { ok: false, message: "That drawing is already gone." };
       }
+      const linked = await db
+        .select()
+        .from(schema.priceAlerts)
+        .where(eq(schema.priceAlerts.drawingId, d.id));
+      await db
+        .delete(schema.priceAlerts)
+        .where(eq(schema.priceAlerts.drawingId, d.id));
       await db
         .delete(schema.chartDrawings)
         .where(eq(schema.chartDrawings.id, args.id));
       ctx.invalidateQueries();
       return {
         ok: true,
-        message: `${d.kind === "ray" ? "Horizontal ray" : "Trendline"} at $${d.p1.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} deleted.`,
+        message: `${d.kind === "ray" ? "Horizontal ray" : "Trendline"} at $${d.p1.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} deleted.${linked.length > 0 ? " Its cross alert was deleted too — it won't fire." : ""}`,
       };
     },
   }),
 
   clearChartDrawings: defineAction({
-    description: "Delete every saved chart drawing at once. The chart lines all clear; no orders or coins are affected.",
+    description: "Delete every saved chart drawing at once, with any drawing cross alerts on them. The chart lines all clear; no orders or coins are affected.",
     request: z.object({}),
     response: okResponse,
     async handler(ctx) {
@@ -14234,11 +17174,181 @@ export const Actions = {
       if (rows.length === 0) {
         return { ok: false, message: "No drawings to clear." };
       }
+      const linkedAlerts = await db
+        .select()
+        .from(schema.priceAlerts)
+        .where(sql`${schema.priceAlerts.drawingId} IS NOT NULL`);
+      await db
+        .delete(schema.priceAlerts)
+        .where(sql`${schema.priceAlerts.drawingId} IS NOT NULL`);
       await db.delete(schema.chartDrawings);
       ctx.invalidateQueries();
       return {
         ok: true,
-        message: `All ${rows.length} drawing${rows.length === 1 ? "" : "s"} cleared from the chart.`,
+        message: `All ${rows.length} drawing${rows.length === 1 ? "" : "s"} cleared from the chart.${linkedAlerts.length > 0 ? ` ${linkedAlerts.length} drawing cross alert${linkedAlerts.length === 1 ? " was" : "s were"} deleted too — ${linkedAlerts.length === 1 ? "it" : "they"} won't fire.` : ""}`,
+      };
+    },
+  }),
+
+
+  // ---------- Chart note pins (Trade tab) ----------
+  // The player's own words pinned to one candle (time + the close
+  // the scrub readout showed), persisted server-side, max 10 notes
+  // of 80 characters each. Annotations only: notes place no
+  // orders, move no coins, and no trade, duel, or scoring code
+  // path ever reads them. The 80-char cap is enforced in the
+  // handlers (not the request schema) so a refusal can name the
+  // exact character count the player sent.
+
+  getChartNotes: defineAction({
+    description: "Get the player's saved chart note pins (note text with its candle time and price anchor), oldest first. Notes are chart annotations only — they place no orders and move no coins.",
+    request: z.object({}),
+    response: z.object({
+      notes: z.array(
+        z.object({
+          id: z.number(),
+          anchor_t: z.number(),
+          anchor_price: z.number(),
+          text: z.string(),
+          created_at: z.string(),
+          updated_at: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.chartNotes)
+        .orderBy(asc(schema.chartNotes.id));
+      return {
+        notes: rows.map((n) => ({
+          id: n.id,
+          anchor_t: n.anchorT,
+          anchor_price: n.anchorPrice,
+          text: n.text,
+          created_at: n.createdAt.toISOString(),
+          updated_at: n.updatedAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  createChartNote: defineAction({
+    description: "Pin one chart note (the player's own words, up to 80 characters) to a candle's time and close price. Max 10 notes; an eleventh is refused, and a note over 80 characters is refused naming its count. Notes place no orders and move no coins.",
+    request: z.object({
+      anchorT: z.number().int().positive(),
+      anchorPrice: z.number().positive().max(10_000_000),
+      text: z.string().max(500),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      id: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const text = args.text.trim();
+      if (text.length === 0) {
+        return {
+          ok: false,
+          message: "Write the note first — an empty note can't be pinned. Nothing was saved.",
+          id: null,
+        };
+      }
+      if (text.length > 80) {
+        return {
+          ok: false,
+          message: `That note is ${text.length} characters — chart notes cap at 80. Trim ${text.length - 80} character${text.length - 80 === 1 ? "" : "s"} and save again. Nothing was saved.`,
+          id: null,
+        };
+      }
+      const rows = await db.select().from(schema.chartNotes);
+      if (rows.length >= 10) {
+        return {
+          ok: false,
+          message:
+            "You already have 10 chart notes — that's the max, so the chart stays readable. Delete one from My Levels (or tap its gold pin) before pinning another. Nothing was saved.",
+          id: null,
+        };
+      }
+      const anchorPrice = Math.round(args.anchorPrice * 100) / 100;
+      const inserted = await db
+        .insert(schema.chartNotes)
+        .values({ anchorT: args.anchorT, anchorPrice, text })
+        .returning({ id: schema.chartNotes.id });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Note pinned at $${anchorPrice.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} — ${rows.length + 1} of 10 notes used. Notes move no coins and place no orders.`,
+        id: inserted[0]?.id ?? null,
+      };
+    },
+  }),
+
+  updateChartNote: defineAction({
+    description: "Edit the text of one saved chart note pin (up to 80 characters; over the cap is refused naming the count). The candle time and price anchor never move. Notes place no orders and move no coins.",
+    request: z.object({
+      id: z.number().int().positive(),
+      text: z.string().max(500),
+    }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const text = args.text.trim();
+      if (text.length === 0) {
+        return {
+          ok: false,
+          message: "Write the note first — an empty note can't be saved. Delete the pin instead if you want it gone. Nothing changed.",
+        };
+      }
+      if (text.length > 80) {
+        return {
+          ok: false,
+          message: `That note is ${text.length} characters — chart notes cap at 80. Trim ${text.length - 80} character${text.length - 80 === 1 ? "" : "s"} and save again. Nothing changed.`,
+        };
+      }
+      const rows = await db
+        .select()
+        .from(schema.chartNotes)
+        .where(eq(schema.chartNotes.id, args.id));
+      const note = rows[0];
+      if (!note) {
+        return { ok: false, message: "That note is already gone — nothing to edit." };
+      }
+      await db
+        .update(schema.chartNotes)
+        .set({ text, updatedAt: new Date() })
+        .where(eq(schema.chartNotes.id, args.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Note updated — still pinned at $${note.anchorPrice.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}. Notes move no coins and place no orders.`,
+      };
+    },
+  }),
+
+  deleteChartNote: defineAction({
+    description: "Delete one saved chart note pin by id. Its gold marker and My Levels row clear together; no orders or coins are affected.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.chartNotes)
+        .where(eq(schema.chartNotes.id, args.id));
+      const note = rows[0];
+      if (!note) {
+        return { ok: false, message: "That note is already gone." };
+      }
+      await db
+        .delete(schema.chartNotes)
+        .where(eq(schema.chartNotes.id, args.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Note deleted — the gold pin at $${note.anchorPrice.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} is off the chart.`,
       };
     },
   }),
@@ -15582,6 +18692,19 @@ export const Actions = {
       return loadPersonalRecords(ctx);
     },
   }),
+  // ---------- Year in the League + Trader Skills ----------
+  // Read-only (see loadRecordYear): Personal Records figures,
+  // journal closes/tags, settled picks, Hunter/Rush bests, stored
+  // Season 1 finish, title moments — the story cards and skill
+  // bars derive from this one read. Nothing stored, no coins/XP.
+  getRecordYear: defineAction({
+    description: "Load the read-only record summary behind Your 2026 in the League (Home story cards) and Trader Skills (Profile bars): finished-duel W-L and title shot, play streak and Pattern Hunter perfect days, settled Daily Pick record, Pattern Hunter and Pattern Rush bests, BTC trades with closed/tagged/plan-followed counts from the Trade Journal walk, quests claimed, the stored Season 1 finish (points, milestones claimed/kept/expired), title moments involving the player, and the eight Personal Records verbatim. Settled picks and stored season rows only — never settles, creates, or closes anything; no coins or XP move.",
+    request: z.object({}),
+    response: recordYearResponse,
+    async handler(ctx): Promise<RecordYearResponse> {
+      return loadRecordYear(ctx);
+    },
+  }),
   // The one-time moment claim, fired when Profile opens with
   // moments pending. Advances only the moment snapshot row under
   // a version guard, so the moment shows exactly once; no coins
@@ -15592,6 +18715,69 @@ export const Actions = {
     response: claimRecordMomentsResponse,
     async handler(ctx): Promise<ClaimRecordMomentsResponse> {
       return claimPersonalRecordMoments(ctx);
+    },
+  }),
+  // ---------- Trophy Showcase Pins (Profile fighter card) ----------
+  // Earned moments only, derived read-only (see
+  // deriveShowcaseMoments); pins filtered to the earned set.
+  getShowcase: defineAction({
+    description: "Load the Trophy Showcase: the player's pinned moments (up to 3, in slot order) and every already-earned moment that can be pinned — title-history moments, Receipts Wall cards, bronze-or-better medals, claimed season flair. Unearned moments are never listed. Read-only; pins are cosmetic and no coins move.",
+    request: z.object({}),
+    response: showcaseResponse,
+    async handler(ctx): Promise<ShowcaseResponse> {
+      return loadShowcase(ctx);
+    },
+  }),
+  // The one showcase write: replaces the pin list after checking
+  // every id against the server-derived earned set. An unearned
+  // or unknown id refuses the whole save and changes nothing.
+  setShowcasePins: defineAction({
+    description: "Save the Trophy Showcase pins on the fighter card: up to 3 earned-moment ids in slot order, each validated against the server-derived earned set — an unearned id refuses the save and nothing changes. Cosmetic only; no coins, XP, or record rows move.",
+    request: z.object({
+      pins: z
+        .array(z.string().trim().min(1).max(60).nullable())
+        .max(3),
+    }),
+    response: setShowcasePinsResponse,
+    async handler(ctx, args): Promise<SetShowcasePinsResponse> {
+      const moments = await deriveShowcaseMoments(ctx);
+      const earned = new Map(moments.map((m) => [m.id, m]));
+      const pins: Array<string | null> = [null, null, null];
+      for (let i = 0; i < args.pins.length; i++) {
+        const id = args.pins[i];
+        if (id == null) continue;
+        if (!earned.has(id)) {
+          return {
+            ok: false,
+            message:
+              "That moment isn't on your earned record, so it can't be pinned. Nothing changed.",
+            pins: (await loadShowcase(ctx)).pins,
+          };
+        }
+        if (!pins.includes(id)) pins[i] = id;
+      }
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.playerProfile);
+      if (existing.length === 0) {
+        await db.insert(schema.playerProfile).values({
+          id: 1,
+          showcasePins: JSON.stringify(pins),
+        });
+      } else {
+        await db
+          .update(schema.playerProfile)
+          .set({ showcasePins: JSON.stringify(pins), updatedAt: new Date() })
+          .where(eq(schema.playerProfile.id, 1));
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message:
+          pins.every((id) => id == null)
+            ? "Showcase cleared — all three slots are open."
+            : `Showcase saved — ${pins.filter((id) => id != null).length} moment${pins.filter((id) => id != null).length === 1 ? "" : "s"} pinned to your fighter card.`,
+        pins,
+      };
     },
   }),
   // ---------- Free Season Track (Home row → sheet; Profile flair) ----------
@@ -15630,6 +18816,14 @@ export const Actions = {
         return {
           ok: false,
           message: `Season ${args.season} isn't on the record. Nothing was paid.`,
+        };
+      }
+      // Unclaimed milestones expire at season end (midnight Detroit
+      // after the end day); claimed coins/flair are kept forever.
+      if (detroitDayKey(new Date()) > row.endDayKey) {
+        return {
+          ok: false,
+          message: `Season ${row.id} ended ${row.endDayKey} — unclaimed milestones expired at season end. Claimed coins and flair are kept. Nothing was paid.`,
         };
       }
       const claims = await db.select().from(schema.seasonClaims);
@@ -15720,6 +18914,131 @@ export const Actions = {
           ? `${seasonFlairLabel(row.id)} flair is yours — it shows on your Profile and in title history. Earned, never bought.`
           : `Season ${row.id} "${milestone.name}" claimed — +${milestone.coins} coins paid once, through your ledger. Wallet: ${w.balance + milestone.coins} coins.`,
       };
+    },
+  }),
+
+  claimSeasonCeremony: defineAction({
+    description:
+      "Mark a closed season's exactly-once season-end ceremony as shown. Bookkeeping only — no coins move, nothing is claimed or paid; the past-season archive card stays viewable forever. A second call refuses and changes nothing.",
+    request: z.object({
+      season: z.number().int().min(1).max(999),
+    }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.seasons)
+        .where(eq(schema.seasons.id, args.season));
+      const row = rows[0];
+      if (!row || !row.closedAt) {
+        return {
+          ok: false,
+          message: `Season ${args.season} hasn't closed — no ceremony to mark. Nothing changed.`,
+        };
+      }
+      if (row.ceremonySeenAt) {
+        return {
+          ok: false,
+          message: `The Season ${row.id} ceremony was already shown — it fires exactly once. The archive card stays in the season sheet.`,
+        };
+      }
+      const updated = await db
+        .update(schema.seasons)
+        .set({ ceremonySeenAt: new Date() })
+        .where(eq(schema.seasons.id, row.id))
+        .returning({ id: schema.seasons.id });
+      if (updated.length === 0) {
+        return {
+          ok: false,
+          message: "The ceremony couldn't be marked — nothing changed.",
+        };
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `Season ${row.id} ceremony shown — the archive card stays in the season sheet, viewable forever. No coins moved.`,
+      };
+    },
+  }),
+
+  saveSeasonContract: defineAction({
+    description:
+      "Save the player's Season 2 Contract picks: exactly 3 goals from the fixed printed menu in the season sheet. Picks change freely until Season 2 day 1 and lock at its opening Detroit midnight — saving any other count, an unknown or repeated goal, or any change after the lock refuses with the reason and saves nothing. No coins move.",
+    request: z.object({
+      goalKeys: z.array(z.string().trim().min(1).max(40)).max(6),
+    }),
+    response: okResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await ensureSeasons(ctx);
+      const { startDayKey } = contractWindow(rows);
+      const lockLabel = contractLockLabel(startDayKey);
+      const todayKey = detroitDayKey(new Date());
+      if (todayKey >= startDayKey) {
+        return {
+          ok: false,
+          message: `Your Season ${CONTRACT_SEASON} contract locked on ${lockLabel}, when Season ${CONTRACT_SEASON} started — picks can't change now. Nothing was saved.`,
+        };
+      }
+      const unique = [...new Set(args.goalKeys)];
+      const unknown = unique.filter(
+        (k) => !CONTRACT_GOALS.some((g) => g.key === k),
+      );
+      if (unknown.length > 0) {
+        return {
+          ok: false,
+          message: `"${unknown[0]}" isn't on the Season ${CONTRACT_SEASON} contract menu. Nothing was saved.`,
+        };
+      }
+      if (unique.length !== args.goalKeys.length) {
+        return {
+          ok: false,
+          message: `Each contract goal can be picked once — you sent ${args.goalKeys.length} picks with a repeat. Pick exactly 3 different goals. Nothing was saved.`,
+        };
+      }
+      if (args.goalKeys.length !== 3) {
+        return {
+          ok: false,
+          message: `Pick exactly 3 goals for your Season ${CONTRACT_SEASON} contract — you picked ${args.goalKeys.length}. Nothing was saved.`,
+        };
+      }
+      const existing = await db
+        .select()
+        .from(schema.seasonContracts)
+        .where(eq(schema.seasonContracts.seasonId, CONTRACT_SEASON));
+      if (existing.length > 0) {
+        await db
+          .update(schema.seasonContracts)
+          .set({ goalKeys: JSON.stringify(args.goalKeys), savedAt: new Date() })
+          .where(eq(schema.seasonContracts.seasonId, CONTRACT_SEASON));
+      } else {
+        await db.insert(schema.seasonContracts).values({
+          seasonId: CONTRACT_SEASON,
+          goalKeys: JSON.stringify(args.goalKeys),
+          savedAt: new Date(),
+        });
+      }
+      ctx.invalidateQueries();
+      const labels = CONTRACT_GOALS.filter((g) =>
+        args.goalKeys.includes(g.key),
+      )
+        .map((g) => g.label)
+        .join("; ");
+      return {
+        ok: true,
+        message: `Season ${CONTRACT_SEASON} contract saved — ${labels}. Change your picks any time until they lock on ${lockLabel}. Progress starts when Season ${CONTRACT_SEASON} starts; no coins moved.`,
+      };
+    },
+  }),
+
+  getBuyHoldComparison: defineAction({
+    description:
+      "Beat Buy-and-Hold: compare the player's real total coins (free wallet + BTC position marked at the live Coinbase spot) with converting the same starting total at the current season's start into BTC at that day's real Coinbase price and simply holding. Starting coins derive from the real ledger and trades at the season's opening Detroit midnight; both lines chart at each Detroit midnight from real Coinbase prices. Read-only — nothing stored, no coins move.",
+    request: z.object({}),
+    response: buyHoldResponse,
+    async handler(ctx): Promise<BuyHoldResponse> {
+      return loadBuyHoldComparison(ctx);
     },
   }),
 
@@ -15950,6 +19269,313 @@ export const Actions = {
         creditAwarded
           ? `Replay complete — +${XP_PER_REPLAY_DAY} XP earned for today's scored replay. Practice stack only: no wallet coins won, lost, or spent.`
           : "Replay complete — practice-only, so no XP credit (today's scored replay was already earned). No wallet coins won, lost, or spent.",
+      );
+    },
+  }),
+
+  // ---------- Pattern Rush 60s (Home tab) ----------
+  getRushStatus: defineAction({
+    description:
+      "Load the Pattern Rush status: whether today's scored rush XP (first completed 60-second run per Detroit day, no coins) is still available or already earned, plus the personal best and today's best score from completed runs.",
+    request: z.object({}),
+    response: rushStatusResponse,
+    async handler(ctx): Promise<RushStatusResponse> {
+      return loadRushStatus(ctx);
+    },
+  }),
+
+  startRush: defineAction({
+    description:
+      "Start a Pattern Rush run: the server deals a shuffled pool of real Coinbase BTC/USD hourly windows (12 candles shown, answer decided by the close 3 hours later) and returns only the first window's shown candles with the 60-second server clock running. Practice only — no coins ever; the first completed rush of a Detroit day earns small XP, later ones are practice-only.",
+    request: z.object({}),
+    response: rushRunResponse,
+    async handler(ctx): Promise<RushRunResponse> {
+      const db = ctx.db<typeof schema>();
+      const todayKey = detroitDayKey(new Date());
+      const credits = await db.select().from(schema.rushCredits);
+      const scoredEligible = !credits.some((c) => c.dayKey === todayKey);
+      // Deal first, clock second: the 60 seconds start when the
+      // first window is handed over, not while Coinbase answers.
+      const pool = await fetchRushPool();
+      if (!pool) {
+        return rushEmptyView(
+          "Couldn't reach Coinbase for historical candles — no rush started, nothing spent. Try again in a moment.",
+        );
+      }
+      // One live run at a time: starting fresh quits any unfinished
+      // run (it scores nothing and earns nothing, by the quit rule).
+      const actives = await db
+        .select()
+        .from(schema.rushSessions)
+        .where(eq(schema.rushSessions.status, "active"));
+      for (const a of actives) {
+        await db
+          .update(schema.rushSessions)
+          .set({ status: "quit" })
+          .where(eq(schema.rushSessions.id, a.id));
+      }
+      const inserted = await db
+        .insert(schema.rushSessions)
+        .values({
+          dayKey: todayKey,
+          status: "active",
+          windows: JSON.stringify(pool),
+          currentIndex: 0,
+          score: 0,
+          attempted: 0,
+          currentStreak: 0,
+          bestStreak: 0,
+          scoredEligible: scoredEligible ? 1 : 0,
+          creditAwarded: 0,
+          startedAt: new Date(),
+        })
+        .returning();
+      const row = inserted[0];
+      if (!row) {
+        return rushEmptyView(
+          "The rush couldn't start — nothing spent. Try again in a moment.",
+        );
+      }
+      ctx.invalidateQueries();
+      return rushView(
+        ctx,
+        row,
+        scoredEligible
+          ? `Scored rush — finish the 60 seconds to earn +${XP_PER_RUSH_DAY} XP (once today, no coins).`
+          : "Practice-only rush — today's scored XP is already earned, so this run pays no credit. Beat your best.",
+      );
+    },
+  }),
+
+  answerRush: defineAction({
+    description:
+      "Tap one Pattern Rush read (Up, Down, or Sideways) for the window on screen: the server grades it against the real Coinbase close 3 hourly candles after the cut (Up over +0.15%, Down under −0.15%, else Sideways), returns that window's reveal candles and the next window's shown candles, and refuses taps arriving after the 60-second clock plus grace. No coins move.",
+    request: z.object({
+      sessionId: z.number().int().positive(),
+      read: z.enum(["up", "down", "sideways"]),
+    }),
+    response: rushRunResponse,
+    async handler(ctx, args): Promise<RushRunResponse> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.rushSessions)
+        .where(eq(schema.rushSessions.id, args.sessionId));
+      const row = rows[0];
+      if (!row) {
+        return rushEmptyView(
+          "That rush isn't on the record — start a fresh run. Nothing was spent.",
+        );
+      }
+      if (row.status === "completed") {
+        return rushView(
+          ctx,
+          row,
+          "This rush is already finished — its score and credit stand exactly as recorded.",
+        );
+      }
+      if (row.status !== "active") {
+        return rushView(
+          ctx,
+          row,
+          "That rush was quit, so it scored nothing — start a fresh run.",
+        );
+      }
+      const windows = parseRushWindows(row.windows);
+      const window = windows[row.currentIndex];
+      if (!window) {
+        return rushEmptyView(
+          "This rush's candles are unreadable — start a fresh run. Nothing was spent.",
+        );
+      }
+      const endsMs = row.startedAt.getTime() + RUSH_SECONDS * 1000;
+      const nowMs = Date.now();
+      if (nowMs > endsMs + RUSH_GRACE_MS) {
+        // The tap landed after the bell: it is refused (never
+        // counted) and the run finishes exactly once on its
+        // recorded score.
+        const finished = await finishRushSession(ctx, row);
+        ctx.invalidateQueries();
+        return rushView(
+          ctx,
+          finished,
+          finished.creditAwarded === 1
+            ? `Time's up — that tap landed after the clock, so it doesn't count. +${XP_PER_RUSH_DAY} XP earned for today's scored rush.`
+            : "Time's up — that tap landed after the clock, so it doesn't count. Practice-only run, no XP credit.",
+        );
+      }
+      const graded = rushAnswerOf(window);
+      const correct = args.read === graded.answer;
+      const score = row.score + (correct ? 1 : 0);
+      const attempted = row.attempted + 1;
+      const currentStreak = correct ? row.currentStreak + 1 : 0;
+      const bestStreak = Math.max(row.bestStreak, currentStreak);
+      const lastRead: RushLastRead = {
+        correct,
+        your_read: args.read,
+        answer: graded.answer,
+        move_pct: graded.movePct,
+        base_close: graded.baseClose,
+        final_close: graded.finalClose,
+        reveal: window.slice(RUSH_SHOWN),
+      };
+      const nextIndex = row.currentIndex + 1;
+      // A tap inside the grace window still counts, then the run
+      // ends on the spot — no next window is dealt past the bell.
+      if (nowMs > endsMs) {
+        const updated = await db
+          .update(schema.rushSessions)
+          .set({
+            currentIndex: nextIndex,
+            score,
+            attempted,
+            currentStreak,
+            bestStreak,
+          })
+          .where(eq(schema.rushSessions.id, row.id))
+          .returning();
+        const finished = await finishRushSession(ctx, updated[0] ?? row);
+        ctx.invalidateQueries();
+        return rushView(
+          ctx,
+          finished,
+          finished.creditAwarded === 1
+            ? `Time's up — +${XP_PER_RUSH_DAY} XP earned for today's scored rush.`
+            : "Time's up — practice-only run, no XP credit.",
+          lastRead,
+        );
+      }
+      // Keep the pool ahead of a fast reader: top up from a fresh
+      // chunk before the dealt windows can run out mid-clock.
+      let pool = windows;
+      if (pool.length - nextIndex < 6) {
+        const extra = await fetchRushChunk();
+        const seen = new Set(pool.map((w) => w[0]!.t));
+        const fresh = extra.filter((w) => !seen.has(w[0]!.t));
+        if (fresh.length > 0) pool = [...pool, ...fresh];
+      }
+      const updated = await db
+        .update(schema.rushSessions)
+        .set({
+          windows: JSON.stringify(pool),
+          currentIndex: nextIndex,
+          score,
+          attempted,
+          currentStreak,
+          bestStreak,
+        })
+        .where(eq(schema.rushSessions.id, row.id))
+        .returning();
+      const nextRow = updated[0];
+      if (!nextRow) {
+        return rushEmptyView(
+          "That read didn't save — tap again. Nothing was spent.",
+        );
+      }
+      ctx.invalidateQueries();
+      return rushView(
+        ctx,
+        nextRow,
+        correct
+          ? `Correct — BTC went ${graded.answer} (${graded.movePct >= 0 ? "+" : "−"}${Math.abs(graded.movePct).toFixed(2)}% in 3 hours).`
+          : `It went ${graded.answer} (${graded.movePct >= 0 ? "+" : "−"}${Math.abs(graded.movePct).toFixed(2)}% in 3 hours).`,
+        lastRead,
+      );
+    },
+  }),
+
+  finishRush: defineAction({
+    description:
+      "Finish a Pattern Rush run when its 60-second server clock expires: records the score for personal/today's best and awards the once-per-Detroit-day XP credit if still unearned. Finishing is exactly-once — a repeat call returns the recorded result — and a call before the clock runs out leaves the run live. No coins move.",
+    request: z.object({
+      sessionId: z.number().int().positive(),
+    }),
+    response: rushRunResponse,
+    async handler(ctx, args): Promise<RushRunResponse> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.rushSessions)
+        .where(eq(schema.rushSessions.id, args.sessionId));
+      const row = rows[0];
+      if (!row) {
+        return rushEmptyView(
+          "That rush isn't on the record — start a fresh run. Nothing was spent.",
+        );
+      }
+      if (row.status === "completed") {
+        return rushView(
+          ctx,
+          row,
+          "This rush is already finished — its score and credit stand exactly as recorded.",
+        );
+      }
+      if (row.status !== "active") {
+        return rushView(
+          ctx,
+          row,
+          "That rush was quit, so it scored nothing — start a fresh run.",
+        );
+      }
+      const endsMs = row.startedAt.getTime() + RUSH_SECONDS * 1000;
+      if (Date.now() < endsMs - 250) {
+        return rushView(ctx, row, "The clock is still running.");
+      }
+      const finished = await finishRushSession(ctx, row);
+      ctx.invalidateQueries();
+      return rushView(
+        ctx,
+        finished,
+        finished.creditAwarded === 1
+          ? `Time's up — +${XP_PER_RUSH_DAY} XP earned for today's scored rush.`
+          : "Time's up — practice-only run, no XP credit (today's scored rush was already earned).",
+      );
+    },
+  }),
+
+  quitRush: defineAction({
+    description:
+      "Quit a Pattern Rush run mid-clock: the run scores nothing, earns no XP, and updates no best. A finished run cannot be quit — its recorded result stands.",
+    request: z.object({
+      sessionId: z.number().int().positive(),
+    }),
+    response: rushRunResponse,
+    async handler(ctx, args): Promise<RushRunResponse> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.rushSessions)
+        .where(eq(schema.rushSessions.id, args.sessionId));
+      const row = rows[0];
+      if (!row) {
+        return rushEmptyView(
+          "That rush isn't on the record — nothing was spent.",
+        );
+      }
+      if (row.status !== "active") {
+        return rushView(
+          ctx,
+          row,
+          row.status === "completed"
+            ? "This rush is already finished — its score and credit stand exactly as recorded."
+            : "That rush was already quit — it scored nothing.",
+        );
+      }
+      const updated = await db
+        .update(schema.rushSessions)
+        .set({ status: "quit" })
+        .where(
+          and(
+            eq(schema.rushSessions.id, row.id),
+            eq(schema.rushSessions.status, "active"),
+          ),
+        )
+        .returning();
+      ctx.invalidateQueries();
+      return rushView(
+        ctx,
+        updated[0] ?? row,
+        "Rush quit — it scores nothing, earns no XP, and your bests stand.",
       );
     },
   }),
